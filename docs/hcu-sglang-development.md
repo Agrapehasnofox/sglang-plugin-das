@@ -5213,6 +5213,16 @@ adapter 当前分支与最新 upstream `release/sglang_v0.5.22` 均为
 
 最终性能配方选固定 EPLB、split、packed FP8 CP KV 和 adapter 的请求广播压缩。两项插件试验都由独立开关控制。Adapter 压缩作用在 CPU 广播的私有载荷层。
 
+## MiniMax HiSparse 11-26 DP16EP16 对照基线
+
+本轮从 MiniMax 上游 6a6f333 开始，沿用 b67773a 中三项已归档的 DP16 兼容修复。注册 DeepEP 的 EP 分布记录函数，使 EPLB 路径可用。HIP 的 HiSparse 规划使用原生 wave shuffle。FlashMLA FP8 Verify 固定 split 显式构造 CPU int32 参数，保留自动 split 配置和非 CPU 默认设备回归用例。
+
+对照配置为 4×4 gfx938、EPLB、FP8 KV 和索引、DSpark static、Verify fixed8 和模拟接受长度 3.6。两组共用此提交与同一套 SGLang、adapter 和 vendor 包。主机检查覆盖补丁和构建。运行时 Hook、HCU JIT、Graph、服务和性能须由目标容器中本轮的启动与 benchmark 证据验收。
+
+### 11-26 Verify 写回元数据
+
+BS128 的开启组每步在 Verify 之后写回接受 token，CPU/GPU trace 中有重复构造的偏移及 batch 计数。Coordinator 初始化时分配一次不可变的位置偏移和 int32 batch 计数。每步仍用本轮 prefix 与 accepted 和 scratch slots，逐层写回入口收到同值、同 dtype 的 batch 计数视图。按 head 换页另由实验启动参数控制，两项机制分别记录。结构与语法检查在登录节点运行，HCU 写回、Graph 和端到端实测在四节点环境留证。
+
 ## 2026-11-21 GLM5.2 FP8 最新 22 分支组合验证
 
 以 1d51ae5 为固定 plugin 基点，保留用户 3872dc0/#89 的既有 RoPE 方案，启动配方补齐 LightOP RoPE 开关；不新增 RoPE 实现。仅新增 current_dsa 的 LightOP planner resolver，backend/indexer 共用，非 HCU 委托原 resolver。adapter 同卡数外来 PCI guard 修复单独归仓。修复前反例、旧基点组件通过及最新组合未验收项分别记录，见 [FP8 适配记录](glm52-fp8-adaptation.md)。
@@ -5222,6 +5232,57 @@ adapter 当前分支与最新 upstream `release/sglang_v0.5.22` 均为
 ## 2026-11-23 PR 拆分检查
 
 LightOP MQA planner 修复独立分支重新通过4项接线测试（CPU张量、设备可见）和3项gfx938 GPU/变输入Graph回归。隐藏设备时接线测试收集遇到上游 cutlass_fp8_supported 的 NoneType 比较错误，原失败保留，不记作通过。完整CPU unittest复测195项，仍为3项导入错误、13项跳过。L0与导览快照检查通过；未执行浏览器视觉验收。adapter节点门禁与triage失败另列于两仓PR说明，未以模型精度结果覆盖这些失败。仅准备Draft评审，未重复提交已有RoPE/TopK实现。
+
+## 2026-11-25 HY3 FP8 融合 KV 写入与 Graph 显存复用
+
+HY3 FP8 TP8、融合 RoPE 和 HCU FA cache layout 组合在预填充抓图时触发
+`v must have the same head_size as query and key`。检查 LightOp 源码发现，断言读取的是
+V cache 的倒数第二维：旧接口要求 `[block, head, dim, page]`，当前 cache pool 存储为
+`[block, head, page, dim]`。当前每个 token 的 Q/K/V 宽度分别为 `1024/128/128`；此前
+仅凭报错将其归因于 QKV 非连续视图的判断不成立。
+
+运行时改用 LightOp 的 `split_qkv_rms_rotary_embedding_fuse_with_kv_store_quant`，传入
+完整 QKV、q_size、kv_size 和 cache 地址。该接口支持 V cache 的 stride；HCU FA layout
+开启时，给 V cache 传末两维转置的 view，与原存储共享地址，按 stride 写回，无整份 cache
+复制。Q/K/V 输出保持 BF16，cache 保持 E4M3，融合后不重复写入。旧版 LightOp 没有该
+接口时保留原路径；旧包回退未在本轮复测。
+
+Adapter 同时补回 main 已有的 Torch 非拥有存储构造路径。release 原有 vendor 路径不变；
+vendor 不可用时，原 `view_as` 回退会继续持有各抓图桶的显存，阻止共享图池复用，导致逐桶
+累积。两个 Torch 构造入口存在时改用非拥有别名，入口检查不初始化设备；入口缺失才保留
+view 回退。两项修改均在本地 release 分支工作区，未提交或推送。
+
+S7 `lzj_1103`，official `baa9bef`、Plugin `1095795` 和 Adapter `42dbfd4` 加上述补丁，
+使用 FP8 TP8、FA3、E4M3、NEXTN 2/1/3、radix cache disabled、显存比例 `0.9`。
+全部 58 档 prefill Graph 捕获成功，额外显存约 2.12 GiB，捕获后可用约 10.88 GiB；
+此前仅修 layout 的同配置在前几档后 OOM。服务请求正常返回 `42` 和 `巴黎`，两次均为
+`finish_reason=stop`。框架会把启动参数 NEXTN 规范化为内部 EAGLE，实际步数仍为 2/1/3。
+
+真实 LightOp 探针覆盖 BF16/E4M3 和两种 V view，共 4 组：Q 与独立 RMSNorm/RoPE
+参考对拍，整份 K/V cache 逐值检查，更换位置后 Graph replay 通过。Plugin 3 项 HY3
+RoPE 回归、Adapter 3 项 weak-ref GPU 回归通过，无跳过。两仓 L0、导览快照和空白检查
+通过；未重做导览浏览器视觉验收。验证后本任务服务已停止。完整数据集精度与性能对齐未
+在本轮验收范围内。
+
+2026-11-26 继续用同一代码组合验证包内 YAML：INT8 TP8 E4M3 原显存比例 0.8，
+FP8 TP8/DP8 E4M3 与 INT8 TP8/DP8 E4M3 原比例 0.9，均完成抓图并正常输出
+`42` 和 `巴黎`（INT8 带句号）。两组 DP8 保留 DeepEP auto、融合 RoPE、NEXTN
+2/1/3，另通过两条并发重复请求，均 `finish_reason=stop`。Adapter 配方分别补齐
+FP8 DP8 的 vendor FA 和 INT8 DP8 的 HCU KV layout=1；UI 与配置测试同步。
+官方将旧 DP attention 参数规范化为 attn_dp_size=8、dp_size=1，实际八路调度已核对。
+全部任务服务已停止，未做数据集精度或性能验收。末次清理脚本在子进程退出前检查
+产生断言，后续独立检查确认无残留任务进程、每卡显存约 2MB。
+
+2026-11-26 补充提交检查：S7 gfx938 与 10.8 gfx936 分别运行 Linux 全量工具测试，
+开启 layer 与 GPU 测试开关后均执行 219 项，无跳过，暴露两项设备探测替身缺少
+`is_available()` 和一项 MoriDAS 导入前未注册环境项的错误。补齐既有测试初始化，
+并增加显卡可见但架构查询失败时必须报错的断言；没有修改设备探测或 MoriDAS 运行代码。
+两节点的 GPU 显存别名/抓图池复用 3 项、HY3 RoPE 接线 3 项、Adapter 配置与 FA
+选择 53 项、Plugin HY3 相关 66 项均通过；S7 另完成 BF16/E4M3 与两种 V cache
+视图的 4 组真实 LightOp 数值和变位置 Graph 重放。10.8 本轮没有重启完整 E5M2
+模型服务，短输出证据来自当天此前单独的 E5M2 模型实验。补齐初始化后，两节点分别
+重新执行全量测试，均为 234 项通过、无跳过；包含真实 GPU 上的 INT8 custom-op
+数值比较和变输入 Graph 重放。两节点源码按文件哈希核对，检查期间未修改模型参数。
 
 ## 2026-11-23 DeepSeek V4 0731 HCU MegaMoE Prefill
 
@@ -6007,3 +6068,93 @@ audio Q、video Q、video MLP up 三种权重形状和合成 FP8 数据从空缓
 一致，NaN 位置一致。`2**31` 元素的最后一块也通过同一参考检查。
 独立反量化调用的 `torch.compile(fullgraph=True)` 三组尺寸对拍通过。
 本轮验证覆盖算子数值、JIT 复用和编译冒烟，整模型冷启动与端到端性能沿用此前各自的测量记录。
+
+## 2026-11-19: Qwen GQA/GDN Direct L3 Linker
+
+Baseline: official `baa9befa381511cd4d56f83980951e5a45fffc6d`, adapter
+`79ba0bd`, plugin `e472e89`. Only the plugin is changed. Official SGLang,
+adapter, model weights and the user's launch script are not edited.
+
+Five narrow AROUND hooks register automatically on HCU through the existing
+plugin entry point and are included in the default registration contract.
+`SGLANG_HCU_QWEN_L3_DIRECT` is no longer read; neither `1` nor `0` changes
+registration. Non-HCU registration is a no-op. Enable the official
+`--enable-unified-cache-external-linker` with backend `mooncake`, not HiCache L2
+or `--hicache-storage-backend`. Supply the existing Mooncake connection settings.
+
+Scope: HCU BHSD page-major GQA plus physical, unquantized GDN state slots,
+TP sharding, and packed MTP K/V pools (including the Qwen HybridLinearKVPool
+wrapper sharing the target's GDN state). PP/CP/DCP, unified
+memory, separately allocated draft GDN, scaled KV side buffers, quantized state
+checkpoints and auxiliary short-conv/ngram state fail closed. Quantized model
+weights are independent of these KV/state storage restrictions. The GDN's own
+convolution state is included with its temporal state.
+
+Implementation: page-addressed K/V entries include target and draft buffers;
+draft buffers are transferred at the final target layer and their reader waits
+for that layer. GDN entries use state-slot addressing and trailing-page hit
+semantics. Loaded request-private GDN state replaces deferred clear/CoW and
+resets the replay cursor; refused loads return their allocated slot. A packed
+Mamba object uses one storage key. HCU layout, logical dtype, geometry, layer
+mapping, draft presence and TP size form a separate storage namespace. Capacity
+changes do not change the namespace. The existing plugin Rust tree provider
+already contains the Mamba external-linker offload producer.
+
+References: official SGLang PR #41343 supplies the Mamba transfer lifecycle and
+packed object semantics; PRs #46422 and #47293 inform the GQA/MTP pool assembly.
+The HCU page addressing, hooks, namespace and tests are local adaptations,
+not a claim that those PRs were cherry-picked or that all their model modes work.
+
+Validation on f14r2n02, container
+`sglang_shangxl_dpsk_v4.1_20261105-2314`: twelve focused unit tests passed, including
+byte-for-byte CPU buffer round trips through real DevicePoolEntry address/range
+metadata, invalid layouts, checkpoint allocation/cancellation, key naming and
+draft readiness, shared-state MTP wrappers, sparse GDN checkpoint boundaries and
+the original opt-in registration contract. All five hooks were resolved and applied
+against the installed official modules. Syntax checks passed.
+
+Real-model TP2/EAGLE validation used page size 64, FP8 E5M2 KV, BF16 GDN state,
+16K context/capacity, four running-request slots, chunk size 4096 and disabled
+graphs. Both ranks loaded 64 layers and one packed draft. After `/flush_cache`,
+an 8434-token prompt restored 8384 tokens (131 pages) from Mooncake and computed
+50 tokens. `cached_tokens_details` reported device=0 and host=8384; "host" is
+the external-linker hit accounting field here, not proof of an L2 host pool.
+
+The container could not open its RDMA HCAs (permission denied), so Mooncake
+fell back to TCP. This validates the direct-linker cache path, not GPUDirect/RDMA
+transport or performance. A temporary master used port 50191, test server 30191,
+with 2 GiB total embedded store capacity. Only test-created processes are cleaned
+up. The user's launch script and other services are not changed.
+
+`20261119-161311-results.json` records a strict cold-versus-restored output
+comparison that failed: both responses start with 12345, but their 32-token
+continuations differ. Both were length-limited, not complete-answer accuracy
+tests. The follow-up `20261119-162230-results.json` compares cold generation,
+L1 reuse, then two L3 restores with a successful GPU cache flush before each.
+L1 reports device=8384/host=0, and L3 reports device=0/host=8384. L1 and both L3
+restores have identical 32 output token IDs; cold generation differs from L1 as
+well. The test passed this L1-versus-L3 equivalence check, not strict cold-versus-
+cached equivalence or complete-answer accuracy. The cold/cache discrepancy is
+not specific to L3 in this probe; its root cause is not established.
+
+All temporary processes were cleaned up. Official and adapter tracked working
+trees remain clean. No commit or push was made. Long-context, graphs, multi-node
+transport, strict recompute equivalence, complete-answer accuracy and broad load
+testing remain unvalidated. Validation assets and logs are in
+`../.codex-qwen-l3-1119/`, outside the plugin repository.
+
+Follow-up: removed the extra environment gate at the user's request. The twelve
+focused tests pass with the variable unset; registration subtests also cover
+legacy values `0` and `1`, and non-HCU registration leaves the registry and
+supported-component set untouched. A separate process calls the actual plugin
+entry point and applies all five hooks with the variable absent. Results are in
+`../.codex-qwen-l3-1119/default-gate-validation.log`. `git diff --check` passes;
+official and adapter tracked trees remain clean. Layout/topology guards and
+official external-linker enablement are unchanged. Existing services need a
+restart; no model service was started or stopped for this follow-up. Full-model
+generation was not rerun, and the precision/transport limitations above remain.
+## 2026-11-27 Qwen3.5 MTP 输入投影 INT8 加载
+
+SGLang v0.5.22 基线为 `baa9bef`，adapter 为 `692a210`，plugin 基线为 `320be36`。在 HCU 的 Qwen3.5 MTP 构造后，已命中 CompressedTensors INT8 权重和激活配置的 `mtp.fc` 使用复制 Linear，沿用原来的参数名称与 loader，保留旧版 forward 的张量返回约定。排除、未匹配的层由原构造保留，上游已经使用其他 Linear 类型时跳过替换。
+
+在 gfx936 双卡 TP2、NEXTN 3/1/4、FP8 E5M2 KV 与 Decode Graph 下，用 Qwen3.6-27B Channel-INT8 checkpoint 验证。两 rank 的 INT8 权重为 `[5120, 10240]`，加载后 FP32 scale 与磁盘 BF16 scale 的 5120 个值逐元素相同。重放 16 条 4096 输入、10 输出的历史文档请求，草稿接受率为 **128/156（82.05%）**，历史未修复为 33/342（9.65%），历史加载时反量化修复为 124/162（76.54%）。三个文本生成冒烟用例均通过。定向构造回归覆盖 BF16 排除、未命中、非 HCU 与空输入。本次覆盖这批请求的实际生成，未做吞吐基准或其他 checkpoint 的完整服务测试。

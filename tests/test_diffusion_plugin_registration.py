@@ -191,7 +191,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 46)
+        self.assertEqual(len(targets), 44)  # the 46 targets minus the two ROCm-only ones
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
