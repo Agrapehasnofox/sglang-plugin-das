@@ -147,6 +147,8 @@ def register() -> None:
     from hcu_sglang import replay_validation, model_replay_budget
     replay_validation.register_hooks()
     model_replay_budget.register_hooks()
+    from hcu_sglang import hisparse
+    hisparse.register_hooks()
     from hcu_sglang import v4_defaults
     v4_defaults.register_hooks()
     from hcu_sglang.mem_cache import window_tree, window_rust

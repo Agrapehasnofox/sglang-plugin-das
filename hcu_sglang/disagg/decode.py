@@ -745,9 +745,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.token_to_kv_pool, "kv_cache_layout", None
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
+        v41_hisparse = getattr(self.scheduler.hisparse_coordinator, "is_dsv41", False)
         transfer_kv_pool = (
             self.scheduler.hisparse_coordinator.mem_pool_host
-            if self.scheduler.enable_hisparse
+            if self.scheduler.enable_hisparse and not v41_hisparse
             else self.token_to_kv_pool
         )
         kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(
@@ -758,7 +759,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.scheduler.enable_hisparse
             else ["VRAM"] * len(kv_data_ptrs)
         )
-        if self.scheduler.enable_hisparse and isinstance(
+        if v41_hisparse:
+            kv_data_ptrs, kv_data_lens, kv_item_lens, kv_data_mem_kinds = (
+                self.scheduler.hisparse_coordinator.get_transfer_buf_infos()
+            )
+        elif self.scheduler.enable_hisparse and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
             device_kv_data_ptrs, device_kv_data_lens, device_kv_item_lens = (
@@ -1676,15 +1681,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         hisparse_req_budget = float("inf")
         if self.scheduler.enable_hisparse:
             coordinator = self.scheduler.hisparse_coordinator
-            per_req_device_tokens = (
-                coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
-            )
-            hisparse_avail = (
-                self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
-            )
+            if getattr(coordinator, "is_dsv41", False):
+                available_buffers = self.token_to_kv_pool_allocator.available_request_buffers(coordinator.device_buffer_size)
+            else:
+                per_req_device_tokens = coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
+                hisparse_avail = self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
+                available_buffers = hisparse_avail // per_req_device_tokens
             hisparse_req_budget = max(
                 0,
-                hisparse_avail // per_req_device_tokens
+                available_buffers
                 - len(self.transfer_queue.queue),
             )
 
@@ -2362,6 +2367,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_page_indices = None
             if (
                 self.scheduler.enable_hisparse
+                and not getattr(self.scheduler.hisparse_coordinator, "is_dsv41", False)
                 and (
                     isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
                     or self.draft_token_to_kv_pool is not None
@@ -2913,13 +2919,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_tail_len=swa_tail_len,
             )
             # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
-                req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
-            )
+            if getattr(coordinator, "is_dsv41", False):
+                host_indices = kv_loc
+            else:
+                host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
+                    coordinator.req_to_host_pool,
+                    coordinator.req_to_host_pool_allocated_len,
+                    req.kv.req_pool_idx,
+                    0,
+                    coordinator.host_token_len(fill_len),
+                )
         else:
             kv_loc = self._alloc_for_decode_prealloc(
                 allocator,

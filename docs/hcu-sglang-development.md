@@ -2588,3 +2588,231 @@ DeepSeek-V4.1 的 channelwise wo_a 对连续的 token-major 输入先按每个 t
 
 
 有界 SWA replay 的 CP 尾段从 CPU 已知的每请求 extend 长度和尾段长度推导轮转归属，并把每个 rank 的起点与本 rank 的每请求有效行数合并为一次异步传输。GPU 用固定输出大小选取行，保留 gather 顺序和每 rank 的独立 padding 行。常规尾段长度可由已有设备端 extend 长度截取得到，完整隐藏状态等要求保留全段时继续使用实际尾长。稀疏索引已知的 host 长度同样异步传输。尾段请求索引的 repeat_interleave 直接传入各请求实际尾长之和，避免 PyTorch 为推导输出尺寸同步读取设备标量。
+## DeepSeek V4.1 多模态 padding（2026-11-13）
+
+插件的 padding 入口改用官方 SGLang 的多模态 token padding 类，避免依赖
+v0.5.22 的多模态数据对象没有提供的 `padding_sequence` 方法。回归用例
+`tests/runtime/test_dsv41_mm_padding.py` 覆盖多图不同填充值、闭区间边界、
+原始 token 不被修改及空输入；此用例不覆盖整模型 warmup。
+
+## Channel INT4 / Token INT8 MoE（2026-11-13）
+
+在官方 SGLang v0.5.22 与 adapter 组合下，为 compressed-tensors
+pack-quantized、对称 channel INT4 权重及动态对称 token INT8 激活新增窄
+get_moe_scheme Hook。其余方案保持原有 Hook/adapter 调用链，不改变模型的
+dense W8A8、KV 或视觉配置。当前仅接入标准 dispatch、EP=1、Triton runner，
+目标是 TP8 加 DSPARK 的现有启动配方；不宣称支持 DeepEP、CP 或 SBO。
+
+实现对照 DAS 的 HCUCompressedTensorsW4A8Int8DynamicMoE：
+DAS 基线 15192377411bf584501b85cb803d39b2b4ca8e69，源文件
+python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_int8_moe.py，
+文件 Git blob 779e16dc8bd6787ef78e65a154f3e6378e7afa47。
+复用官方 packed 参数分配和 TP loader，通过参数回调补齐原实现依赖类名的
+转置入口；不修改官方源码。INT32 offset-binary、低 nibble 优先的 checkpoint
+在加载后转换为 LightOp 所需的有符号、高 nibble 优先字节格式，保留 packed
+参数名与 loader 属性。LightOp 将 INT4 扩至 INT8 高四位，因此 scale 补偿除
+以 16；重新加载前执行逆变换，不常驻展开 BF16 权重。
+
+前向复用 plugin 的 fused_experts_impl_w4a8_triton，以及 K/N 整块约束，
+GEMM1 和 GEMM2 均执行动态 INT8 激活量化。补充模型 swiglu_limit 的 clamp
+语义，保留已有未设置 limit 的行为。HCU_W4A8_MOE=heal 仍须在 adapter
+启动前设置，避免激活配置被默认 W4A16 兼容模式删除；当前脚本继续使用
+--moe-runner-backend triton，无须为此增加 EP8 或更改官方仓库。
+
+回归入口为 tests/runtime/compressed_w4a8_int8.py，在原组合环境执行，
+GPU 用例需 HCU_TEST_W4A8_GPU=1 和空闲 HCU。覆盖真实 checkpoint 的
+target/draft 配置、非目标格式回退、官方 loader 的 TP8 rank 0/7、
+scale 与 nibble、重新加载，以及 384 专家、hidden=5120、inter=288 的
+eager / Graph 数值对照。已验证小规模 GPU 与注册链；未启动完整模型，
+整模型 warmup、生成精度与八 rank 分布式执行仍需后续验证。
+导览仅重建及快照检查，未进行浏览器视觉验收。
+
+## V4.1 直通 L3 设备池迁移（2026-11-16）
+
+将 DAS 提交 2295a552a478164fe53fbc85f8fd1f3bdca5f22d 与
+180f0f72a4ca43bd30d39e11cabea27888fbe10b 合并后的运行时代码迁入
+hcu_sglang/mem_cache/dsv41_direct_linker.py。保留 C1/C2 KV、Indexer
+payload/scale 的 FULL 页视图、CP 层归属及稀疏 SWA packed draft 映射。
+在 HCU 池注册入口增加 AROUND Hook，仅对 ratio 1/2 分流，其余池调用
+当前有效 original。packed draft 辅助逻辑为 plugin 私有，不改官方 helper。
+
+当前支持范围保持原提交的限制：paged C1/C2 与页寻址 SWA、偶数 C2
+FULL 页、连续 Indexer buffer，以及 SWA-only packed draft；拒绝 unified
+KV 布局及有压缩池的 packed draft。未连接 Mooncake、未验证端到端命中恢复，
+不将设备池组装完成解释为整模型 L3 验证通过。
+
+按本次要求不携带原提交的测试增删，也不修改 tests/ 下的目标合同清单。
+使用仓库外临时 CPU 检查验证映射和 Hook；正式 CI 目标清单及完整服务验证
+另行处理。官方、adapter 和启动脚本均不修改。导览仅重建和快照检查，
+没有进行浏览器视觉验收。
+
+## External linker radix-cache validation (2026-11-17)
+
+The plugin wraps the named `handle_hicache_ratio_default` and
+`handle_cache_compatibility` resolution steps in
+`hcu_sglang/server_args_hooks.py`. It rejects an effective configuration with
+both `enable_unified_cache_external_linker` and `disable_radix_cache` enabled,
+with an error asking the user to remove `--disable-radix-cache`. The first
+step runs before model path resolution and the dummy-model early return;
+the later step also checks cache-related declarations. Checks run before and
+after the current effective previous handler, without rewriting either flag
+or replacing valid baseline behavior. Official SGLang and adapter sources
+are unchanged.
+
+The initial implementation only registered a post-process pass. In this
+official version the registry is not an automatically executed pipeline, so
+the check was not reached at startup. The original 23 passing unit cases did
+not establish startup reachability. Real-pipeline and launcher regressions
+reproduced that omission before the named-step fix.
+
+Regression coverage is in `tests/runtime/external_linker_cache_validation.py`:
+the four flag combinations, conflicts introduced by resolved overrides,
+one-time named-hook registration, real CLI parsing and `resolve_once()`, the
+launcher boundary before model/service access, and previous-handler behavior.
+In the official 0.5.22 plus adapter/plugin container, these fifteen tests and
+the sixteen existing `qwen4_fa3_resolution.py` cases passed (31 total). No
+model was loaded or restarted by these tests. The guide snapshot is rebuilt
+and checked without browser visual QA.
+
+## V4.1 HiSparse and DSPARK migration (2026-11-17)
+
+Source: DAS commits `7ead84f7f6`, `bc2b06fafa`, and `bda41d6895` on
+`feat/dpskv41-hisparse`. Target baseline: official `baa9befa38`, adapter
+`e063ac0`, and plugin `17dcb4a`. The runtime extension belongs to plugin;
+the existing adapter provides the HCU operator and platform compatibility.
+The adapter also isolates the official JIT builder's Ninja child from host
+bootstrap, after cold builds reproduced a native-library shutdown failure
+in the Python Ninja launcher. No official source changes are required, and
+deployment does not import the DAS checkout.
+
+Implementation is under `hcu_sglang/hisparse/`, with existing HCU pool,
+attention, PD decode, and DSPARK owners extended in place. C1/C2 main KV use
+smaller GPU pools and host mirrors indexed by logical FULL pages. Indexer
+payload/scales retain their full logical GPU capacity. Pool sizing prices
+only main KV by `host_to_device_ratio`. PD preserves region order, replaces
+only main-KV pointers with host addresses, and admits requests against the
+minimum C1/C2 hot-buffer plus reserved-page/scratch capacity.
+
+Single-token decode and fixed-width DSPARK share the same logical ownership.
+DSPARK prepares the verify write page, swaps the logical Top-K union per
+source pool, and backs up only accepted records before publishing the step.
+Top-K reuse is scoped to a forward, physical KV source, ratio, and indexer
+group. The LightOp candidate path publishes logical block IDs so sparse-row
+offsets never become KV indices. CUDA Graph capture masks unadmitted rows;
+replay supplies the real per-rank request count, including idle ranks.
+
+The current official coordinator frees the rotated hot/scratch union, whereas
+the migrated V4.1 transactions retain original allocation ownership. The
+V4.1 child coordinator restores its original hot locations before inherited
+cleanup; its speculative owner separately frees original scratch. This is
+covered by GPU reclamation checks over consecutive verify rounds.
+
+Supported scope remains PD decode on HCU, Mooncake, PP=1, CP=1 and DCP=1,
+with separate packed C1/C2 pools. The decode server requires radix caching,
+HiCache, and external linker to be disabled; prefill CUDA Graphs are disabled,
+while full decode Graphs or eager execution are accepted. DSPARK requires
+static, non-adaptive verify, width 2-16, `index_topk` a multiple of 64, and
+`width * index_topk <= 8192`. In this official baseline, DSPARK block size 5
+resolves to verify width 6. These are decode-side restrictions; the prefill
+server need not enable HiSparse and may independently use its supported L3
+configuration with a compatible PD layout.
+
+Activation on an otherwise compatible decode recipe:
+
+```bash
+export SGLANG_RAGGED_VERIFY_MODE=static
+# Append these arguments to the existing PD decode command:
+--enable-hisparse \
+--disable-radix-cache \
+--hisparse-config '{"host_to_device_ratio":2,"device_buffer_size":4096}' \
+--speculative-algorithm DSPARK \
+--speculative-dspark-block-size 5 \
+--cuda-graph-backend-prefill disabled \
+--cuda-graph-backend-decode full
+```
+
+Validation uses `tests/runtime/dsv41_hisparse_cpu.py`,
+`dsv41_hisparse_integration.py`, `dsv41_hisparse_gpu.py`, and
+`dsv41_hisparse_dspark_gpu.py`, with GPU tests opted in via
+`SGLANG_TEST_V41_HISPARSE_GPU=1`. Small HCU tests check byte-identical paged
+transfers, admission and release, source sharing, Graph padding/idle rows,
+and two speculative rounds with accepted/rejected records. Full-model PD
+startup, RDMA transfer between two model servers, generation accuracy, and
+throughput are not established by these tests and remain unverified. No
+production server or launch script is restarted or changed by validation.
+
+The applied online tree passed 113 focused tests (95 CPU and 18 small-GPU
+cases, plus 12 subtests), with a clean process exit. Adapter Ninja/TVM-FFI
+regressions passed 15 cases. The complete adapter bootstrap plus plugin
+also reported 8 DSPARK GPU cases passed, but its main interpreter crashed
+at shutdown in `rtnl_tc_unregister`; an import-only adapter process without
+executing HiSparse also reproduced that shutdown failure. This unresolved
+native cleanup issue is not counted as a clean combined-process pass.
+Both repositories passed their L0 structural gates (adapter retains 31
+pre-existing environment-access warnings). The generated guide passed its
+snapshot check; browser layout inspection was not performed for this
+runtime-only change.
+
+Deployment must retain the existing plugin entry-point metadata on
+`PYTHONPATH` (or an installed editable plugin). A source path alone does
+not register `hcu` with SGLang's entry-point discovery. Parameter-resolution
+probes must use the same complete bootstrap paths as the launch recipe.
+
+The V4.1 target coordinator obtains its CPU group from
+`sglang.srt.layers.dp_attention.get_dp_tp_group`, matching the official
+0.5.22 ModelRunner. The integration regression exercises the target hook
+without allocating model weights or starting a distributed job.
+
+## 2026-11-19 HCU V4 HiCache Bidirectional AOT Transfers
+
+The adapter MLA transfer wrappers now delegate to the installed native AOT
+operators, matching the DAS GPU-index, pointer-table and byte-stride contract.
+Empty transfers return before launching the native kernel. The plugin hooks
+both V4 paged and state host pools on HCU with page-first layout, disables
+staged-JIT write-back and avoids allocating its staging buffer. Other layouts
+and platforms call the original initializer. Missing native schemas fail
+explicitly; there is no silent fallback to cross-device torch indexing.
+
+Validation: two adapter bridge tests and 20 GPU roundtrip combinations passed
+(page-first/layer-first, 1/3 layers, 32/40/656/17408/149760 bytes per row).
+Tests use shuffled page mappings, check untouched rows, and execute on a
+non-default stream with an event completion fence. Three plugin tests passed
+against the registered official methods and unrelated-platform/layout fallback.
+The installed binary emitted a launch-bounds warning (1024 threads versus 256)
+but all byte comparisons passed and both test processes exited successfully.
+Full-model restart, multi-round recovery, multi-GPU transfer and performance
+validation remain pending. No official source or launch script was changed.
+
+### Follow-up: Restore Official Automatic Write-back Selection
+
+The bidirectional-AOT override described above has been removed at the user's
+request. V4 paged and state host pools now use the unmodified official staging
+initializer: eligible pools select staged JIT when its module loads, and AOT
+when the eligibility/load probe returns false. The repaired adapter AOT
+wrappers remain in place, including the page-first host-to-device load path.
+This is not a fallback for errors during staging allocation or kernel execution.
+The selection regression covers successful/failed module loading and both
+official pool dispatch branches with mocks; it does not validate JIT GPU data
+movement or full-model behavior. Existing services require a restart to pick
+up this change. No official source or launch script is modified.
+
+## 2026-11-30 Upstream Rebase Verification
+
+The local plugin changes were rebased onto `ebe2977` from
+`HYGON-AI/sglang-plugin-das:proj/deepseek4.1`, alongside the adapter changes
+rebased onto `0c55b81` from `HYGON-AI/adapter-das:release/sglang_v0.5.22`.
+Graph initialization retains both the local V4.1 HiSparse coordinator setup
+and the upstream FP8 decode-gather guard on BF16 FlashMLA workspaces. The
+adapter retains native MLA AOT wrappers and their pointer/stride contract;
+official automatic staged-JIT eligibility remains unchanged in the plugin.
+Both upstream and local development notes are retained in the generated guide.
+
+CPU verification passed four extracted-wrapper argument/dispatch tests and
+the graph-initialization regression in
+`tests/runtime/test_dsv41_hisparse_graph_init.py` (12 flag combinations).
+These tests use mocks and do not execute native kernels. Changed Python
+files passed syntax parsing, and the generated guide passed its snapshot
+check. Container-based validation did not complete and was stopped. GPU
+transfers, CUDA Graph replay, full-model inference and browser rendering were
+not tested for this rebase. No running service or official SGLang source was
+modified.

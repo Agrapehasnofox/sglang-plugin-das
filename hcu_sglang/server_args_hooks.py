@@ -269,6 +269,22 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
 _RESOLUTION_REGISTERED = False
 
 
+def _validate_external_linker_cache(view):
+    if view.enable_unified_cache_external_linker and view.disable_radix_cache:
+        raise ValueError(
+            "--enable-unified-cache-external-linker requires radix cache; "
+            "remove --disable-radix-cache."
+        )
+    return {}
+
+
+def _cache_resolution(server_args, previous):
+    _validate_external_linker_cache(_resolving_view(server_args))
+    result = previous(server_args)
+    _validate_external_linker_cache(_resolving_view(server_args))
+    return result
+
+
 def _hcu_model_defaults(server_args, hf_config):
     return after_deepseek_family_overrides({}, server_args, hf_config)
 
@@ -355,6 +371,8 @@ def register() -> None:
         around_check_mega_moe_compat, HookType.AROUND)
     if not _RESOLUTION_REGISTERED:
         for name, wrapper in (
+            ("handle_hicache_ratio_default", _cache_resolution),
+            ("handle_cache_compatibility", _cache_resolution),
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
