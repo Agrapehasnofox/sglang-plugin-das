@@ -138,6 +138,7 @@ def prepare_w8a8_int8_deepgemm_weights(layer: torch.nn.Module) -> None:
     layer._w8a8_int8_deepgemm_repacked = True
     layer._w8a8_int8_deepgemm_arch = arch
     layer._w8a8_int8_deepgemm_asm = use_asm
+    layer._w8a8_int8_deepgemm_pair32 = shared_pair32_layout
     layer._w8a8_int8_deepgemm_has_contiguous = need_contiguous_layout
     layer._w8a8_int8_deepgemm_has_masked = need_masked_layout
 
@@ -149,6 +150,15 @@ def prepare_w8a8_int8_deepgemm_weights(layer: torch.nn.Module) -> None:
 
 
 def run_w8a8_int8_contiguous_gemm(layer, a, b, output, m_indices):
+    if getattr(layer, "_w8a8_int8_deepgemm_pair32", False):
+        from deepgemm.m_group_gemm_nt_contiguous import (
+            m_grouped_int8_gemm_nt_contiguous_wasp_pair32,
+        )
+
+        return m_grouped_int8_gemm_nt_contiguous_wasp_pair32(
+            a, b, output, m_indices,
+        )
+
     from deepgemm import m_grouped_i8_gemm_nt_contiguous
 
     return m_grouped_i8_gemm_nt_contiguous(

@@ -5145,6 +5145,41 @@ SGLang v0.5.22 基线为 `baa9bef`，adapter 为 `692a210`，plugin 基线为 `3
 开启时两版均比较 1 次，请求槽位、填充行和输出 dtype 一致。
 整模型 HCU Graph、重抓 trace 和端到端性能尚未验证。
 
+## 2026-11-29 W8A8 INT8 pair32 contiguous dispatch
+
+The release baseline is `f6d5d9910683f7f3e78cb4ffa989dcf8b6cdbce5`.
+Its INT8 preparation already packs non-ASM gfx936/gfx938 auto/low-latency
+weights with `pack_i8_weight_pair32`. However, contiguous execution still
+calls `m_grouped_i8_gemm_nt_contiguous(..., shuffle_unique=0)` unconditionally.
+With DeepGEMM `fc246fc`, that generic gfx936 route selects the ASM interface,
+which expects a three-dimensional weight instead of the prepared pair32
+layout. Auto-mode prefill therefore fails before producing a MoE result.
+
+Preparation now records whether it selected the shared pair32 layout.
+The contiguous helper uses `m_grouped_int8_gemm_nt_contiguous_wasp_pair32`
+for that layout. Other prepared layouts retain their existing generic call.
+The current release's masked public interface and existing packing are
+preserved; no extra packing or new layout conversion is introduced.
+
+Validation used gfx936, the installed DeepGEMM `fc246fc` code-object-v5
+extension and official SGLang `baa9befa381511cd4d56f83980951e5a45fffc6d`.
+The focused real-GPU test reproduced the generic-interface shape rejection
+before this fix. After the fix, all three new GPU tests passed: contiguous
+auto/normal MoE, masked auto/low-latency MoE including an empty expert, and
+CUDA Graph replay with changed activations, scales and token counts. Results
+are compared against independent Torch GEMM references. The tests also check
+idempotent preparation, non-persistent buffers and shared auto-mode storage.
+The existing compressed-INT8 suite passed all 16 tests. The existing layer/MoE
+suite passed 12 tests with its separate owned-GPU-lane test skipped.
+
+Changes are limited to the layout-owned contiguous dispatch, its GPU
+regression and this record plus the generated guide. Evidence is kept outside
+Git in `artifacts/env-cleanup-20261129/release-*.log` in the deployment work
+directory. These are component checks against the release checkout. The
+running deployment uses its earlier plugin checkout with the equivalent INT8
+repair and separately installed native packages; it is not an end-to-end
+validation of all intervening release changes. gfx938 execution, multi-node
+DeepEP transport, broad model accuracy and performance are unvalidated here.
 ## HCU SageAttention 公共后端
 
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
