@@ -132,6 +132,12 @@ Wan 的 `sla_attn` 默认沿用插件的 `sla_skip_linear=true`：不创建 `pro
 其新增投影参数按社区初始零值物化。该跳过能力限定于 HCU Wan 的普通 SLA，
 不改变其他模型或 SageSLA 的计算。
 
+### HCU SageAttention 可选依赖
+
+安装与 Python、Torch 和 DTK 匹配的 `sageattention-das` wheel。
+MiniMax-H3 使用 `--component-attention-backends text_encoder=torch_sdpa,transformer=sage_attn`。
+未安装或缺少所需 API 时，平台按已有默认配置选择后端。
+
 wheel 的包应来自 `$SITE/hcu_sglang`，editable 应来自 `$PLUGIN/hcu_sglang`；官方应来自指定 OFFICIAL。再检查实际服务用户的设备权限：
 
 ```bash

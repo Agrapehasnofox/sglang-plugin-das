@@ -5144,3 +5144,9 @@ SGLang v0.5.22 基线为 `baa9bef`，adapter 为 `692a210`，plugin 基线为 `3
 关闭 PP Spec 时每次 VERIFY 的掩码比较从 1 次降到 0 次，默认索引保持一致。
 开启时两版均比较 1 次，请求槽位、填充行和输出 dtype 一致。
 整模型 HCU Graph、重抓 trace 和端到端性能尚未验证。
+
+## HCU SageAttention 公共后端
+
+HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
+变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
+安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。

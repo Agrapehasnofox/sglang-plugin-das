@@ -10,7 +10,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928")
+_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a")
 _FP8_ARCHS = ("gfx938",)
 
 
