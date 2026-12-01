@@ -111,7 +111,10 @@ from hcu_sglang.mem_cache.common import (
     restore_kv_cache,
     suffix_page_indices,
 )
-from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+from hcu_sglang.mem_cache.hcu_v4_pool import (
+    DeepSeekV4TokenToKVPool,
+    uses_draft_swa_ring,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from hcu_sglang.mem_cache.cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
@@ -2191,9 +2194,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ]
 
             def _swa_payload():
-                window_size = self.scheduler.sliding_window_size
+                request_window = getattr(self.token_to_kv_pool, "request_window", None)
+                window_size = (
+                    self.scheduler.sliding_window_size
+                    if request_window is None
+                    else self.token_to_kv_pool.sliding_window
+                )
                 window_start = max(total_prefix_len, seq_len - window_size)
                 window_start = page_align_floor(window_start, page_size)
+                if request_window is not None and uses_draft_swa_ring():
+                    return request_window.page_indices(
+                        int(decode_req.req.kv.req_pool_idx), window_start, seq_len
+                    )
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx, window_start:seq_len
                 ]
@@ -4452,6 +4464,7 @@ _METHODS["HybridMambaDecodeReqToTokenPool.__init__"] = HybridMambaDecodeReqToTok
 HybridMambaDecodeReqToTokenPool = _NATIVE.HybridMambaDecodeReqToTokenPool
 _REPLACEMENTS["DecodeRequest"] = DecodeRequest
 _METHODS["DecodePreallocQueue.__init__"] = DecodePreallocQueue.__init__
+_METHODS["DecodePreallocQueue._uses_swa_tail_prealloc"] = DecodePreallocQueue._uses_swa_tail_prealloc
 _METHODS["DecodePreallocQueue._release_matched_prefix_lock"] = DecodePreallocQueue._release_matched_prefix_lock
 _METHODS["DecodePreallocQueue._uses_dsv4_decode_radix_cache"] = DecodePreallocQueue._uses_dsv4_decode_radix_cache
 _METHODS["DecodePreallocQueue._dsv4_safe_prefix_len"] = DecodePreallocQueue._dsv4_safe_prefix_len
@@ -4505,6 +4518,7 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeReqToTokenPool.__init__", _METHODS["DecodeReqToTokenPool.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.HybridMambaDecodeReqToTokenPool.__init__", _METHODS["HybridMambaDecodeReqToTokenPool.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.__init__", _METHODS["DecodePreallocQueue.__init__"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._uses_swa_tail_prealloc", _METHODS["DecodePreallocQueue._uses_swa_tail_prealloc"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager", _METHODS["DecodePreallocQueue._init_kv_manager"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._match_prefix_and_lock", _METHODS["DecodePreallocQueue._match_prefix_and_lock"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._create_receiver_and_enqueue", _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"], HookType.REPLACE)

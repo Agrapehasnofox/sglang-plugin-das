@@ -116,8 +116,18 @@ def configure_bf16_decode_gather(backend, is_hcu):
     backend._dsv4_lightop_bf16_gather = native
     backend._dsv4_lightop_kvcache_op = None
     backend._dsv4_bf16_flashmla_workspaces = {}
+    dedup_env = envs.SGLANG_DSV4_HCU_BF16_GATHER_DEDUP
+    dedup_explicit = dedup_env.is_set()
+    backend._dsv4_bf16_gather_dedup = dedup_env.get()
+    backend._dsv4_bf16_gather_dedup_max_queries = envs.SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES.get()
+    backend._dsv4_bf16_gather_dedup_state = {}
+    backend._dsv4_bf16_gather_dedup_warned = False
     if native and not enabled:
         raise RuntimeError("SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER requires SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA=1")
+    if backend._dsv4_bf16_gather_dedup and not native:
+        if dedup_explicit:
+            raise RuntimeError("SGLANG_DSV4_HCU_BF16_GATHER_DEDUP requires SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER=1")
+        backend._dsv4_bf16_gather_dedup = False
     if not enabled:
         return
     if not is_hcu:
@@ -134,11 +144,21 @@ def configure_bf16_decode_gather(backend, is_hcu):
         if missing and lightop.is_set():
             raise RuntimeError(f"Requested LightOp gather is missing {', '.join(missing)}")
         if missing:
+            if dedup_explicit and backend._dsv4_bf16_gather_dedup:
+                raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing)}")
             logger.warning("LightOp lacks %s, using Triton for DSV4 gather", ", ".join(missing))
             backend._dsv4_lightop_bf16_gather = False
+            backend._dsv4_bf16_gather_dedup = False
         else:
+            dedup_ops = ("dsv4_gather_upconvert_dedup_k_cache_paged", "dsv4_gather_upconvert_dual_dedup_k_cache_paged")
+            missing_dedup = [name for name in dedup_ops if not callable(getattr(op, name, None))]
+            if missing_dedup:
+                if dedup_explicit and backend._dsv4_bf16_gather_dedup:
+                    raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing_dedup)}")
+                logger.warning("LightOp lacks %s; DSV4 BF16 gather dedup disabled", ", ".join(missing_dedup))
+                backend._dsv4_bf16_gather_dedup = False
             backend._dsv4_lightop_kvcache_op = op
-    provider = "LightOp" if backend._dsv4_lightop_bf16_gather else "Triton"
+    provider = ("LightOp dedup" if backend._dsv4_bf16_gather_dedup else "LightOp") if backend._dsv4_lightop_bf16_gather else "Triton"
     logger.info("Enabled DSV4 %s FP8 KV gather/upconvert for BF16 FlashMLA", provider)
 
 

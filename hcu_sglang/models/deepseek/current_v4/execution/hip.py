@@ -22,17 +22,91 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_gfx95_dense as gfx95_dense
-from hcu_sglang.models.deepseek.current_v4.execution.fused_mhc import (  # noqa: F401  deepseek_v4 reaches apply_attention_mhc through this module
-    apply_attention_mhc,
+from torch.profiler import record_function
+from hcu_sglang.layers.fused_rms_quant import (
+    is_lightop_rms_fp8_quant_available,
+    is_lightop_sglang_rms_quant_available,
+    linear_takes_fp8_operand,
+    opt_into_int8_operand,
+    rms_norm_fp8_operand,
+    rms_norm_int8_operand,
+    rms_norm_strided_fp8_operand,
+    rms_norm_strided_int8_operand,
+)
+from hcu_sglang.models.deepseek.current_v4.execution.fused_mhc import (
+    MHC_HIDDEN_SIZE,
+    norm_hosting_sinkhorn,
+    norm_hosting_sinkhorn_operand,
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
+from hcu_sglang.utils.detection import is_hcu
 
 live_rows = gfx95_dense.live_rows
 wo_a_fp8_grid_matmul = gfx95_dense.wo_a_fp8_grid_matmul
 wo_b_emits_mxfp8 = gfx95_dense.wo_b_emits_mxfp8
 
 _is_gfx95_supported = is_gfx95_supported()
+_is_hcu = is_hcu()
+_hcu_strided_qnorm = _is_hcu and envs.SGLANG_HCU_OPT_QNORM_STRIDED.get()
+
+
+def _hcu_fusion_on(env) -> bool:
+    return _is_hcu and (env.get() if env.is_set() else True)
+
+
+def fused_rmsnorm_fp8_operand_eligible(*linears) -> bool:
+    return bool(
+        _hcu_fusion_on(envs.SGLANG_USE_FUSED_RMS_QUANT)
+        and is_lightop_rms_fp8_quant_available()
+        and linears
+        and all(linear_takes_fp8_operand(linear) for linear in linears)
+    )
+
+
+def fused_rmsnorm_int8_operand_eligible(*linears) -> bool:
+    return bool(
+        _hcu_fusion_on(envs.SGLANG_USE_FUSED_RMS_QUANT)
+        and is_lightop_sglang_rms_quant_available()
+        and linears
+        and all(opt_into_int8_operand(linear) for linear in linears)
+    )
+
+
+def init_wo_small_op_fusion(attn) -> None:
+    if not (attn.is_dsv41 and envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get()):
+        return
+    from hcu_sglang.layers.quantization import channelwise_fp8 as fp8
+
+    heads, groups, dim = attn.n_local_heads, attn.n_local_groups, attn.head_dim
+    rope_dim = attn.qk_rope_head_dim
+    if not (
+        heads > 0
+        and groups > 0
+        and heads % groups == 0
+        and dim > 0
+        and dim % 2 == 0
+        and 0 < rope_dim <= dim
+        and rope_dim % 2 == 0
+        and heads // groups * dim <= 16384
+    ):
+        return
+    attn.fuse_fp8_small_ops = bool(
+        attn.wo_a_channelwise_fp8 and fp8.transform_quant_available()
+    )
+    if attn.wo_b.input_is_parallel:
+        attn.fuse_wo_b_fp8 = attn.fuse_fp8_small_ops and linear_takes_fp8_operand(
+            attn.wo_b
+        )
+
+
+def init_fused_rmsnorm_operand(attn) -> None:
+    attn.fused_rmsnorm_fp8_operand = attn.is_dsv41 and (
+        fused_rmsnorm_fp8_operand_eligible(attn.wq_b)
+    )
+    attn.fused_rmsnorm_int8_operand = attn.is_dsv41 and (
+        fused_rmsnorm_int8_operand_eligible(attn.wq_b)
+    )
 
 
 # ---- MqaAttentionBase / MQALayer ----
@@ -45,6 +119,7 @@ def init_mqa_layer(attn, quant_config) -> None:
     attn.fused_rmsnorm_fake_quant = gfx95_dense.fused_rmsnorm_fake_quant_eligible(
         quant_config
     )
+    init_fused_rmsnorm_operand(attn)
     attn._wq_b_native_consumer_checked = False
     attn._wq_b_native_consumer = False
     attn._wo_b_fp8_grid_operand = None
@@ -74,6 +149,31 @@ def q_norm_for_wq_b(attn, q_lora: torch.Tensor) -> Tuple[torch.Tensor, object]:
     consumes); on the gfx950 32-block route the second is already on the fp8 grid."""
     if attn.fused_rmsnorm_fake_quant:
         return gfx95_dense.q_norm_fake_quant(attn, q_lora)
+    if attn.fused_rmsnorm_fp8_operand:
+        if (
+            envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get()
+            or _hcu_strided_qnorm
+        ) and not q_lora.is_contiguous():
+            with record_function("dsv4_qnorm_strided_fp8_fused"):
+                result = rms_norm_strided_fp8_operand(q_lora, attn.q_norm)
+            if result is not None:
+                return result
+        q_lora = q_lora.contiguous()
+        with record_function("dsv4_qnorm_fp8_fused"):
+            operand = rms_norm_fp8_operand(q_lora, attn.q_norm)
+        if operand is not None:
+            return q_lora, operand
+    if attn.fused_rmsnorm_int8_operand:
+        if envs.SGLANG_OPT_DSV41_SMALL_OP_FUSION.get() and not q_lora.is_contiguous():
+            with record_function("dsv4_qnorm_strided_int8_fused"):
+                operand = rms_norm_strided_int8_operand(q_lora, attn.q_norm)
+            if operand is not None:
+                return operand.x, operand
+        q_lora = q_lora.contiguous()
+        with record_function("dsv4_qnorm_int8_fused"):
+            operand = rms_norm_int8_operand(q_lora, attn.q_norm)
+        if operand is not None:
+            return q_lora, operand
     q_lora = attn.q_norm(q_lora)
     return q_lora, q_lora
 
@@ -165,8 +265,40 @@ def init_decoder_layer(layer, quant_config) -> None:
     layer._wqkv_a_native_consumer_checked = False
     layer._wqkv_a_native_consumer = False
     layer.hc_boundary_fused = (
-        _is_gfx95_supported and layer.hc_pre_from_prev_sublayer and layer.hc_mult == 4
+        (_is_gfx95_supported or (_is_hcu and envs.SGLANG_HCU_FUSED_MHC_BOUNDARY.get()))
+        and layer.hc_pre_from_prev_sublayer
+        and layer.hc_mult == 4
     )
+    if (
+        _is_hcu
+        and layer.hc_boundary_fused
+        and layer.config.model_type == "deepseek_v41"
+        and layer.config.hidden_size == MHC_HIDDEN_SIZE
+        and _hcu_fusion_on(envs.SGLANG_USE_FUSED_RMS_QUANT)
+    ):
+        attn = layer.self_attn
+        attn_linears = [attn.wqkv_a] if attn.fuse_wqa_wkv else [attn.wq_a, attn.wkv]
+        layer.attn_norm_fp8_operand, layer.attn_norm_int8_operand = (
+            _norm_operand_route(attn_linears)
+        )
+        shared_experts = getattr(layer.mlp, "shared_experts", None)
+        if shared_experts is not None:
+            layer.ffn_norm_fp8_operand, layer.ffn_norm_int8_operand = (
+                _norm_operand_route([shared_experts.gate_up_proj])
+            )
+
+
+def _norm_operand_route(linears) -> Tuple[bool, bool]:
+    if all(linear_takes_fp8_operand(linear) for linear in linears):
+        return True, False
+    return False, all(opt_into_int8_operand(linear) for linear in linears)
+
+
+def fused_boundary_allowed(forward_batch, tail) -> bool:
+    if not _is_hcu:
+        return True
+    mode = forward_batch.forward_mode
+    return tail is None and (mode.is_decode_or_idle() or mode.is_target_verify())
 
 
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:
@@ -225,6 +357,16 @@ def input_norm(
         return hidden_states, x_quant
     if layer.fused_rmsnorm_fake_quant:
         return gfx95_dense.input_norm_fake_quant(layer, hidden_states, coefficients)
+    if _is_hcu and coefficients is not None:
+        if layer.attn_norm_fp8_operand or layer.attn_norm_int8_operand:
+            return norm_hosting_sinkhorn_operand(
+                layer.input_layernorm,
+                hidden_states,
+                coefficients,
+                int8=layer.attn_norm_int8_operand,
+            )
+        norm = norm_hosting_sinkhorn(layer.input_layernorm, hidden_states, coefficients)
+        return norm, None
     if coefficients is not None:
         coefficients.materialize()
     return layer.input_layernorm(hidden_states), None

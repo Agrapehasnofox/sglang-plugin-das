@@ -200,6 +200,8 @@ def register() -> None:
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()
+    from hcu_sglang.mem_cache import dsv41_request_window
+    dsv41_request_window.register_hooks()
     bailing_moe.register()
     dspark.register_hooks()
     hunyuan.register_hooks()

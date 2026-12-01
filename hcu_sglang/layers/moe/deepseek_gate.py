@@ -85,10 +85,14 @@ def __init__(
         )
     if N._is_cpu and N._is_cpu_amx_available:
         self.quant_method = N.PackWeightMethod(weight_names=["weight"])
-    self.tiny_router_gemm_max_tokens = N.tiny_router_gemm_max_tokens(
-        num_experts=config.n_routed_experts,
-        hidden_size=config.hidden_size,
-        weight_dtype=self.weight.dtype,
+    self.tiny_router_gemm_max_tokens = (
+        -1
+        if _is_hcu
+        else N.tiny_router_gemm_max_tokens(
+            num_experts=config.n_routed_experts,
+            hidden_size=config.hidden_size,
+            weight_dtype=self.weight.dtype,
+        )
     )
     # Rows up to which the ROCm split-K router serves the gate (-1: never)
     self.rocm_router_max_tokens = (
@@ -127,7 +131,7 @@ def forward(
     ):
         return N.F.linear(hidden_states, self.weight, None)
 
-    if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
+    if not _is_hcu and hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
         logits = N.tiny_gemm_bf16(
             hidden_states,
             self.weight,

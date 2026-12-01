@@ -23,6 +23,7 @@ _is_hcu = is_hcu()
 _use_aiter = _use_aiter and not _is_hcu
 if _is_hcu:
     _is_cuda = False
+    from hcu_sglang.models.deepseek.current_v4.execution import hip as _hip
 _wo_a_fp8_mxscale_prequant = None
 if _wo_a_fp8_mxscale is not None:
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8 as wo_a_ops
@@ -138,8 +139,11 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
 bcg_deepseek_v4_low_ratio_sources = eager_on_graph(True)(deepseek_v4_low_ratio_sources)
 
 class MqaAttentionBase(nn.Module):
-    # Class-level default for subclasses that read it without running __init__.
     wo_a_fp8: bool = False
+    fuse_int8_small_ops: bool = False
+    fuse_wo_b_int8: bool = False
+    fuse_fp8_small_ops: bool = False
+    fuse_wo_b_fp8: bool = False
 
     def __init__(
         self,
@@ -317,6 +321,8 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        if _is_hip or _is_hcu:
+            _hip.init_wo_small_op_fusion(self)
 
         from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 
@@ -672,7 +678,7 @@ class MQALayer(MqaAttentionBase):
         self._hcu_qnorm_strided = (
             self._hcu_qnorm_fp8 and envs.SGLANG_HCU_OPT_QNORM_STRIDED.get()
         )
-        if _is_hip:
+        if _is_hip or _is_hcu:
             _hip.init_mqa_layer(self, quant_config)
 
         # KV cache write is always fused into the K kernel
@@ -839,7 +845,7 @@ class MQALayer(MqaAttentionBase):
             result = dsv41_qnorm_fp8_operand(q, self.q_norm, self._hcu_qnorm_strided)
             if result is not None:
                 return result
-        if _is_hip:
+        if _is_hip or _is_hcu:
             return _hip.q_norm_for_wq_b(self, q)
         method = self.wq_b.quant_method
         if (
@@ -1765,7 +1771,7 @@ class MQALayer(MqaAttentionBase):
                 or x.shape[0] <= self._multi_stream_bs_limit
             )
             and not is_cp_active(forward_batch)
-            and not (_is_hip and self.compressor is None)
+            and not ((_is_hip or _is_hcu) and self.compressor is None)
             and self.compress_ratio not in (1, 2)
         ) or (
             _is_npu
@@ -1870,7 +1876,7 @@ class MQALayer(MqaAttentionBase):
         else:
             kernel_num_heads = (
                 self.n_local_heads
-                if _is_hip and not unified and _hip.skip_head_pad(self)
+                if (_is_hip or _is_hcu) and not unified and _hip.skip_head_pad(self)
                 else self._kernel_num_heads(x.shape[0])
             )
             if kernel_num_heads != self.n_local_heads:
@@ -1917,7 +1923,7 @@ class MQALayer(MqaAttentionBase):
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
-            if _is_hip:
+            if _is_hip or _is_hcu:
                 q = self._forward_prepare_multi_stream_hip(
                     x,
                     positions,
@@ -2107,6 +2113,15 @@ class MQALayer(MqaAttentionBase):
                 and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
+            fp8_input_quant_args = None
+            if self.fuse_fp8_small_ops and inv_rope is None and not fuse_rope_wo_a:
+                fp8_input_quant_args = channelwise_fp8.rope_grouped_input(
+                    o,
+                    self.freqs_cis,
+                    positions,
+                    self.n_local_groups,
+                    self.qk_rope_head_dim,
+                )
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -2118,8 +2133,9 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
+            elif fp8_input_quant_args is not None:
+                pass
             elif inv_rope is None and not fuse_rope_wo_a:
-                # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
                     None,
@@ -2131,7 +2147,14 @@ class MQALayer(MqaAttentionBase):
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
             if self.wo_a_channelwise_fp8:
-                o = channelwise_fp8.grouped(o, self.wo_a, self.n_local_groups, self.o_lora_rank)
+                o = channelwise_fp8.grouped(
+                    o,
+                    self.wo_a,
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    quantized=fp8_input_quant_args,
+                    quantize_output=(self.fuse_wo_b_fp8 and not get_forward().sp_active),
+                )
             elif self.wo_a_int8:
                 o = channelwise_int8.grouped(
                     o, self.wo_a, self.n_local_groups, self.o_lora_rank

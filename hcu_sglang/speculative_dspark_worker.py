@@ -1426,7 +1426,7 @@ class _WorkerMethods:
                 tp_sync=self._tp_sync,
                 fused_argmax=target_is_dsv41,
                 simulated_correct_len=self._simulated_correct_len,
-                simulate_fold=_is_hip and envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                simulate_fold=(_is_hip or _is_hcu) and envs.SGLANG_DSPARK_SIMULATE_FOLD.get() and "simulate_fold" in inspect.signature(DsparkVerifyEpilogue).parameters,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -1442,7 +1442,7 @@ class _WorkerMethods:
             )
 
         self._simulate_acc_greedy = (
-            _is_hip
+            (_is_hip or _is_hcu)
             and self._simulate_acc_len > 0
             and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
         )
@@ -2498,10 +2498,24 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+def around_accept_and_finalize(original, self, *args, **kwargs):
+    if _is_hcu and not kwargs.get('folded_accept', False) and self._simulated_correct_len is not None:
+        kwargs = dict(kwargs)
+        kwargs['sampling_info'] = None
+    return original(self, *args, **kwargs)
+
+
 def register_hooks():
     global _REGISTERED
     if _REGISTERED or not is_hcu():
         return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    HookRegistry.register(
+        'sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.accept_and_finalize',
+        around_accept_and_finalize,
+        HookType.AROUND,
+    )
     C.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()
