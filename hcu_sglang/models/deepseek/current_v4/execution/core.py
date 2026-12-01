@@ -1069,7 +1069,20 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             and forward_batch.forward_mode.is_extend()
         )
         if self.engram_hasher is not None:
-            if cp_extend:
+            if forward_batch.forward_mode.is_idle():
+                # Eager DP padding can give an idle rank nonempty token rows.
+                # Do not hash/update request history, but keep the embedding
+                # lookup below: its TP-sharded table uses DP collectives.
+                hash_ids = torch.zeros(
+                    (
+                        input_ids.shape[0],
+                        self.engram_hasher.primes.shape[0],
+                        self.engram_hasher.offsets.shape[1],
+                    ),
+                    dtype=torch.int64,
+                    device=input_ids.device,
+                )
+            elif cp_extend:
                 # n-gram hashing needs each token's predecessors: hash the whole prompt
                 # Legacy HCU round-robin metadata has total_seq_lens=0. Keep its
                 # global execution padding, matching forward_batch.positions;

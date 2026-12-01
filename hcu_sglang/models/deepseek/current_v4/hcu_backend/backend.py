@@ -1422,6 +1422,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         from sglang.srt.model_executor.runner_utils.capture_mode import skip_low_ratio_indexer
+        if getattr(self.hisparse_coordinator, "is_dsv41", False):
+            self.hisparse_coordinator.reset_swap_cache()
         if isinstance(self.forward_metadata, DSV4RawVerifyMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_verify(raw_metadata=self.forward_metadata, online_c128_state_slot_offset=self.online_c128_mtp.state_slot_offset())
             self.tail_forward_metadata = None
@@ -1432,6 +1434,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if isinstance(metadata, DSV4Metadata):
             core = metadata.core_metadata
             for ratio in core.low_ratios:
+                if getattr(self.hisparse_coordinator, "is_dsv41", False) and core.sparse_raw_indices(ratio) is None:
+                    setattr(core, f"c{ratio}_sparse_raw_indices", torch.full_like(core.sparse_page_indices(ratio), -1))
                 if skip_low_ratio_indexer(ratio):
                     fill_all_compressed_indices(core.page_table, core.sparse_topk_lengths(ratio), core.sparse_page_indices(ratio), compress_ratio=ratio, page_size=core.page_size, raw_indices=core.sparse_raw_indices(ratio))
         if isinstance(metadata, DSV4Metadata) and forward_batch.out_cache_loc is not None:
@@ -1459,6 +1463,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         return BuildBlockSeqLensCausal.execute(seq_lens=seq_lens, block_size=block_size, device=self.cuda_int32_kwargs['device'])
 
     def init_forward_metadata_out_graph(self, forward_batch: ForwardBatch, in_capture: bool=False) -> None:
+        if getattr(self.hisparse_coordinator, "is_dsv41", False):
+            self.hisparse_coordinator.reset_swap_cache()
         bucket = _GraphBucket.of(forward_batch.forward_mode)
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
@@ -1767,6 +1773,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         return held
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        if getattr(self.hisparse_coordinator, "is_dsv41", False):
+            self.hisparse_coordinator.init_cuda_graph_state(max_bs)
         if self._dsv4_bf16_flashmla_decode and not self._dsv41_fp8_decode_gather:
             self._allocate_dsv4_bf16_flashmla_workspace('combined', max_num_tokens, ceil_align(SWA_WINDOW, PAGE_INDEX_ALIGNED_SIZE))
             self._allocate_dsv4_bf16_flashmla_workspace('combined', max_num_tokens, ceil_align(SWA_WINDOW, PAGE_INDEX_ALIGNED_SIZE) + ceil_align(self.c4_topk, PAGE_INDEX_ALIGNED_SIZE))
@@ -1991,12 +1999,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         kv_cache = pool.get_extra_key_buffer_for_write(layer_id)
         page_size = pool.get_extra_key_page_size(layer_id)
         kv_layout = KVLayout.UNIFORM_FP8 if pool.uniform_fp8 else pool.get_extra_key_layout(layer_id)
+        kv_write_loc = core.raw_out_loc
+        if getattr(self.hisparse_coordinator, "is_dsv41", False):
+            kv_write_loc = pool.kv_pools[layer.compress_ratio].remap_fused_write_loc(core.raw_out_loc, pos)
         if layer.compress_ratio == 1:
-            latent = c1_decode_norm_rope_store(compressor.wkv(x), compressor.norm.weight.data, pos, core.raw_out_loc, compressor.norm.eps, freqs_cis, kv_cache, page_size=page_size, layout=kv_layout)
+            latent = c1_decode_norm_rope_store(compressor.wkv(x), compressor.norm.weight.data, pos, kv_write_loc, compressor.norm.eps, freqs_cis, kv_cache, page_size=page_size, layout=kv_layout)
             out_loc = core.c1_out_loc
         else:
             state = pool.get_attention_compress_states(layer_id)
-            args = (compressor.project_fused(x), state.kv_score_buffer.kv_score, compressor.norm.weight.data, pos, req, core.raw_out_loc, compressor.norm.eps, freqs_cis, kv_cache)
+            args = (compressor.project_fused(x), state.kv_score_buffer.kv_score, compressor.norm.weight.data, pos, req, kv_write_loc, compressor.norm.eps, freqs_cis, kv_cache)
             if extend_offsets is None:
                 latent = c2_decode_norm_rope_store(*args, page_size=page_size, ring_size=state.ring_size, draft_len=draft_len, layout=kv_layout)
             else:
@@ -2089,6 +2100,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         pool.set_extra_key_buffer_fused(layer_id=layer.layer_id, loc=slots, cache_k=latent)
 
     def _low_ratio_index_topk(self, layer, x, q_lora, req, pos, forward_batch, *, rows_per_request=None) -> None:
+        if getattr(self.hisparse_coordinator, "is_dsv41", False):
+            self.hisparse_coordinator.reset_swap_cache(layer.compress_ratio)
         if _is_hcu:
             return self._hcu_low_ratio_index_topk(layer, x, q_lora, req, pos, forward_batch)
         is_source = layer.indexer.is_candidate_source
@@ -3111,7 +3124,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         return result
 
     def _forward_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: RadixAttention, forward_batch: ForwardBatch, compress_ratio: Literal[0, 1, 2, 4, 128], save_kv_cache: bool=True, attn_sink: Optional[torch.Tensor]=None, cos_sin_cache: Optional[torch.Tensor]=None, **_) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        if self.mtp_enabled and forward_batch.forward_mode.is_idle():
+        if (self.mtp_enabled or getattr(self.hisparse_coordinator, "is_dsv41", False)) and forward_batch.forward_mode.is_idle():
             return q.new_empty((q.shape[0], q.shape[1], layer.v_head_dim), dtype=torch.bfloat16 if self.trtllm_attn else q.dtype)
         assert k is v, 'DeepseekV4 shares k and v'
         swa_k = k
@@ -3129,6 +3142,16 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
                 extra_indices = core_attn_metadata.sparse_page_indices(compress_ratio)
                 extra_topk_lengths = core_attn_metadata.sparse_topk_lengths(compress_ratio)
+                if getattr(self.hisparse_coordinator, "is_dsv41", False):
+                    is_verify = forward_batch.forward_mode.is_target_verify()
+                    if not forward_batch.forward_mode.is_decode() and not (is_verify and self.hisparse_coordinator.num_draft_tokens):
+                        raise RuntimeError("V4.1 HiSparse requires decode or fixed-width DSPARK verify")
+                    extra_indices = self.hisparse_coordinator.swap_in_selected_pages(
+                        forward_batch.req_pool_indices, forward_batch.seq_lens,
+                        core_attn_metadata.sparse_raw_indices(compress_ratio), layer_id,
+                        reuse_topk=True,
+                        **({"positions": forward_batch.positions} if is_verify else {}),
+                    )
             swa_kv_page_size = token_to_kv_pool.get_swa_key_page_size()
             assert swa_k_cache.ndim == 2
             k_cache_total_dim = token_to_kv_pool.get_swa_key_bytes_per_token()

@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 def register_hooks() -> None:
     from hcu_sglang.layers.quantization import (
         fp8,
+        compressed_w4a8_int8_moe,
         gptq,
         registry,
         unquantized_aiter,
@@ -25,6 +26,7 @@ def register_hooks() -> None:
     unquantized_marlin.register_hooks()
     w8a8_aiter.register_hooks()
     w8a8_lightop.register_hooks()
+    compressed_w4a8_int8_moe.register_hooks()
     logger.debug("[hcu_sglang] quantization hooks registered")
 
     from . import compressed_targets

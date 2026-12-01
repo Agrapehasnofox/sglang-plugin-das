@@ -581,6 +581,7 @@ def fused_experts_impl_w4a8_triton(
     routed_scaling_factor: float,
     num_local_tokens: Optional[torch.Tensor] = None,
     shared_output: Optional[torch.Tensor] = None,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """Run SlimQuant W4A8 Triton MoE GEMMs without Marlin repack."""
     assert hidden_states.ndim == 2 and hidden_states.is_contiguous()
@@ -678,7 +679,13 @@ def fused_experts_impl_w4a8_triton(
 
         gate, up = cache1.chunk(2, dim=-1)
         if activation == "silu":
-            activated = F.silu(gate) * up
+            if swiglu_limit is None:
+                activated = F.silu(gate) * up
+            else:
+                activated = (
+                    F.silu(gate.float().clamp(max=swiglu_limit))
+                    * up.float().clamp(-swiglu_limit, swiglu_limit)
+                ).to(cache1.dtype)
         elif activation == "gelu":
             activated = F.gelu(gate) * up
         else:

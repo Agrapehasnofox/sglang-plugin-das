@@ -1497,6 +1497,10 @@ class _WorkerMethods:
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()
 
+        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False):
+            from hcu_sglang.layers.moe.deepep_current import DeepEPBuffer
+            DeepEPBuffer.prepare_for_models(self.target_worker.model_runner.model, self.draft_model)
+
     def _init_lifecycle_only_prefill(self) -> None:
         self._verify_planner = None
         self._kv_injector = None
@@ -2197,6 +2201,10 @@ class _WorkerMethods:
             ),
         )
 
+        hisparse = self.model_runner.hisparse_coordinator
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.prepare_spec_verify(batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc)
+
         sampling_info = batch.sampling_info
         # Simulated acceptance overrides correct_len, so only the bonus token needs the
         # request's temperature: draft + accept run greedy, the bonus is still sampled.
@@ -2348,6 +2356,10 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.commit_spec_verify(
+                batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.commit_lens,
+            )
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
