@@ -7,7 +7,14 @@ import math
 from functools import lru_cache
 from typing import Optional, Tuple
 
+import msgspec
 import torch
+
+
+class Int8PerTokenInput(msgspec.Struct, frozen=True):
+    x: torch.Tensor
+    q: torch.Tensor
+    scale: torch.Tensor
 
 
 @lru_cache(maxsize=1)
@@ -40,12 +47,43 @@ def supports_fused_rms_quant_input(
     instead of silently taking one of LightOp's generic strided paths.
     """
 
-    if (
-        input.numel() == 0
-        or input.dim() != 2
-        or not input.is_cuda
-        or not is_lightop_sglang_rms_quant_available()
-    ):
+    return is_lightop_sglang_rms_quant_available() and _is_narrow_rms_quant_input(
+        input, weight, residual
+    )
+
+
+@lru_cache(maxsize=1)
+def is_lightop_rms_fp8_quant_available() -> bool:
+    if torch.version.hip is None:
+        return False
+    try:
+        from lightop import norm
+    except Exception:
+        return False
+    return hasattr(norm, "rms_norm_per_token_fp8_quant")
+
+
+def supports_int8_quantized_input(linear) -> bool:
+    return bool(
+        getattr(linear.quant_method, "supports_prequantized_input", False)
+        and (
+            getattr(linear.quant_method, "supports_int8_quantized_input", False)
+            or getattr(
+                getattr(linear, "scheme", None), "supports_int8_quantized_input", False
+            )
+        )
+    )
+
+
+def _is_narrow_rms_quant_input(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    allow_strided: bool = False,
+    max_width: int = 8192,
+) -> bool:
+    if input.numel() == 0 or input.dim() != 2 or not input.is_cuda:
         return False
     if input.dtype not in (torch.float16, torch.bfloat16):
         return False
@@ -55,9 +93,18 @@ def supports_fused_rms_quant_input(
         or weight.shape != (input.shape[-1],)
     ):
         return False
-    if input.shape[-1] % 16 != 0 or input.shape[-1] > 8192:
+    if input.shape[-1] % 16 != 0 or input.shape[-1] > max_width:
         return False
-    if not input.is_contiguous() or not weight.is_contiguous():
+    if not weight.is_contiguous():
+        return False
+    if allow_strided:
+        if (
+            input.stride(1) != 1
+            or not input.shape[1] <= input.stride(0) <= 2147483647
+            or input.stride(0) % 8
+        ):
+            return False
+    elif not input.is_contiguous():
         return False
     if input.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
         return False
@@ -244,3 +291,109 @@ def dsv41_qnorm_fp8_operand(q, norm, use_strided):
             fp8type=0, update_input=True,
         )
     return normalized, (codes, scales, q.dtype)
+
+
+def linear_takes_fp8_operand(linear) -> bool:
+    return linear is not None and bool(
+        getattr(
+            getattr(linear, "scheme", None), "supports_fp8_prequantized_input", False
+        )
+    )
+
+
+def rms_norm_fp8_operand(
+    x: torch.Tensor, norm
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.dtype]]:
+    if not (
+        is_lightop_rms_fp8_quant_available()
+        and _is_narrow_rms_quant_input(x, norm.weight)
+    ):
+        return None
+    from lightop.norm import rms_norm_per_token_fp8_quant
+
+    q, scale = rms_norm_per_token_fp8_quant(
+        x,
+        norm.weight,
+        epsilon=norm.variance_epsilon,
+        fp8type=0,
+        residual=None,
+        update_input=True,
+    )
+    return q, scale, x.dtype
+
+
+def opt_into_int8_operand(linear, *, quantized_only=False) -> bool:
+    from sglang.srt.layers.quantization.base_config import LinearMethodBase
+
+    enabler = getattr(linear.quant_method, "enable_prequantized_input", None)
+    return bool(
+        isinstance(linear.quant_method, LinearMethodBase)
+        and callable(enabler)
+        and enabler(linear)
+        and (not quantized_only or supports_int8_quantized_input(linear))
+    )
+
+
+def rms_norm_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
+    if not supports_fused_rms_quant_input(x, norm.weight):
+        return None
+    q, scale = fused_rms_norm_per_token_quant(
+        input=x,
+        rms_weight=norm.weight,
+        epsilon=norm.variance_epsilon,
+        update_input=True,
+    )
+    return Int8PerTokenInput(x=x, q=q, scale=scale)
+
+
+def _strided_rms_quant_op(quant_dtype):
+    if torch.version.hip is None:
+        return None
+    try:
+        from lightop import rmsnorm
+    except Exception:
+        return None
+    if quant_dtype == torch.int8:
+        version = getattr(rmsnorm, "RMS_NORM_INT8_QUANT_VERSION", 1)
+        name = "rms_norm_dynamic_per_token_quant_sglang"
+    else:
+        version = getattr(rmsnorm, "RMS_NORM_FP8_QUANT_VERSION", 1)
+        name = "rms_norm_per_token_fp8_quant"
+    return getattr(rmsnorm, name, None) if version >= 2 else None
+
+
+def _rms_norm_strided_quant(x, norm, quant_dtype):
+    op = _strided_rms_quant_op(quant_dtype)
+    max_width = 8192 if quant_dtype == torch.int8 else 16384
+    if (
+        op is None
+        or not _is_narrow_rms_quant_input(
+            x, norm.weight, allow_strided=True, max_width=max_width
+        )
+        or x.shape[0] * x.stride(0) > 2147483647
+        or not math.isfinite(norm.variance_epsilon)
+        or norm.variance_epsilon <= 0
+    ):
+        return None
+    normalized = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    q, scale = op(
+        x,
+        norm.weight,
+        epsilon=norm.variance_epsilon,
+        update_input=False,
+        norm_output=normalized,
+    )
+    return normalized, q, scale
+
+
+def rms_norm_strided_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
+    result = _rms_norm_strided_quant(x, norm, torch.int8)
+    return Int8PerTokenInput(*result) if result is not None else None
+
+
+def rms_norm_strided_fp8_operand(x: torch.Tensor, norm):
+    result = _rms_norm_strided_quant(x, norm, torch.float8_e4m3fn)
+    if result is None:
+        return None
+    normalized, q, scale = result
+    return normalized, (q, scale, x.dtype)

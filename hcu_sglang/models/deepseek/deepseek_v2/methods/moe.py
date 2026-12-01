@@ -24,6 +24,7 @@ from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 from hcu_sglang.models.deepseek.deepseek_v2.methods import moe_graph as G
 import sglang.srt.models.deepseek_v2 as N0
+from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
 
 
 def __init__(
@@ -1098,13 +1099,14 @@ def _forward_shared_experts(
     pre_quant_input: N0.Optional[N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]] = None,
 ):
     if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
-        if pre_quant_input is None and N0._is_hip:
-            # SGLANG_HIP_FFN_NORM_MXFP8: the FFN norm launch's fp8 + ue8m0 of these rows
+        if pre_quant_input is None and (N0._is_hip or C._is_hcu):
             pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
+        if isinstance(pre_quant_input, Int8PerTokenInput):
+            return self.shared_experts(
+                hidden_states,
+                input_quant_args=(pre_quant_input.q, pre_quant_input.scale),
+            )
         if pre_quant_input is not None:
-            # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
-            # multiple of 4; the padded rows flow through the MLP (all ops
-            # are row-local) and are sliced off here.
             out = self.shared_experts(
                 hidden_states, gateup_pre_quant=pre_quant_input
             )

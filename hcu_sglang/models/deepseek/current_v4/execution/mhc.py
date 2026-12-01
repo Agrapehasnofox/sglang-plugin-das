@@ -559,7 +559,7 @@ def post(
 
         return mhc_post_fwd(x, residual, post_mix, comb)
 
-    if _is_hip:
+    if _is_hip or _is_hcu:
         from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
 
         y = _hip.hc_post(cfg, x, residual, post_mix, comb)
@@ -605,7 +605,7 @@ def post(
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if _is_hip:
+    if _is_hip or _is_hcu:
         from aiter.ops.mhc import mhc_post
 
         result = torch.empty_like(residual)

@@ -388,7 +388,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
             self.use_fused_mhc_post_pre = False
-        if _is_hip:
+        self.hc_boundary_fused = False
+        self.attn_norm_fp8_operand = self.attn_norm_int8_operand = False
+        self.ffn_norm_fp8_operand = self.ffn_norm_int8_operand = False
+        if _is_hip or _is_hcu:
             _hip.init_decoder_layer(self, quant_config)
         self.hc_cfg = mhc.HcConfig(
             mult=hc_mult,
@@ -543,7 +546,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """input_layernorm(hidden_states) as (the bf16 norm attention reads, the pre-quantized
         operand of its dense projections or None); coefficients is a ROCm boundary's pending
         reduce + sinkhorn."""
-        if _is_hip:
+        if _is_hip or _is_hcu:
             return _hip.input_norm(
                 self,
                 hidden_states,
@@ -682,7 +685,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             norm_fused = norm is not None and not (_is_hcu and _use_aiter_tilelang_mhc)
             return y, post.squeeze(-1), comb, norm_fused
 
-        if _is_hip:
+        if _is_hip or _is_hcu:
             from aiter.ops.mhc import mhc_pre
 
             post, comb, y = mhc_pre(
@@ -1147,6 +1150,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        fused_boundary = (_is_hip or _is_hcu) and _hip.fused_boundary_allowed(forward_batch, tail)
         for i in range(self.start_layer, end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -1260,7 +1264,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                         input_ids_global=input_ids_global,
                     )
                 else:
-                    if _is_hip and self.layers[i].hc_boundary_fused:
+                    if fused_boundary and self.layers[i].hc_boundary_fused:
                         state = forward_layer_fused_boundary(
                             self,
                             i,
