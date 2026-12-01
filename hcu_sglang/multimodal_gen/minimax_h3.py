@@ -32,6 +32,12 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
     return result
 
 
+def after_video_request_extra_fields(
+    fields: frozenset[str], _cls: type
+) -> frozenset[str]:
+    return fields | {"enable_spectrum", "spectrum_params"}
+
+
 def around_denoising_full_loop(original, stage, batch, server_args):
     if not is_hcu():
         return original(stage, batch, server_args)
@@ -66,6 +72,12 @@ def register_hooks(registry=None) -> None:
         HookRegistry = registry
     from hcu_sglang.multimodal_gen import minimax_h3_vae
 
+    HookRegistry.register(
+        "sglang.multimodal_gen.configs.sample.minimax_h3."
+        "MiniMaxH3SamplingParams.video_request_extra_fields",
+        after_video_request_extra_fields,
+        HookType.AFTER,
+    )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."
         "minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop",

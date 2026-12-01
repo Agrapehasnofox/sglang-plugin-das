@@ -90,6 +90,7 @@
     "sglang.multimodal_gen.configs.pipeline_configs.wan.Wan2_2_T2V_A14B_Config.__post_init__",
     "sglang.multimodal_gen.configs.pipeline_configs.wan.Wan2_2_TI2V_5B_Config.__post_init__",
     "sglang.multimodal_gen.configs.pipeline_configs.wan.WanI2V480PConfig.__post_init__",
+    "sglang.multimodal_gen.configs.sample.minimax_h3.MiniMaxH3SamplingParams.video_request_extra_fields",
     "sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.add_cli_args",
     "sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.from_pretrained",
     "sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.from_user_sampling_params_args",

@@ -58,6 +58,10 @@
 - [2026-11-26：MiniMax H3 AdaLN 与 dense QKV INT8 行量化](#2026-11-26-minimax-h3-adaln-与-dense-qkv-int8-行量化)
 - [2026-11-26：MiniMax H3 SwiGLU 与 fc2 INT8 行量化](#2026-11-26-minimax-h3-swiglu-与-fc2-int8-行量化)
 
+2026 年 12 月：
+
+- [2026-12-01：MiniMax H3 HTTP Spectrum 采样参数](#2026-12-01-minimax-h3-http-spectrum-采样参数)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -6164,3 +6168,11 @@ SGLang v0.5.22 基线为 `baa9bef`，adapter 为 `692a210`，plugin 基线为 `3
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
 变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
+
+## 2026-12-01 MiniMax H3 HTTP Spectrum 采样参数
+
+基线为 SGLang `baa9befa38` 和插件 `68c4f31`。在 [MiniMax H3 插件](../hcu_sglang/multimodal_gen/minimax_h3.py) 注册 `MiniMaxH3SamplingParams.video_request_extra_fields()` 的 AFTER Hook，在原有字段集合上增加 `enable_spectrum` 和 `spectrum_params`。插件加载后，`POST /v1/videos` 可以按请求把布尔开关和配置对象传入上游采样参数。省略开关时沿用上游的关闭默认值。Spectrum 调度、并行限制和 Cache-DiT 互斥规则沿用上游。启动服务时使用常规 `sglang serve` 参数。
+
+请求示例包含 `"enable_spectrum": true` 和 `"spectrum_params": {"warmup_steps": 15, "window_size": 5, "flex_window": 0.5}`。本提交包含 Hook、注册合同、专项测试和开发记录。现有镜像需安装包含本提交的插件版本才能接收这些字段。
+
+复验使用 1130 Sol-Attn 镜像（ID `115f8ea2be8f1`），只读加载候选插件源码，设置 `HCU_ADAPTER_HOST=none`。经插件注册、真实 diffusion HookRegistry、`VideoGenerationsRequest` 和上游 `request_model_kwargs()` 验证，启用时采样对象得到 15 / 5 / 0.5，显式关闭或省略时保持关闭，已有 `quality` 字段照常透传。同一进程完成 diffusion 插件注册专项测试 9 项，L0 与导览快照检查通过。本次验证限于注册和请求参数转换。完整服务、视频生成及性能待验证。
