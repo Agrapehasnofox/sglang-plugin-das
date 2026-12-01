@@ -36,9 +36,23 @@
 - [2026-11-24：Qwen-Image 2.1 Ulysses 直收 release 更新](#2026-11-24-qwen-image-21-ulysses-直收-release-更新)
 - [2026-11-24：Diffusion FP8 W8A16 回退](#2026-11-24-diffusion-fp8-w8a16-回退)
 - [2026-11-27：GDN 与 KDA VERIFY 掩码延迟求值](#2026-11-27-gdn-与-kda-verify-掩码延迟求值)
+- [2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移](#2026-12-01-glm-53-ct-w4a8-0522-回移)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移
+
+本轮宿主为 SGLang v0.5.22 `baa9befa`，Plugin 基线为 `7c2e4db`，Adapter 基线为 `8e61f3e`。原生来源为 `glm5.3-w4a8@139b0439d9`，模型量化保持 compressed-tensors。
+
+- CP grammar 复用 fork `2ded92b`。HCU 仅在 PP 首阶段、DP attention 与 CP>1 同时生效时，追加同一 attention DP 副本的 CP CPU 集合通信。
+- GLM-5.3 Channel INT4 的 FP8 KV HiSparse 启用范围覆盖统一服务与 PD Decode。容量 hook 继续只为 PD Decode 发布 host 逻辑容量，统一服务沿用设备容量。现有 PP、DCP、MTP 和后端门控继续生效。
+- `SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB` 针对 GLM HiSparse 的 layer-first MLA host KV，沿用宿主的分段释放和地址访问。未设置时走宿主默认注册，显式 `0` 使用 mapped 整块对照，正值使用 mapped 分块和可重试错误的缩块逻辑。分块由 Adapter 的 `hcu_adapter.mapped_host_dtk.register_mapped_host_chunks` 执行。`hipHostMalloc` 分配仍由宿主管理。两组对照固定同一模型、host KV 容量和设备。
+- DSA DCP 允许选择现有 A2A 通信路径。EAGLE eager decode 采用当前 step 的 DCP DSA backend，在 DP padding 改变形状后允许重新规划。CUDA Graph 捕获沿用宿主计划。Channel INT4 W4A8 与已有 Channel FP8 均可按显式 `index_share_for_mtp_iteration` 进入现有 DCP EAGLE 索引复用路径。
+
+- Mooncake DCP P/D 通过 `SGLANG_DCP_PACKED_TRANSFER=1` 启用有界 packing。单个宿主 staging buffer 上限为 `SGLANG_DCP_PACK_BUFFER_MB`，默认 32 MiB。较长请求按 Prefill 物理页顺序切分，各段复用宿主的目标与 draft 地址规划及同步传输。原有 custom memory pool 路线沿用宿主分发。
+
+容器实装、各 rank 调用、Graph 换输入重放、性能和真实请求精度待复验。独立 gfx938 MegaMoE 的 Graph 容量参数和 EPLB 归并仍需与可用的运行库 ABI 核对。
 
 ## 2026-11-26 GLM-5.3 IFB Draft seed 槽位转换
 

@@ -98,7 +98,7 @@ def enabled(view=None, *, pd_decode_only=False):
     if _matches_channel_fp8(config):
         return True
     return (
-        view.disaggregation_mode == "decode"
+        view.disaggregation_mode in ("null", "decode")
         and _matches_glm53_shape(config)
         and _matches_channel_w4a8(config)
     )
@@ -262,12 +262,24 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from hcu_sglang.mem_cache.hisparse_capacity import around_allocator_init
+    from hcu_sglang.mem_cache.hisparse_host_registration import (
+        around_cuda_host_register,
+        around_mla_host_init_kv_buffer,
+    )
     from .hisparse_spec import around_spec_init, around_spec_load
 
     for target, hook in (
         (
             "sglang.srt.mem_cache.allocator.hisparse.HiSparseTokenToKVPoolAllocator.__init__",
             around_allocator_init,
+        ),
+        (
+            "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.init_kv_buffer",
+            around_mla_host_init_kv_buffer,
+        ),
+        (
+            "sglang.srt.mem_cache.pool_host.common._cuda_host_register",
+            around_cuda_host_register,
         ),
         (
             "sglang.srt.managers.hisparse_coordinator.HiSparseSpecSwapManager.__init__",
