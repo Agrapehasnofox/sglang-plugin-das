@@ -47,12 +47,31 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "disabled or breakable"
         )
     if cfg.enable_encoder_swa_bounded_replay:
+        hcu_layer_split_replay = (
+            _is_hcu
+            and getattr(cfg, "enable_cp_cache_layer_split", False)
+            and cfg.disaggregation_mode == "prefill"
+            and cfg.enable_prefill_cp
+            and cfg.cp_strategy == "interleave"
+        )
+        hcu_pd_replay = (
+            _is_hcu
+            and cfg.disaggregation_mode in ("prefill", "decode")
+            and getattr(cfg, "disaggregation_transfer_backend", None) == "mooncake"
+        )
+        hcu_mooncake_linker_replay = (
+            hcu_layer_split_replay
+            and hcu_pd_replay
+            and cfg.attn_cp_size == 8
+            and getattr(cfg, "unified_cache_external_linker_backend", None) == "mooncake"
+        )
         incompatible = (
             (
-                "hardware other than CUDA or gfx950",
+                "hardware other than CUDA, gfx950 or HCU",
                 not (
                     N.get_platform().is_cuda
                     or (N.get_platform().is_hip and N.is_gfx95_supported())
+                    or _is_hcu
                 ),
             ),
             (
@@ -60,24 +79,33 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.cuda_graph_config.prefill.backend
                 not in (N.Backend.DISABLED, N.Backend.BREAKABLE),
             ),
-            # ROCm replays hits in a forward of their own, outside the graph.
             (
                 "the prefill CUDA graph on ROCm",
                 cfg.cuda_graph_config.prefill.backend != N.Backend.DISABLED
                 and N.get_platform().is_hip,
             ),
-            ("context parallelism", cfg.attn_cp_size > 1),
-            # ROCm replays hits in a forward of their own, which only the hitting
-            # attention-DP ranks would enter; CUDA folds them into the extend.
-            ("DP attention on ROCm", N.get_platform().is_hip and N.attn_dp_enabled_of(cfg)),
-            ("external cache linker", cfg.enable_unified_cache_external_linker),
+            (
+                "context parallelism",
+                cfg.attn_cp_size > 1 and not hcu_layer_split_replay,
+            ),
+            (
+                "DP attention on ROCm",
+                N.get_platform().is_hip
+                and N.attn_dp_enabled_of(cfg)
+                and not (hcu_pd_replay and cfg.disaggregation_mode == "decode"),
+            ),
+            (
+                "external cache linker",
+                cfg.enable_unified_cache_external_linker
+                and not hcu_mooncake_linker_replay,
+            ),
             ("unified memory", cfg.enable_unified_memory),
-            # Decode receives the last SWA window from prefill and never replays.
-            ("PD decode", cfg.disaggregation_mode == "decode"),
-            # On ROCm the draft keeps paged SWA, so it cannot share the window's pages.
+            ("PD decode", cfg.disaggregation_mode == "decode" and not hcu_pd_replay),
             (
                 "PD prefill on ROCm",
-                cfg.disaggregation_mode == "prefill" and N.get_platform().is_hip,
+                cfg.disaggregation_mode == "prefill"
+                and N.get_platform().is_hip
+                and not hcu_pd_replay,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
             ("LoRA", cfg.enable_lora),

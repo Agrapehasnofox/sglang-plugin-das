@@ -87,6 +87,18 @@ def handle_model_specific_adjustments(
     snapshot = _snapshot_env_fields(envs, _DEEPSEEK_V4_HIP_OVERRIDES)
     result = original(server_args)
     _restore_env_fields(envs, snapshot)
+    for name, value in (
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", False),
+        ("SGLANG_OPT_USE_JIT_INDEXER_METADATA", False),
+        ("SGLANG_OPT_USE_TOPK_V2", True),
+        ("SGLANG_OPT_USE_TILELANG_MHC_PRE", False),
+        ("SGLANG_OPT_USE_TILELANG_MHC_POST", False),
+        ("SGLANG_OPT_USE_MULTI_STREAM_OVERLAP", False),
+        ("SGLANG_EAGER_INPUT_NO_COPY", True),
+    ):
+        field = getattr(envs, name)
+        if not field.is_set():
+            field.set(value)
     envs.SGLANG_OPT_USE_FUSED_COMPRESS.set(True)
     return result
 
@@ -306,6 +318,23 @@ def _moe_resolution(server_args, previous):
     return handle_a2a_moe(result, server_args)
 
 
+def _load_format_resolution(server_args, previous):
+    if not is_hcu():
+        return previous(server_args)
+    view = _resolving_view(server_args)
+    try:
+        return previous(server_args)
+    except ValueError as err:
+        if (
+            view.weight_cache_mode != "off"
+            and view.speculative_algorithm in ("EAGLE", "EAGLE3", "DSPARK")
+            and "--weight-cache-mode is not supported together with speculative decoding"
+            in str(err)
+        ):
+            return None
+        raise
+
+
 def around_check_mega_moe_compat(original, server_args):
     from importlib.util import find_spec
     from sglang.srt.environ import envs
@@ -313,18 +342,35 @@ def around_check_mega_moe_compat(original, server_args):
     if not is_hcu():
         return original(server_args)
     view = _resolving_view(server_args)
+    provider = envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower()
     if (
         view.moe_a2a_backend != "megamoe"
-        or envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() not in {"megamoe", "deep_gemm"}
+        or provider not in {"megamoe", "deep_gemm"}
     ):
         return original(server_args)
     if view.enable_two_batch_overlap or view.enable_single_batch_overlap:
         raise ValueError("HCU MegaMoE does not support two-batch or single-batch overlap")
-    if view.disaggregation_mode != "prefill" and not (
-        view.disaggregation_mode == "null" and view.enable_prefill_cp and view.attn_cp_size > 1
-    ):
+    is_prefill_cp = (
+        view.disaggregation_mode == "null"
+        and getattr(view, "enable_prefill_cp", False)
+        and getattr(view, "attn_cp_size", 1) > 1
+    )
+    is_dp_decode = (
+        view.disaggregation_mode == "null"
+        and (
+            getattr(view, "enable_dp_attention", False)
+            or getattr(view, "attn_dp_size", 1) > 1
+        )
+    )
+    if provider == "deep_gemm":
+        if view.disaggregation_mode not in {"prefill", "decode"} and not (
+            is_prefill_cp or is_dp_decode
+        ):
+            raise ValueError(
+                "HCU deep_gemm MegaMoE requires prefill/decode disaggregation, standalone prefill CP, or DP attention"
+            )
+    elif view.disaggregation_mode != "prefill" and not is_prefill_cp:
         raise ValueError("HCU MegaMoE requires prefill disaggregation or standalone prefill CP")
-    provider = envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower()
     if provider == "deep_gemm":
         if find_spec("deepgemm") is None:
             raise RuntimeError("HCU W4A8 MegaMoE requires the deep_gemm provider package")
@@ -358,6 +404,7 @@ def register() -> None:
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_load_format", _load_format_resolution),
         ):
             register_resolution_hook(name)(wrapper)
         register_model_override_predicate(lambda _architecture: True)(_hcu_model_defaults)

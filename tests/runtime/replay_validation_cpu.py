@@ -30,7 +30,11 @@ class ReplayValidationCpuTests(unittest.TestCase):
     def test_source_cuda_bcg_encoder_allowed_and_hip_hardware_guard_retained(self):
         cfg=self.config(enable_encoder_swa_bounded_replay=True)
         self.features(cfg)
-        with self.assertRaisesRegex(ValueError,'hardware other than CUDA or gfx950'):self.features(cfg,hip=True,cuda=False)
+        with patch.object(O,'_is_hcu',False):
+            with self.assertRaisesRegex(ValueError,'hardware other than CUDA.*gfx950'):self.features(cfg,hip=True,cuda=False)
+        with patch.object(O,'_is_hcu',True):
+            pd_decode_cfg=self.config(enable_encoder_swa_bounded_replay=True,disaggregation_mode='decode',disaggregation_transfer_backend='mooncake',cuda_graph_config=S(prefill=S(backend=Backend.DISABLED,max_seq_len=None)))
+            self.features(pd_decode_cfg)
         with self.assertRaisesRegex(ValueError,'requires DeepSeek-V4.1'):self.features(cfg,dtype='deepseek_v4')
         cfg.cuda_graph_config.prefill.backend=Backend.FULL
         with self.assertRaisesRegex(ValueError,'other than breakable'):self.features(cfg)

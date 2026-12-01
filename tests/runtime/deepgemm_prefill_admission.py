@@ -48,8 +48,17 @@ class DeepGemmPrefillAdmission(unittest.TestCase):
                         function(original, view)
                     setattr(view, field, False)
                 view.disaggregation_mode = "decode"
-                with self.assertRaises(ValueError):
-                    function(original, view)
+                if runtime == "deep_gemm":
+                    self.assertIsNone(function(original, view))
+                    view.disaggregation_mode = "null"
+                    view.enable_prefill_cp = False
+                    view.attn_cp_size = 1
+                    view.enable_dp_attention = True
+                    self.assertIsNone(function(original, view))
+                    view.enable_dp_attention = False
+                else:
+                    with self.assertRaises(ValueError):
+                        function(original, view)
                 view.disaggregation_mode = "prefill"
                 active["provider"] = False
                 with self.assertRaises(RuntimeError):
