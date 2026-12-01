@@ -3,6 +3,7 @@
     "sglang.kernels.jit.utils.arch.get_default_target_flags",
     "sglang.kernels.jit.utils.compile.loader.load_jit",
     "sglang.kernels.ops.attention.dsa.index_buf_accessor._set_k_and_s_triton",
+    "sglang.kernels.ops.kvcache.dsa_index_k_cache._set_k_and_s_triton",
     "sglang.kernels.ops.attention.dsa.tilelang_kernel.act_quant",
     "sglang.kernels.ops.attention.dsv4.attn.fused_store_cache",
     "sglang.kernels.ops.attention.dsv4.candidate_blocks._jit_block_amax_module",

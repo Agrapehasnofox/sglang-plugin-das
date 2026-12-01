@@ -2630,3 +2630,17 @@ HiSparse 共用 Decode 的 DeepEP receive overlap、Draft SWA split-KV 和长度
 ### 11-26 Verify 写回元数据
 
 BS128 的开启组每步在 Verify 之后写回接受 token，CPU/GPU trace 中有重复构造的偏移及 batch 计数。Coordinator 初始化时分配一次不可变的位置偏移和 int32 batch 计数。每步仍用本轮 prefix 与 accepted 和 scratch slots，逐层写回入口收到同值、同 dtype 的 batch 计数视图。按 head 换页另由实验启动参数控制，两项机制分别记录。结构与语法检查在登录节点运行，HCU 写回、Graph 和端到端实测在四节点环境留证。
+
+## 2026-12-01 SGLang v0.5.23 的 DSA 缓存导入兼容
+
+以插件 `990ef620` 和社区 SGLang `297e54fd10` 为基线。DSA 的索引读写和
+`_set_k_and_s_triton` 写入 Hook 共用实际加载的模块。新版使用
+`sglang.kernels.ops.kvcache.dsa_index_k_cache`，旧版使用
+`sglang.kernels.ops.attention.dsa.index_buf_accessor`。同一缓存池使用原有的
+`GetKAndS`、`SetKAndS` 及参数顺序。新版模块缺失时才尝试旧路径，内部依赖
+缺失继续抛出原异常。
+
+DeepSeek V4 缓存池按同一规则解析迁移到 `kvcache` 的主 KV 写入和 C128 清理
+入口。CPU 回归覆盖两种 DSA 模块的读写参数、Hook 归属及依赖异常传播。
+MiniMax 的模型专用入口保持原有选择。全量 `hcu` 入口与 HCU Graph、模型服务
+仍需在目标环境分别复验。

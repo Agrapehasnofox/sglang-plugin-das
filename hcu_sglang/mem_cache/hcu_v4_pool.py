@@ -29,16 +29,11 @@ from typing import (
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import index_buf_accessor
+from hcu_sglang.compat.cache_kernels import dsa_index_k_cache, import_kvcache_ops
 from sglang.kernels.ops.attention.dsv4 import (
-    clear_unaccepted_c128_draft_states,
     fused_k_norm_rope_flashmla,
     fused_store_cache,
 )
-from sglang.kernels.ops.attention.dsv4 import (
-    index_buf_accessor as dsv4_index_buf_accessor,
-)
-from sglang.kernels.ops.attention.dsv4.index_buf_accessor import NopeFp8RopeBf16Pack
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
     KVLayout,
     is_valid_kv_layout_pair,
@@ -71,6 +66,14 @@ from sglang.srt.runtime_context import get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 from sglang.srt.utils.common import get_cuda_graph_max_batch_size
+
+dsv4_main_kv_store = import_kvcache_ops(
+    "dsv4_main_kv_store", "sglang.kernels.ops.attention.dsv4.index_buf_accessor"
+)
+NopeFp8RopeBf16Pack = dsv4_main_kv_store.NopeFp8RopeBf16Pack
+clear_unaccepted_c128_draft_states = import_kvcache_ops(
+    "dsv4_c128_cleanup", "sglang.kernels.ops.attention.dsv4"
+).clear_unaccepted_c128_draft_states
 
 logger = logging.getLogger(__name__)
 
@@ -397,7 +400,7 @@ class DeepSeekV4SingleKVPool(KVCache):
             "the (fp8 nope, bf16 rope, 7 scales) pack is the V4 layout; "
             f"a {self.kv_layout.value} pool is written through set_key_buffer_fused"
         )
-        dsv4_index_buf_accessor.SetKAndS.execute(
+        dsv4_main_kv_store.SetKAndS.execute(
             pool=self,
             buf=self.kv_buffer[layer_id],
             loc=loc,
@@ -827,7 +830,7 @@ class DeepSeekV4IndexerPool(KVCache):
         max_seq_len: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         buf = self.index_k_with_scale_buffer[layer_id]
-        return index_buf_accessor.GetKAndS.execute(
+        return dsa_index_k_cache.GetKAndS.execute(
             self,
             buf,
             page_indices=page_indices,
@@ -844,7 +847,7 @@ class DeepSeekV4IndexerPool(KVCache):
         index_k_scale: torch.Tensor,
     ) -> None:
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
-        index_buf_accessor.SetKAndS.execute(
+        dsa_index_k_cache.SetKAndS.execute(
             pool=self, buf=buf, loc=loc, index_k=index_k, index_k_scale=index_k_scale
         )
 
@@ -2150,7 +2153,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             f"a {self.kv_layout.value} pool is written through the fused setters"
         )
         if self.request_window is not None:
-            dsv4_index_buf_accessor.SetKAndS.execute(
+            dsv4_main_kv_store.SetKAndS.execute(
                 pool=self.request_window.state,
                 buf=self.get_swa_raw_buffer(layer_id),
                 loc=loc,

@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import index_buf_accessor
+from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from hcu_sglang.mem_cache.dsa_index_cache_mode import (
     IndexKCacheMode,
     quantize_and_store_index_k_int8,
@@ -331,7 +331,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ):
         buf = self.get_buffer(layer_id)
         self.pool.prefetch_kv_buffer(layer_id)
-        return index_buf_accessor.GetKAndS.execute(
+        return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
             buf,
             page_indices=page_indices,
@@ -349,7 +349,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ) -> None:
         if not self.prepare_remote_write(layer_id):
             self.get_broadcastable_buffer(layer_id)
-        index_buf_accessor.SetKAndS.execute(
+        dsa_index_k_cache.SetKAndS.execute(
             pool=self.pool,
             buf=self.remote_buffer,
             loc=loc,
