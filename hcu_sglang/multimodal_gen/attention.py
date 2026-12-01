@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import logging
+from functools import lru_cache
 from typing import Any, Callable
 
 import torch
@@ -11,9 +13,80 @@ import torch
 from hcu_sglang.utils.detection import is_hcu
 
 
+@lru_cache(maxsize=1)
+def _hcu_sage_backend() -> str | None:
+    try:
+        sage = importlib.import_module("sageattention")
+    except ModuleNotFoundError as exc:
+        if exc.name != "sageattention":
+            raise
+        sage = None
+    if not all(
+        callable(getattr(sage, name, None)) for name in ("sageattn", "sageattn_varlen")
+    ):
+        logging.getLogger(__name__).warning(
+            "HCU SageAttention is unavailable, using the default backend."
+        )
+        return None
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import sage_attn
+
+    sage_attn.SageAttentionImpl.forward_varlen = _sage_forward_varlen
+    return f"{sage_attn.__name__}.SageAttentionBackend"
+
+
+def _sage_forward_varlen(
+    self, query, key, value, *, cu_seqlens, max_seqlen, cu_seqlens_host=None
+):
+    from sageattention import sageattn_varlen
+    from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+        trailing_padding_used_len,
+    )
+
+    if query.shape[0] == 0:
+        return torch.empty_like(query)
+    bounds = (
+        cu_seqlens_host if cu_seqlens_host is not None else tuple(cu_seqlens.tolist())
+    )
+    used = (
+        trailing_padding_used_len(
+            total_tokens=query.shape[0], max_seqlen=max_seqlen, bounds=bounds
+        )
+        if self.packed_trailing_padding
+        else None
+    )
+    if any(left == right for left, right in zip(bounds, bounds[1:])):
+        bounds = tuple(
+            bound for i, bound in enumerate(bounds) if i == 0 or bound != bounds[i - 1]
+        )
+        cu_seqlens = torch.tensor(bounds, device=query.device, dtype=torch.int32)
+    cu = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
+    if used is not None:
+        max_seqlen = max(max_seqlen, query.shape[0] - used)
+    result = sageattn_varlen(
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        cu,
+        cu,
+        max_seqlen,
+        max_seqlen,
+        is_causal=self.causal,
+        sm_scale=self.softmax_scale,
+    )
+    output = result[0] if isinstance(result, (tuple, list)) else result
+    if used is not None:
+        output[used:].zero_()
+    return output
+
+
 def around_cuda_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
+    if is_hcu() and getattr(selected_backend, "name", None) == "SAGE_ATTN":
+        if (backend := _hcu_sage_backend()) is not None:
+            return backend
+        selected_backend = None
     if is_hcu() and getattr(selected_backend, "name", None) == "SLA_ATTN":
         if dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("HCU SLA attention requires fp16 or bf16 inputs.")
@@ -30,6 +103,10 @@ def around_rocm_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
     backend_name = getattr(selected_backend, "name", None)
+    if is_hcu() and backend_name == "SAGE_ATTN":
+        if (backend := _hcu_sage_backend()) is not None:
+            return backend
+        selected_backend = backend_name = None
     if is_hcu() and backend_name == "SUBBLOCK_SPARSE_ATTN":
         return (
             "sglang.multimodal_gen.runtime.layers.attention.backends."
