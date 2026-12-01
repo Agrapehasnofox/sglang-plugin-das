@@ -82,7 +82,7 @@ DSV4_TRANSFER_ATTENTION_STATE = "dsv4_attention_state"
 DSV4_TRANSFER_INDEXER_STATE = "dsv4_indexer_state"
 DSV4_TRANSFER_C128_STATE = "dsv4_c128_state"
 
-_is_hip = is_hip()
+_is_hip = is_hip() or is_hcu()
 _is_hcu = is_hcu()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
@@ -1384,7 +1384,20 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     @property
     def is_bf16_attention_kv_cache(self) -> bool:
-        return self._unified_kv or self.swa_kv_pool.is_bf16_attention_kv_cache
+        if self._unified_kv:
+            return True
+        pool = (
+            self.request_window.state
+            if getattr(self, "request_window", None) is not None
+            else self.swa_kv_pool
+        )
+        if pool is None:
+            return getattr(self, "dtype", None) == torch.bfloat16
+        return getattr(
+            pool,
+            "is_bf16_attention_kv_cache",
+            getattr(pool, "dtype", None) == torch.bfloat16,
+        )
 
     def get_unified_kv_rope(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)
@@ -1639,13 +1652,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         data_lens: List[int] = []
         item_lens: List[int] = []
 
-        # Under encoder replay the target's SWA lives in the request window, whose
-        # pages pair with decode's paged SWA pages (RequestWindow.page_indices).
-        swa_pool = (
-            self.request_window.state
-            if self.request_window is not None
-            else self.swa_kv_pool
-        )
+        swa_pool = self.swa_kv_pool
         if swa_pool is not None:
             physical_pages_per_logical_page = self.swa_page_size // swa_pool.page_size
             for buf in swa_pool.kv_buffer:

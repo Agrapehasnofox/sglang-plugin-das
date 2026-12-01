@@ -12,6 +12,7 @@ from sglang.srt.runtime_context import (get_disagg, get_exec, get_memory,
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import ceil_align, ceil_div, is_hip, is_npu
 from hcu_sglang.config import cp_cache_layer_split_enabled
+from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.mem_cache.hcu_v4_pool import (
     collect_sources_by_ratio, get_compress_state_write_pad,
     get_draft_swa_ring_size, get_dsv4_indexer_bytes_per_token,
@@ -19,7 +20,7 @@ from hcu_sglang.mem_cache.hcu_v4_pool import (
 )
 import logging
 logger = logging.getLogger(__name__)
-_is_hip = is_hip()
+_is_hip = is_hip() or is_hcu()
 _is_npu = is_npu()
 
 def _operator_swa_full_tokens_ratio() -> Optional[float]:
@@ -218,9 +219,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         draft_layers = 0
         if self.encoder_replay and kvc.spec_algorithm.is_dspark():
             aux = kvc.spec_aux_config
-            draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
+            dspark_stages = getattr(aux, "dspark_num_stages", None)
+            if (
+                dspark_stages is None
+                and aux.dflash_target_layer_ids is not None
+                and aux.draft_model_config is not None
+            ):
+                from sglang.srt.configs.model_config import is_deepseek_v4
+
+                if is_deepseek_v4(aux.draft_model_config.hf_config):
+                    dspark_stages = len(aux.dflash_target_layer_ids)
+            draft_layers = int(dspark_stages or aux.dflash_draft_num_layers or 0)
             assert draft_layers > 0, "DSpark draft layer count is required"
         # A draft SWA ring is budgeted with the request windows, not per SWA token.
         draft_ring_layers = draft_layers if uses_draft_swa_ring() else 0

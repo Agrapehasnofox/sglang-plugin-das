@@ -28,6 +28,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_ENABLE_CP_V2": (EnvBool, False),
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
+    "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
     "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
     'SGLANG_HCU_OPT_DSV41_CP_POOL_NORM': (EnvBool, True),
     'SGLANG_HCU_OPT_DSV41_ROPE_FQ_STORE': (EnvBool, True),
@@ -70,6 +72,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
 
     "SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA": (EnvBool, True),
     "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER": (EnvBool, True),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
+    "SGLANG_DSPARK_SIMULATE_FOLD": (EnvBool, True),
     "SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED": (EnvBool, False),
     "SGLANG_DSV4_HCU_INT8_INDEX_K_CACHE": (EnvBool, False),
     "SGLANG_HIP_DSV41_INDEX_K_PAGE8": (EnvBool, False),
