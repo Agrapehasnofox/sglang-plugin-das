@@ -4,6 +4,7 @@ from __future__ import annotations
 from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
 import sglang.srt.models.deepseek_v4_dspark as upstream
 globals().update({name:value for name,value in vars(upstream).items() if not name.startswith('__')})
+from sglang.srt.runtime_context import get_forward
 from .attention import MqaAttentionBase, _is_cuda
 from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
 
@@ -249,7 +250,14 @@ class DSparkAttention(MqaAttentionBase):
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
-        if self._use_fast_kernel:
+        fp8_input_quant_args = None
+        if self.fuse_fp8_small_ops and self._use_fast_kernel:
+            fp8_input_quant_args = channelwise_fp8.rope_grouped_input(
+                o, self.freqs_cis, positions, self.n_local_groups, rd
+            )
+        if fp8_input_quant_args is not None:
+            pass
+        elif self._use_fast_kernel:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
             )
@@ -281,7 +289,14 @@ class DSparkAttention(MqaAttentionBase):
         )
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if self.wo_a_channelwise_fp8:
-            o = channelwise_fp8.grouped(o, self.wo_a, self.n_local_groups, self.o_lora_rank)
+            o = channelwise_fp8.grouped(
+                o,
+                self.wo_a,
+                self.n_local_groups,
+                self.o_lora_rank,
+                quantized=fp8_input_quant_args,
+                quantize_output=(self.fuse_wo_b_fp8 and not get_forward().sp_active),
+            )
         elif self.wo_a_int8:
             o = channelwise_int8.grouped(
                 o, self.wo_a, self.n_local_groups, self.o_lora_rank
@@ -296,7 +311,7 @@ class DSparkAttention(MqaAttentionBase):
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = o.flatten(1) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)

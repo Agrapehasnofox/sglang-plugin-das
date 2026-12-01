@@ -132,10 +132,47 @@ def _swap_group_token(t):
     return t.transpose(0, 1).contiguous()
 
 
-def grouped(x, layer, groups, rank):
+@lru_cache(maxsize=1)
+def transform_quant_available():
+    if torch.version.hip is None:
+        return False
+    try:
+        from lightop.quant.fp8 import PER_TOKEN_QUANT_FP8_VERSION
+        from lightop.quant.transforms import is_transform_quant_available
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return is_transform_quant_available() and PER_TOKEN_QUANT_FP8_VERSION >= 2
+
+
+def rope_grouped_input(x, frequencies, positions, groups, rope_dim):
+    from lightop.quant import rope_per_token_quant
+
+    if (
+        x.dtype not in (torch.bfloat16, torch.float16)
+        or x.stride(2) != 1
+        or x.stride(1) < x.shape[2]
+        or x.stride(0) < x.shape[1] * x.stride(1)
+    ):
+        return None
+    return rope_per_token_quant(
+        x,
+        frequencies,
+        positions,
+        groups,
+        rope_dim,
+        inverse=True,
+        dtype=torch.float8_e4m3fn,
+        group_major=True,
+    )
+
+
+def grouped(x, layer, groups, rank, *, quantized=None, quantize_output=False):
     weight = layer.weight.view(groups, rank, -1)
     scale = layer.weight_scale_inv.view(groups, rank, 1)
-    if (
+    if quantized is not None:
+        xq, xs = quantized
+        y = linear(xq, weight, scale, output_dtype=x.dtype, quantized=(xq, xs))
+    elif (
         x.ndim == 3 and x.is_contiguous() and x.numel()
         and envs.SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE.get()
     ):
@@ -146,9 +183,14 @@ def grouped(x, layer, groups, rank):
         codes = _swap_group_token(codes.view(tokens, n_groups, width))
         scales = scales.view(tokens, n_groups, 1).transpose(0, 1).contiguous()
         y = linear(codes, weight, scale, output_dtype=x.dtype, quantized=(codes, scales))
-        return _swap_group_token(y)
-    y = linear(x.transpose(0, 1).contiguous(), weight, scale)
-    return y.transpose(0, 1).contiguous()
+    else:
+        y = linear(x.transpose(0, 1).contiguous(), weight, scale)
+    if quantize_output and x.shape[0] > 0:
+        from lightop.quant import per_token_quant_fp8
+
+        q, scales = per_token_quant_fp8(y.transpose(0, 1), quant_ndim=2)
+        return q, scales, x.dtype
+    return _swap_group_token(y)
 
 
 @lru_cache(maxsize=64)
