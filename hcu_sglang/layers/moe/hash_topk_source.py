@@ -41,10 +41,12 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_hip, is_npu, is_xpu
+from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_hcu = is_hcu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 
@@ -300,7 +302,7 @@ class HashTopK(N.HashTopK):
                 topk_ids = torch.cat(
                     (balanced_routed_ids, topk_ids[:, routed_topk:]), dim=1
                 )
-        if _is_hip or _is_npu:
+        if _is_hip or _is_hcu or _is_npu:
             topk_weights = topk_weights.to(torch.float32)
 
         if self.apply_routed_scaling_factor_on_output:
@@ -354,7 +356,7 @@ class HashTopK(N.HashTopK):
             topk_ids = topk_ids_logical_to_physical(
                 topk_ids, expert_location_dispatch_info, log2phy_prob
             )
-        if is_hip():
+        if _is_hip or _is_hcu:
             _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
         else:
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
@@ -369,7 +371,7 @@ class HashTopK(N.HashTopK):
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )
         topk_output = self._apply_waterfill(topk_output, hidden_states.shape[0])
-        if is_hip():
+        if _is_hip or _is_hcu:
             _zero_topk_weights_padded_region(
                 topk_output.topk_weights, num_token_non_padded
             )
