@@ -1246,6 +1246,14 @@ def _transpose_mega_moe_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
 
 
 def build_mega_moe_experts_weights(experts) -> None:
+    try:
+        import deepgemm.mega as _dg_mega
+    except ImportError:
+        _dg_mega = None
+    set_opt = getattr(_dg_mega, "set_megamoe_w8a8_decode_opt_max_tokens", None) if _dg_mega is not None else None
+    if set_opt is not None:
+        set_opt(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get())
+
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
