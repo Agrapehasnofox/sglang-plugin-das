@@ -49,10 +49,14 @@
 - GLM-5.3 Channel INT4 的 FP8 KV HiSparse 启用范围覆盖统一服务与 PD Decode。容量 hook 继续只为 PD Decode 发布 host 逻辑容量，统一服务沿用设备容量。现有 PP、DCP、MTP 和后端门控继续生效。
 - `SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB` 针对 GLM HiSparse 的 layer-first MLA host KV，沿用宿主的分段释放和地址访问。未设置时走宿主默认注册，显式 `0` 使用 mapped 整块对照，正值使用 mapped 分块和可重试错误的缩块逻辑。分块由 Adapter 的 `hcu_adapter.mapped_host_dtk.register_mapped_host_chunks` 执行。`hipHostMalloc` 分配仍由宿主管理。两组对照固定同一模型、host KV 容量和设备。
 - DSA DCP 允许选择现有 A2A 通信路径。EAGLE eager decode 采用当前 step 的 DCP DSA backend，在 DP padding 改变形状后允许重新规划。CUDA Graph 捕获沿用宿主计划。Channel INT4 W4A8 与已有 Channel FP8 均可按显式 `index_share_for_mtp_iteration` 进入现有 DCP EAGLE 索引复用路径。
-
+- HCU 上 GLM-5.3 Channel FP8 与 W4A8 的 `compressed-tensors` 配方可选择 Mooncake 分离部署、DCP2/4/8 与 FP8 KV。DSA 模型配置沿用实际 PD 角色，未指定的 DSA 后端选用 `flashmla_kv`。Decode 准入使用分配器的逻辑容量。Prefill CP 大于 1 时，握手要求 P 侧使用 DSA cache layer split，或 P、D 两侧都启用 `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER`。各 Prefill rank 发送本地物理页中的有效 token 数。
 - Mooncake DCP P/D 通过 `SGLANG_DCP_PACKED_TRANSFER=1` 启用有界 packing。单个宿主 staging buffer 上限为 `SGLANG_DCP_PACK_BUFFER_MB`，默认 32 MiB。较长请求按 Prefill 物理页顺序切分，各段复用宿主的目标与 draft 地址规划及同步传输。原有 custom memory pool 路线沿用宿主分发。
 
-容器实装、各 rank 调用、Graph 换输入重放、性能和真实请求精度待复验。独立 gfx938 MegaMoE 的 Graph 容量参数和 EPLB 归并仍需与可用的运行库 ABI 核对。
+在 CPU 上用 0.5.22 宿主的模型配置入口复现了两种权重格式的旧版拒绝。新 Hook 通过了两种格式、P/D 两种角色、DCP2/4/8 和 AG/RS、A2A 的 24 组配置检查。Bootstrap 的 PUT/GET 在缺少 rank 时返回未就绪，重复注册更新同一 rank 的地址和能力。传输检查覆盖 560 组 rank、前缀和分块尾页的 target/draft 地址，以及 10 个逻辑容量边界。
+
+NextN draft 使用 DCP 时，未压缩的 index-K 以 64 个 token 为一页。gfx936 的 INT8 页含 8192 字节 K 和 256 字节 FP32 scale。分配器为填充保留整个虚拟页 0，因此 index-K 的持久缓冲区与反量化工作区也须覆盖这段空间。实测 DCP2 下，可用容量为 256 个 token 的分配器返回位置 128 至 383，需要 6 个物理页。局部验证覆盖跨页读写、LightOp paged MQA 和同址换输入的 Graph 重放。
+
+完整模型的各 rank 调用、Graph 换输入重放、性能和真实请求精度待复验。独立 gfx938 MegaMoE 的 Graph 容量参数和 EPLB 归并仍需与可用的运行库 ABI 核对。
 
 ## 2026-11-26 GLM-5.3 IFB Draft seed 槽位转换
 

@@ -97,11 +97,10 @@ class IndexKeyCache:
 
     @property
     def _storage_page_size(self) -> int:
-        return (
-            self.pool.index_page_size
-            if getattr(self, "_hcu_linear_fp8_index_cache", False)
-            else self.pool.page_size
-        )
+        # With DCP, a draft MLA page can span multiple physical index-K pages.
+        if self.pool.index_kpool == 1:
+            return self.pool.index_page_size
+        return self.pool.page_size
 
     def _buffer_shape(self, num_pages: int) -> tuple[int, int]:
         pool = self.pool

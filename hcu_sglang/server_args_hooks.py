@@ -348,6 +348,7 @@ def register() -> None:
     from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
     from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
     from sglang.srt.arg_groups.overrides import register_post_process
+    from hcu_sglang.disagg.glm53_dcp import around_dsa_dcp_overrides
 
     for target, hook, kind in (
         ("add_cli_args", before_add_cli_args, HookType.BEFORE),
@@ -356,6 +357,9 @@ def register() -> None:
         ("from_cli_args", after_from_cli_args, HookType.AFTER),
     ):
         HookRegistry.register(f"sglang.srt.server_args.ServerArgs.{target}", hook, kind)
+    HookRegistry.register(
+        "sglang.srt.arg_groups.model_overrides.deepseek_v2._dsa_dcp_overrides",
+        around_dsa_dcp_overrides, HookType.AROUND)
     HookRegistry.register(
         "sglang.srt.arg_groups.overrides._attention_backend_fa3_fp8_fallback",
         around_qwen4_fa3_fp8_fallback, HookType.AROUND)

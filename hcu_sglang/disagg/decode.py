@@ -494,6 +494,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if getattr(self.kv_manager, "glm53_mooncake_dcp", False):
+            self.max_total_num_tokens = self.token_to_kv_pool_allocator.size
         self.transfer_queue.kv_manager = self.kv_manager
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)

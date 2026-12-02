@@ -71,6 +71,7 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    enable_all_cp_ranks_for_transfer: bool = False
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)

@@ -602,12 +602,7 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         parallel = get_parallel()
-        from hcu_sglang.layers.attention.hisparse import (
-            _matches_channel_fp8,
-            _matches_channel_w4a8,
-            _matches_glm53_shape,
-        )
-        from hcu_sglang.layers.glm53_decode import model_matches
+        from hcu_sglang.disagg.glm53_dcp import matches_glm53_channel_dcp
 
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 
@@ -638,15 +633,7 @@ class DeepseekSparseAttnBackend(
             attn_tp_group_ranks=tuple(parallel.attn_tp_group.ranks),
             index_share_for_mtp_iteration=getattr(hf_config, "index_share_for_mtp_iteration", False),
             allow_index_share_for_mtp_iteration=(
-                _is_hcu
-                and model_matches(hf_config)
-                and (
-                    _matches_channel_fp8(hf_config)
-                    or (
-                        _matches_glm53_shape(hf_config)
-                        and _matches_channel_w4a8(hf_config)
-                    )
-                )
+                _is_hcu and matches_glm53_channel_dcp(hf_config)
             ),
             decode_cuda_graph_backend=get_exec().graph.cuda_graph_config.decode.backend,
             decode_cuda_graph_max_bs=get_exec().graph.cuda_graph_config.decode.max_bs,

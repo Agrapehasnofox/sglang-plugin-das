@@ -99,6 +99,13 @@ def manager_init(
         or hybrid_decode_pulls_all_ranks
     )
     self.model_config = ModelConfig.from_server_args(server_args)
+    from hcu_sglang.disagg.glm53_dcp import matches_glm53_channel_dcp
+
+    self.glm53_mooncake_dcp = (
+        self.dcp_size > 1
+        and get_disagg().disaggregation_transfer_backend == "mooncake"
+        and matches_glm53_channel_dcp(self.model_config.hf_config)
+    )
 
     # bind zmq socket
     self._zmq_ctx = zmq.Context()
@@ -276,6 +283,7 @@ def manager_register_to_bootstrap(self):
         "dsv41_spec_layout": self.dsv41_spec_layout,
         "load_balance_method": get_parallel().load_balance_method,
         "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
+        "enable_all_cp_ranks_for_transfer": self.enable_all_cp_ranks_for_transfer,
         "cp_cache_layer_split": self.cp_cache_layer_split,
         # Self-register the HTTP API port so the decode can derive the PD
         # retract rebootstrap /generate URL from bootstrap info instead of a
@@ -322,6 +330,8 @@ def manager_try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
             f"prefill_dp_rank={-1}&prefill_cp_rank={-1}&"
             f"target_tp_rank={-1}&target_pp_rank={-1}"
         )
+        if self.glm53_mooncake_dcp:
+            url += f"&decode_dcp_size={self.dcp_size}"
         response = requests.get(url, timeout=5)
         if response.status_code == 200:
             data = response.json()
@@ -446,10 +456,23 @@ def manager_try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
                 "PD decode DCP requires an MLA or hybrid-MLA KV pool."
             )
         if info.attn_cp_size != 1:
-            raise RuntimeError(
-                "PD decode DCP currently requires prefill attention CP=1, "
-                f"got {info.attn_cp_size}."
-            )
+            if not self.glm53_mooncake_dcp:
+                raise RuntimeError(
+                    "PD decode DCP currently requires prefill attention CP=1, "
+                    f"got {info.attn_cp_size}."
+                )
+            if not (
+                info.enable_dsa_cache_layer_split
+                or (
+                    info.enable_all_cp_ranks_for_transfer
+                    and self.enable_all_cp_ranks_for_transfer
+                )
+            ):
+                raise RuntimeError(
+                    "GLM PD decode DCP with prefill CP>1 requires all prefill CP ranks "
+                    "to transfer KV. Set SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1 "
+                    "on prefill and decode, or enable DSA cache layer split on prefill."
+                )
 
     self._resolve_rank_mapping(info)
     self.prefill_info_table[bootstrap_addr] = info
@@ -691,6 +714,7 @@ def bootstrap_init(self, host: str, port: int):
     self.kv_cache_layout: Optional[str] = None
     self.follow_bootstrap_room: Optional[bool] = None
     self.enable_dsa_cache_layer_split: Optional[bool] = None
+    self._ranks_without_cp_transfer = set()
     self.cp_cache_layer_split: Optional[bool] = None
     self.prefill_http_port: Optional[int] = None
     self.decode_allocation_policy = "early"
@@ -788,16 +812,21 @@ async def bootstrap_handle_route_put(self, request: web.Request):
 
     # Add lock to make sure thread-safe
     async with self.lock:
+        rank = (dp_group, attn_cp_rank, attn_tp_rank, pp_rank)
+        if data.get("enable_all_cp_ranks_for_transfer", False):
+            self._ranks_without_cp_transfer.discard(rank)
+        else:
+            self._ranks_without_cp_transfer.add(rank)
         dp_group_table = self.prefill_port_table.setdefault(dp_group, {})
         cp_group_table = dp_group_table.setdefault(attn_cp_rank, {})
         tp_group_table = cp_group_table.setdefault(attn_tp_rank, {})
 
+        if pp_rank not in tp_group_table:
+            self._registered_count += 1
         tp_group_table[pp_rank] = PrefillRankInfo(
             rank_ip=rank_ip,
             rank_port=rank_port,
         )
-
-        self._registered_count += 1
 
     expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
     logger.debug(
@@ -849,11 +878,14 @@ async def bootstrap_handle_route_get(self, request: web.Request):
                 else True
             ),
             enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
+            enable_all_cp_ranks_for_transfer=not self._ranks_without_cp_transfer,
             cp_cache_layer_split=bool(self.cp_cache_layer_split),
             prefill_http_port=self.prefill_http_port,
             decode_allocation_policy=self.decode_allocation_policy,
         )
         payload = dataclasses.asdict(info)
+        if "decode_dcp_size" not in request.query:
+            payload.pop("enable_all_cp_ranks_for_transfer")
         if info.dsv41_spec_layout is None:
             payload.pop("dsv41_spec_layout")
         if info.kv_layout is None:

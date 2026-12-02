@@ -1081,12 +1081,23 @@ class MooncakeKVSenderMethods:
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
     ):
+        original_page_start = self.curr_idx
+        original_page_count = len(kv_indices)
         kv_indices, index_slice, is_last_chunk, should_skip = (
             self._prepare_send_indices(kv_indices, state_indices)
         )
         if should_skip:
             self._source_event = None
             return
+
+        if num_kv_tokens is not None and len(kv_indices) < original_page_count:
+            if num_kv_tokens < 0:
+                raise ValueError(f"num_kv_tokens must be non-negative, got {num_kv_tokens}")
+            page_size = self.kv_mgr.kv_args.page_size
+            skipped_tokens = (index_slice.start - original_page_start) * page_size
+            num_kv_tokens = max(
+                0, min(num_kv_tokens - skipped_tokens, len(kv_indices) * page_size)
+            )
 
         pd_hidden_chunk_meta = self._pd_hidden_chunk_meta
         self._pd_hidden_chunk_meta = None

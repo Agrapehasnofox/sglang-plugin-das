@@ -143,6 +143,8 @@ def __init__(
         from hcu_sglang.layers.attention.hisparse import enabled
         if enabled():
             index_buf_size = int(index_buf_size) // self.page_size * self.page_size
+    if hcu_sharded_draft and index_kpool == 1:
+        index_buf_size += self.page_size - self.index_page_size
     self.index_buf_size = index_buf_size
     # num head == 1 and head dim == 128 for index_k in DSA
     assert index_head_dim == 128
@@ -242,7 +244,7 @@ def _initialize_int8_index_k_workspace(self) -> None:
             remote_buffer
         )
 
-    num_pages = (self.index_buf_size + self.page_size + 1) // self.page_size
+    num_pages = (self.index_buf_size + self.index_page_size + 1) // self.index_page_size
     with (
         self.memory_saver_adapter.region(N.GPU_MEMORY_TYPE_KV_CACHE),
         (
@@ -254,7 +256,7 @@ def _initialize_int8_index_k_workspace(self) -> None:
         self.index_k_dequant_workspace = N.torch.empty(
             (
                 num_pages,
-                self.page_size,
+                self.index_page_size,
                 1,
                 self.index_head_dim,
             ),
@@ -266,7 +268,7 @@ def _initialize_int8_index_k_workspace(self) -> None:
         )
 
 def _create_index_k_buffer(self):
-    num_pages = (self.index_buf_size + self.page_size + 1) // self.page_size
+    num_pages = (self.index_buf_size + self.index_page_size + 1) // self.index_page_size
     with (
         N.torch.cuda.use_mem_pool(self.custom_mem_pool)
         if self.custom_mem_pool
@@ -278,7 +280,7 @@ def _create_index_k_buffer(self):
                     num_pages
                     if self._should_allocate_index_layer(layer_id - self.start_layer)
                     else 0,
-                    self.page_size,
+                    self.index_page_size,
                     1,
                     self.index_head_dim,
                 ),
@@ -526,12 +528,12 @@ def get_index_k_continuous(
     page_indices: N.torch.Tensor,
 ):
     if self.use_int8_index_k_cache:
-        num_pages = (seq_len + self.page_size - 1) // self.page_size
+        num_pages = (seq_len + self.index_page_size - 1) // self.index_page_size
         return self.index_k_dequant_workspace[page_indices[:num_pages]].view(
             -1, 1, self.index_head_dim
         )[:seq_len]
     if self.index_k_cache_mode is K.IndexKCacheMode.BF16:
-        num_pages = (seq_len + self.page_size - 1) // self.page_size
+        num_pages = (seq_len + self.index_page_size - 1) // self.index_page_size
         buf = self.get_index_k_buffer(layer_id)
         return buf[page_indices[:num_pages]].view(-1, 1, self.index_head_dim)[
             :seq_len
@@ -625,7 +627,7 @@ def set_index_k_int8_buffer(
         index_k,
         self.index_key_cache.buffer[cache_index],
         loc,
-        page_size=self.page_size,
+        page_size=self.index_page_size,
         int8_k=int8_k,
         fp32_scales=fp32_scales,
     )
@@ -676,11 +678,11 @@ def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         # HCU bf16 index-K fallback: no quantized cache object exists, so
         # offload the plain page-indexed buffer the pool owns directly.
         index_k_cache = self.index_k_buffer
-        page_indices = indices[:: self.page_size] // self.page_size
+        page_indices = indices[:: self.index_page_size] // self.index_page_size
         N.torch.cuda.synchronize()
         index_k_cpu = []
         chunk_size = self.cpu_offloading_chunk_size
-        page_chunk_size = max(1, chunk_size // self.page_size)
+        page_chunk_size = max(1, chunk_size // self.index_page_size)
         for layer_id in range(self.indexer_layer_num):
             index_k_cpu.append([])
             for i in range(0, len(page_indices), page_chunk_size):
@@ -717,12 +719,12 @@ def load_cpu_copy(
     )
     if self.index_key_cache is None:
         # HCU bf16 index-K fallback, mirrors get_cpu_copy above.
-        page_indices = indices[:: self.page_size] // self.page_size
+        page_indices = indices[:: self.index_page_size] // self.index_page_size
         index_k_cpu = kv_cache_cpu_dict["index_k"]
         index_k_cache = self.index_k_buffer
         N.torch.cuda.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
-        page_chunk_size = max(1, chunk_size // self.page_size)
+        page_chunk_size = max(1, chunk_size // self.index_page_size)
         for layer_id in range(self.indexer_layer_num):
             for i in range(0, len(page_indices), page_chunk_size):
                 chunk_page_indices = page_indices[i : i + page_chunk_size]
@@ -752,7 +754,7 @@ def set_index_k_buffer(
         index_k = index_k.to(self.index_k_buffer_dtype)
 
     self.index_k_buffer[self._get_indexer_cache_index(layer_id)][
-        loc // self.page_size, loc % self.page_size
+        loc // self.index_page_size, loc % self.index_page_size
     ] = index_k
 
 def get_state_buf_infos(self):
@@ -777,7 +779,7 @@ def get_index_k_cache_transfer_abi(self) -> str:
     """Return the persistent index-K page ABI used by PD state transfer."""
     return (
         f"dsa-index-k-page-v1:{self.index_k_cache_mode.value}:"
-        f"page_size={self.page_size}:head_dim={self.index_head_dim}"
+        f"page_size={self.index_page_size}:head_dim={self.index_head_dim}"
     )
 
 def get_kv_size_bytes(self):
