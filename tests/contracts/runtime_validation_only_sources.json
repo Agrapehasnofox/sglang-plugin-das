@@ -80,10 +80,11 @@
       "source": "python/sglang/srt/layers/attention/dsv4/prefill_sparse_lightop.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/prefill_sparse_lightop.py",
       "source_ast_sha256": "9eb5e743590acf63a04ca25065d13f245d91e9ef022e2fc99af6eb5af7b5815e",
-      "owned_ast_sha256": "9eb5e743590acf63a04ca25065d13f245d91e9ef022e2fc99af6eb5af7b5815e",
+      "owned_ast_sha256": "40dfc88d1bd1d0677f0b973823cc39b309a34ed6339a10809d8de18b6a172972",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py"
-      ]
+      ],
+      "adaptation": "Integrated proj/deepseek4.1 sparse prefill backend updates (4a41f7b)."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/rlc.py",
@@ -206,21 +207,23 @@
       "source": "python/sglang/srt/layers/attention/dsv4/candidate_indexer_lightop.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/candidate_indexer_lightop.py",
       "source_ast_sha256": "3b673eb32aba9fa96dfa1b421251e07f7b4dd6d65883da13fa927d7fede8e900",
-      "owned_ast_sha256": "3b673eb32aba9fa96dfa1b421251e07f7b4dd6d65883da13fa927d7fede8e900",
+      "owned_ast_sha256": "8abbfe29f408283ec889887778240c5c343ffe7df2aef9979e0fe7eb5e3c8d9b",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/candidate_indexer.py"
-      ]
+      ],
+      "adaptation": "Integrated proj/deepseek4.1 candidate indexer updates (4a41f7b)."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py",
       "source_ast_sha256": "09c6de114d2c3bf95c1b63ac38e7e007f5fbfa758f317f5a9936105c99b73245",
-      "owned_ast_sha256": "09c6de114d2c3bf95c1b63ac38e7e007f5fbfa758f317f5a9936105c99b73245",
+      "owned_ast_sha256": "b2813138159be150d66ebadec60fbb4bb624ce73d1fcc279ce97c3af377b991a",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/scoring.py"
-      ]
+      ],
+      "adaptation": "Integrated proj/deepseek4.1 sparse prefill and CP projection updates (4a41f7b)."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/hcu_int8_index_k_cache.py",
@@ -255,11 +258,12 @@
       "source": "python/sglang/srt/layers/attention/dsv4/sparse_prefill_utils.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/sparse_prefill_utils.py",
       "source_ast_sha256": "5e188f7376e49f178233a14e54d6f20a273ff826b65de0ca3e882285b7c46bd9",
-      "owned_ast_sha256": "5e188f7376e49f178233a14e54d6f20a273ff826b65de0ca3e882285b7c46bd9",
+      "owned_ast_sha256": "003ab31fa08703e34fb5b8611b23527abce4b70f21512871b849ac4073a7da97",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py"
-      ]
+      ],
+      "adaptation": "Integrated proj/deepseek4.1 sparse prefill utility updates (4a41f7b)."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/v41_indexer/sparse_table.py",
@@ -293,12 +297,12 @@
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",
       "owned": "hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py",
       "source_ast_sha256": "701c5f07613aa0a64030b73ea40e45b092aec8ad9ab8ce2d7465e957e6c892ce",
-      "owned_ast_sha256": "57f242a308ac2de07bd5f46e59b71bb7633917ce8e9dbbcdd8006fd9666b62eb",
+      "owned_ast_sha256": "03d6c2d7e39e6f97c83c3820e6c4d1770cb0470b0952eec2bd02b7c8c1f7765b",
       "callers": [
         "hcu_sglang/layers/quantization/slimquant_w4a8.py",
         "hcu_sglang/layers/quantization/registry.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE"
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers."
     }
   ]
 }

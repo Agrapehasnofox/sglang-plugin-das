@@ -9,6 +9,7 @@ def register_hooks() -> None:
     from hcu_sglang.layers.quantization import (
         auto_round,
         fp8,
+        compressed_w4a8_int8_moe,
         gptq,
         kv_cache,
         moe_wna16,
@@ -36,6 +37,7 @@ def register_hooks() -> None:
     w8a8_aiter.register_hooks()
     w8a8_lightop.register_hooks()
     w8a8_runner_dispatch.register_hooks()
+    compressed_w4a8_int8_moe.register_hooks()
     logger.debug("[hcu_sglang] quantization hooks registered")
 
     from . import compressed_targets
@@ -43,3 +45,8 @@ def register_hooks() -> None:
 
     from . import compressed_w4a8
     compressed_w4a8.register_hooks()
+
+    from . import channelwise_int8
+    channelwise_int8.register_hooks()
+    from . import channelwise_fp8_heads
+    channelwise_fp8_heads.register_hooks()

@@ -27,16 +27,29 @@ from sglang.srt.utils.common import is_gfx1250_supported
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_hcu = is_hcu()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
-if _is_hip:
-    from sglang.kernels.ops.communication.all_reduce_mhc_hip import (
-        all_reduce_mhc_post,
-    )
+if _is_hip or _is_hcu:
+    if _is_hip:
+        from sglang.kernels.ops.communication.all_reduce_mhc_hip import (
+            all_reduce_mhc_post,
+        )
+    import sglang.kernels.ops.layernorm.mhc_boundary_hip as _mhc_boundary_hip
+
+    if _is_hcu and not getattr(_mhc_boundary_hip, "_is_hip", False):
+        _mhc_boundary_hip._is_hip = True
+
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
         hc_boundary_fused_deferred,
+        rmsnorm_with_sinkhorn,
     )
+    from hcu_sglang.kernels.mhc import (
+        rmsnorm_per_token_fp8_with_sinkhorn,
+        rmsnorm_per_token_int8_with_sinkhorn,
+    )
+    from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
 if _is_gfx95_supported:
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense import (
         post_attention_norm,
@@ -580,10 +593,58 @@ def apply_moe_mhc(x: torch.Tensor, state: MhcPostOperands) -> torch.Tensor:
 
 
 def _gfx95_dense_post_attention_norm(layer, x: torch.Tensor, coefficients):
-    """layer.post_attention_layernorm(x) hosting the pending reduce + sinkhorn where
-    the gfx950 norm kernel is available; the module norm plus a standalone reduce +
-    sinkhorn elsewhere."""
     if _is_gfx95_supported:
         return post_attention_norm(layer, x, coefficients)
+    if _is_hcu:
+        if layer.ffn_norm_fp8_operand or layer.ffn_norm_int8_operand:
+            out, operand = norm_hosting_sinkhorn_operand(
+                layer.post_attention_layernorm,
+                x,
+                coefficients,
+                int8=layer.ffn_norm_int8_operand,
+            )
+            if operand is not None:
+                out._hip_mxfp8_operand = operand
+            return out
+        return norm_hosting_sinkhorn(layer.post_attention_layernorm, x, coefficients)
     coefficients.materialize()
     return layer.post_attention_layernorm(x)
+
+
+def norm_can_host_sinkhorn(norm, x: torch.Tensor, coefficients) -> bool:
+    return not (
+        coefficients.materialized
+        or x.dim() != 2
+        or x.dtype != norm.weight.dtype
+        or x.shape[-1] % 32 != 0
+        or norm.variance_size_override is not None
+        or norm.cast_x_before_out_mul
+    )
+
+
+def norm_hosting_sinkhorn(norm, x: torch.Tensor, coefficients) -> torch.Tensor:
+    assert _is_hip or _is_hcu
+    if not norm_can_host_sinkhorn(norm, x, coefficients):
+        coefficients.materialize()
+        return norm(x)
+    _, out = rmsnorm_with_sinkhorn(
+        x, norm.weight.data, norm.variance_epsilon, coefficients, fake_quant=False
+    )
+    return out
+
+
+def norm_hosting_sinkhorn_operand(
+    norm, x: torch.Tensor, coefficients, *, int8: bool
+) -> tuple[torch.Tensor, Optional[object]]:
+    assert _is_hip or _is_hcu
+    if not norm_can_host_sinkhorn(norm, x, coefficients):
+        return norm_hosting_sinkhorn(norm, x, coefficients), None
+    if int8:
+        (q, scale), out = rmsnorm_per_token_int8_with_sinkhorn(
+            x, norm.weight.data, norm.variance_epsilon, coefficients
+        )
+        return out, Int8PerTokenInput(x=out, q=q, scale=scale)
+    operand, out = rmsnorm_per_token_fp8_with_sinkhorn(
+        x, norm.weight.data, norm.variance_epsilon, coefficients
+    )
+    return out, operand

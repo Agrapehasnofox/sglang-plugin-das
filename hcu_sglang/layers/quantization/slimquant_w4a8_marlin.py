@@ -708,10 +708,13 @@ def fused_experts_impl_w4a8_triton(
         if qactivated is None:
             gate, up = cache1.chunk(2, dim=-1)
             if activation == "silu":
-                if swiglu_limit is not None:
-                    gate = gate.clamp(max=swiglu_limit)
-                    up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
-                activated = F.silu(gate) * up
+                if swiglu_limit is None:
+                    activated = F.silu(gate) * up
+                else:
+                    activated = (
+                        F.silu(gate.float().clamp(max=swiglu_limit))
+                        * up.float().clamp(-swiglu_limit, swiglu_limit)
+                    ).to(cache1.dtype)
             elif activation == "gelu":
                 activated = F.gelu(gate) * up
             elif activation == "situ":

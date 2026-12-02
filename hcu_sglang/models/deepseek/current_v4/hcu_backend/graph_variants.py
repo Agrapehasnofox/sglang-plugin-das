@@ -82,7 +82,7 @@ def _candidate_indexer_capturable(model_runner) -> bool:
     import torch
     from sglang.srt.utils import is_gfx95_supported, is_hip
     from hcu_sglang.utils.detection import is_hcu as is_hcu
-    if not is_hip():
+    if not is_hip() and not is_hcu():
         return torch.cuda.get_device_capability(model_runner.gpu_id)[0] >= 10
     if not is_hcu():
         return is_gfx95_supported()

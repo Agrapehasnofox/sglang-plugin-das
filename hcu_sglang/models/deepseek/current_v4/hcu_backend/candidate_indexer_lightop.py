@@ -28,6 +28,7 @@ class LightopBlockTable(CandidateMetadata):
     phys_blocks: torch.Tensor
     valid_lens: torch.Tensor
     schedule: Optional[torch.Tensor]
+    logical_blocks: Optional[torch.Tensor] = None
 
 def _int32_lens(seq_lens: torch.Tensor) -> torch.Tensor:
     seq_lens = seq_lens.reshape(-1)
@@ -55,8 +56,8 @@ class LightopCandidateIndexer:
         self._dense_topk(logits, seq_lens, metadata, page_indices, raw_indices)
         with torch.cuda.stream(self.alt_stream):
             self.alt_stream.wait_event(producer_ready)
-            table = self._block_table(logits, seq_lens, metadata)
-            for t in (table.phys_blocks, table.valid_lens, table.schedule):
+            table = self._block_table(logits, seq_lens, metadata, need_raw_indices=raw_indices is not None)
+            for t in (table.phys_blocks, table.valid_lens, table.schedule, table.logical_blocks):
                 if t is not None:
                     t.record_stream(main_stream)
             join = torch.cuda.Event()
@@ -68,16 +69,34 @@ class LightopCandidateIndexer:
     def _dense_topk(logits, seq_lens, metadata, page_indices, raw_indices) -> None:
         topk_transform_paged(logits, seq_lens, metadata.page_table, page_indices, metadata.compressed_page_size, raw_indices)
 
-    def _block_table(self, logits: torch.Tensor, seq_lens: torch.Tensor, metadata) -> LightopBlockTable:
-        (phys_blocks, valid_lens) = lightop_indexer.candidate_block_table(logits, seq_lens, metadata.page_table, metadata.compressed_page_size, self.topk_blocks, self.block_size)
+    def _block_table(self, logits: torch.Tensor, seq_lens: torch.Tensor, metadata, need_raw_indices=False) -> LightopBlockTable:
+        page_table = metadata.page_table
+        if need_raw_indices:
+            assert metadata.compressed_page_size % self.block_size == 0
+            page_table = torch.arange(page_table.shape[1], dtype=page_table.dtype, device=page_table.device).repeat(page_table.shape[0], 1)
+        (phys_blocks, valid_lens) = lightop_indexer.candidate_block_table(logits, seq_lens, page_table, metadata.compressed_page_size, self.topk_blocks, self.block_size)
+        logical_blocks = None
+        if need_raw_indices:
+            kept = torch.arange(self.topk_blocks, device=logits.device)[None, :] * self.block_size < valid_lens[:, None]
+            logical_blocks = torch.where(kept, phys_blocks, -1)
+            starts = logical_blocks.clamp_min(0).long() * self.block_size
+            page_size = metadata.compressed_page_size
+            slots = metadata.page_table.gather(1, starts // page_size) * page_size + starts % page_size
+            phys_blocks = torch.where(kept, slots // self.block_size, -1).to(torch.int32)
         schedule = None
         if lightop_indexer.schedule_rows_supported(valid_lens.numel()):
             schedule = lightop_indexer.get_paged_mqa_logits_schedule(valid_lens)
-        return LightopBlockTable(phys_blocks=phys_blocks, valid_lens=valid_lens, schedule=schedule)
+        return LightopBlockTable(phys_blocks=phys_blocks, valid_lens=valid_lens, schedule=schedule, logical_blocks=logical_blocks)
 
     def select_decode(self, candidate_metadata: LightopBlockTable, inputs: IndexerInputs, page_indices: torch.Tensor, raw_indices: Optional[torch.Tensor]=None) -> None:
-        assert raw_indices is None
         table = candidate_metadata
         assert isinstance(table, LightopBlockTable), type(table)
+        if raw_indices is not None:
+            assert table.logical_blocks is not None, "HiSparse requires logical candidate blocks"
         logits = lightop_indexer.paged_mqa_logits_fp4((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, table.valid_lens, table.phys_blocks, table.schedule, self.topk_blocks * self.block_size, table_block_size=self.block_size)
-        topk_transform_paged(logits, table.valid_lens, table.phys_blocks, page_indices, self.block_size, None)
+        topk_transform_paged(logits, table.valid_lens, table.phys_blocks, page_indices, self.block_size, raw_indices)
+        if raw_indices is not None:
+            compact = raw_indices.long()
+            blocks = table.logical_blocks.gather(1, compact.clamp_min(0) // self.block_size)
+            logical = blocks * self.block_size + compact % self.block_size
+            raw_indices.copy_(torch.where(compact >= 0, logical, -1))

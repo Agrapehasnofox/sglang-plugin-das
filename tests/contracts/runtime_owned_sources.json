@@ -10,7 +10,7 @@
       "target_sha256": "2a07f2b7fd19c89125d3b718d17ea21dcd7bb347b51aeb278504efb853f118df",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/muse_spark_spec.py",
@@ -20,7 +20,7 @@
       "reverse_replacements": [],
       "adapter_suffix": "\n\nfrom sglang.kernels import fused_op as _fused_op\n\n_fused_op.KernelBackend = KernelBackend\n_fused_op.BACKEND_METHODS[KernelBackend.HELION] = \"forward_helion\"\n_fused_op._METHOD_BACKEND_LABELS[\"forward_helion\"] = KernelBackend.HELION.value\nif KernelBackend.HELION not in _fused_op.DEFAULT_PRIORITY:\n    _fused_op.DEFAULT_PRIORITY = (\n        *_fused_op.DEFAULT_PRIORITY[:5],\n        KernelBackend.HELION,\n        *_fused_op.DEFAULT_PRIORITY[5:],\n    )\n",
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/__init__.py",
@@ -29,7 +29,7 @@
       "target_sha256": "8b0f83dc261323194e8fd6876e38f2cb888e4d120f68e026a5b62fd2b2e34175",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/all_gather_norm_residual.py",
@@ -43,7 +43,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fi_trtllm_moe_finalize_with_rmsnorm_cutedsl.py",
@@ -52,7 +52,7 @@
       "target_sha256": "01fac72ef834b126c502252dcef1c83ab5cecef4a2c6241a0ec3e2292fb008a4",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_muse_spark_routing.py",
@@ -70,7 +70,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_norm_gate.py",
@@ -88,7 +88,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_norm_residual.py",
@@ -110,7 +110,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_op_tuning.py",
@@ -119,7 +119,7 @@
       "target_sha256": "a8bb0db2b95a98a19c59bd0fbede9d653cc6d59b80ca40add168ddb5e9bd5e8e",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_post_expert_norm_weighted_sum_triton.py",
@@ -128,7 +128,7 @@
       "target_sha256": "9b816e971817f96a22d2d09424dc8dfa6f6020e18de73fb895674c76494fe591",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_post_expert_norm_weighted_sum_trtllm.py",
@@ -146,7 +146,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/fused_qk_norm.py",
@@ -164,7 +164,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/gemm_ag.py",
@@ -173,7 +173,7 @@
       "target_sha256": "66dd12a9f00ea86c9a730043e04247cb8c113ac6089a3d8e9bf8b6c7ed143a4c",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/helion_norm_fp4_quant.py",
@@ -187,7 +187,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/helion_norm_gate.py",
@@ -201,7 +201,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/helion_post_expert.py",
@@ -210,7 +210,7 @@
       "target_sha256": "d5d1857b5a2fc5eeab08cc4441e09f5cb55858da532c6db7ea00062c3b87f3de",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/helion_qk_norm.py",
@@ -224,7 +224,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/helion_runtime.py",
@@ -238,7 +238,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/norm_fp4_quant.py",
@@ -256,7 +256,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/norm_gate.py",
@@ -265,7 +265,7 @@
       "target_sha256": "fb66534284d3980d9add7f2417d2b5f7c6e94c5f230c05eba93bf31db72d4815",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/norm_residual.py",
@@ -274,7 +274,7 @@
       "target_sha256": "6d8a9256999fce0833e81ec7badedca743ddf25258b92bab7201becf879b6d1e",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/router_gemm.py",
@@ -283,7 +283,7 @@
       "target_sha256": "478cff3d96cb1b70f622127e500768e2d51491fe176b0d6aec58a867d5806c79",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/routing.py",
@@ -292,7 +292,7 @@
       "target_sha256": "7883429d62ad85a2a076f9f1f4e9be4ecbd085c39437056dc2d7771e87124706",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/row_sum.py",
@@ -301,7 +301,7 @@
       "target_sha256": "1b8d8bdecc9ac4a4863066c3d4a65aa94f4a1667f49a44e676e1e0275f844b95",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/kernels/ops/muse_spark/triton_sum.py",
@@ -315,7 +315,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/fla/l2norm_source.py",
@@ -333,7 +333,7 @@
         "# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang",
         ""
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/__init__.py",
@@ -348,7 +348,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/dequant_k_cache.py",
@@ -357,7 +357,7 @@
       "target_sha256": "76d109db838ecc2015358f1a36ba0e4e10df6de78ab8a754267cbb961c019adb",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/dsa_backend.py",
@@ -365,17 +365,59 @@
       "source_sha256": "9cbf93216b537f00cbe5a01e58c979ae0df6f04d94db68bd4eee3e7fce58cd04",
       "target_sha256": "446b74e8fba99c8de8b170b5c5d8a9ee9fe6568f2b59212150f9e849c1705b01",
       "reverse_replacements": [
-        ["        if not forward_mode.is_decode_or_idle():\n            metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n                torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n            )\n", "        metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n            torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n        )\n", "once"],
-        ["        elif self.real_page_size == 1:\n            assert metadata.real_page_table is metadata.page_table_1\n\n        # replay update kpool write plan", "        else:\n            assert metadata.real_page_table is metadata.page_table_1\n\n        # replay update kpool write plan", "once"],
-        ["        if not forward_mode.is_decode_or_idle() and self.real_page_size > 1:\n            real_table = self._transform_table_1_to_real(page_indices)\n", "        if self.real_page_size > 1:\n            real_table = self._transform_table_1_to_real(page_indices)\n", "once"],
-        ["            fused_dsa_decode_metadata(\n                seq_lens=seq_lens,\n                req_pool_indices=req_pool_indices,\n                req_to_token=self.req_to_token,\n                cache_seqlens=metadata.cache_seqlens_int32,\n                cu_seqlens_k=metadata.cu_seqlens_k,\n                page_table_1=metadata.page_table_1,\n                dsa_cache_seqlens=metadata.dsa_cache_seqlens_int32,\n                dsa_cu_seqlens_k=metadata.dsa_cu_seqlens_k,\n                real_page_table=metadata.real_page_table,\n                bs=bs,\n                max_len=metadata.page_table_1.shape[1],\n                dsa_index_topk=self.dsa_index_topk,\n                physical_page_size=self.real_page_size,\n                index_kpool=self.dsa_index_kpool,\n            )\n            seqlens_expanded = metadata.cache_seqlens_int32\n            dsa_cache_seqlens = metadata.dsa_cache_seqlens_int32\n", "            # Normal Decode\n            cache_seqlens = seq_lens.to(torch.int32)\n            metadata.cache_seqlens_int32.copy_(cache_seqlens)\n            metadata.cu_seqlens_k[1:].copy_(\n                torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32)\n            )\n            fill_decode_page_table_gpu(\n                self.req_to_token,\n                req_pool_indices,\n                seq_lens,\n                metadata.page_table_1,\n                bs,\n            )\n            page_indices = metadata.page_table_1\n            dsa_cache_seqlens = compute_dsa_seqlens(\n                cache_seqlens,\n                dsa_index_topk=self.dsa_index_topk,\n                index_kpool=self.dsa_index_kpool,\n            )\n            metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)\n            seqlens_expanded = cache_seqlens\n", "once"],
-        ["    compute_cu_seqlens,\n", "    compute_cu_seqlens,\n    fill_decode_page_table_gpu,\n", "once"],
-        ["from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n    fused_dsa_decode_metadata,\n)\nfrom sglang.kernels.ops.attention.utils import (", "from sglang.kernels.ops.attention.utils import (", "once"],
-        ["            # The target may activate legacy CP inside its model forward.\n            # The draft uses the runner's layout and is sharded only when\n            # the runner prepared CP metadata for this batch.\n            if can_dsa_prefill_cp_round_robin_split(forward_batch) and (\n                not self.model_runner.is_draft_worker\n                or forward_batch.attn_cp_metadata is not None\n            ):\n", "            if can_dsa_prefill_cp_round_robin_split(forward_batch):\n", "once"],
-        ["                if dsa_use_prefill_cp(forward_batch) and k.shape[0] != cache_loc.numel():\n                    from hcu_sglang.layers.glm5_next_cp_utils import (\n                        cp_all_gather_rerange_output,\n                    )\n\n                    # GLM CP uses the same metadata for MLA KV and hidden-state gathers.\n                    nope_dim = k.shape[-1]\n                    latent = k if k_rope is None else torch.cat((k, k_rope), dim=-1)\n                    latent = cp_all_gather_rerange_output(\n                        latent.flatten(1).contiguous(),\n                        get_parallel().attn_cp_size,\n                        forward_batch,\n                        torch.cuda.current_stream(),\n                    ).reshape(-1, *latent.shape[1:])\n                    k = latent[..., :nope_dim]\n                    if k_rope is not None:\n                        k_rope = latent[..., nope_dim:]\n                assert k.shape[0] == cache_loc.numel(), (\n                    f\"GLM MLA KV has {k.shape[0]} rows for {cache_loc.numel()} write slots\"\n                )\n                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore\n                    layer,\n                    cache_loc,\n                    k,\n                    k_rope,\n                )\n\n        # Use MHA kernel if in MHA_ONE_SHOT mode", "                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore\n                    layer,\n                    cache_loc,\n                    k,\n                    k_rope,\n                )\n\n        # Use MHA kernel if in MHA_ONE_SHOT mode", "once"],
-        ["                accept_length=accept_length,\n                # Draft extend may initialize metadata before entering ModelRunner.forward.\n                tail_extra_slots=getattr(self.token_to_kv_pool, \"tail_extra_slots\", None),\n            )\n        return metadata", "                accept_length=accept_length,\n            )\n        return metadata", "once"],
-        ["    def _translate_main_kv_loc_to_compact(self, locations: torch.Tensor) -> torch.Tensor:\n        pool = getattr(self.token_to_kv_pool, \"full_kv_pool\", self.token_to_kv_pool)\n        translate = getattr(pool, \"translate_main_kv_loc_to_compact\", None)\n        return locations if translate is None else translate(locations)\n\n    def _compute_flashmla_metadata(\n", "    def _compute_flashmla_metadata(\n"],
-        ["self._translate_main_kv_loc_to_compact(", "self.token_to_kv_pool.translate_main_kv_loc_to_compact("],
+        [
+          "        if not forward_mode.is_decode_or_idle():\n            metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n                torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n            )\n",
+          "        metadata.dsa_cu_seqlens_k[1 : 1 + seqlens_expanded_size].copy_(\n            torch.cumsum(dsa_cache_seqlens, dim=0, dtype=torch.int32)\n        )\n",
+          "once"
+        ],
+        [
+          "        elif self.real_page_size == 1:\n            assert metadata.real_page_table is metadata.page_table_1\n\n        # replay update kpool write plan",
+          "        else:\n            assert metadata.real_page_table is metadata.page_table_1\n\n        # replay update kpool write plan",
+          "once"
+        ],
+        [
+          "        if not forward_mode.is_decode_or_idle() and self.real_page_size > 1:\n            real_table = self._transform_table_1_to_real(page_indices)\n",
+          "        if self.real_page_size > 1:\n            real_table = self._transform_table_1_to_real(page_indices)\n",
+          "once"
+        ],
+        [
+          "            fused_dsa_decode_metadata(\n                seq_lens=seq_lens,\n                req_pool_indices=req_pool_indices,\n                req_to_token=self.req_to_token,\n                cache_seqlens=metadata.cache_seqlens_int32,\n                cu_seqlens_k=metadata.cu_seqlens_k,\n                page_table_1=metadata.page_table_1,\n                dsa_cache_seqlens=metadata.dsa_cache_seqlens_int32,\n                dsa_cu_seqlens_k=metadata.dsa_cu_seqlens_k,\n                real_page_table=metadata.real_page_table,\n                bs=bs,\n                max_len=metadata.page_table_1.shape[1],\n                dsa_index_topk=self.dsa_index_topk,\n                physical_page_size=self.real_page_size,\n                index_kpool=self.dsa_index_kpool,\n            )\n            seqlens_expanded = metadata.cache_seqlens_int32\n            dsa_cache_seqlens = metadata.dsa_cache_seqlens_int32\n",
+          "            # Normal Decode\n            cache_seqlens = seq_lens.to(torch.int32)\n            metadata.cache_seqlens_int32.copy_(cache_seqlens)\n            metadata.cu_seqlens_k[1:].copy_(\n                torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32)\n            )\n            fill_decode_page_table_gpu(\n                self.req_to_token,\n                req_pool_indices,\n                seq_lens,\n                metadata.page_table_1,\n                bs,\n            )\n            page_indices = metadata.page_table_1\n            dsa_cache_seqlens = compute_dsa_seqlens(\n                cache_seqlens,\n                dsa_index_topk=self.dsa_index_topk,\n                index_kpool=self.dsa_index_kpool,\n            )\n            metadata.dsa_cache_seqlens_int32.copy_(dsa_cache_seqlens)\n            seqlens_expanded = cache_seqlens\n",
+          "once"
+        ],
+        [
+          "    compute_cu_seqlens,\n",
+          "    compute_cu_seqlens,\n    fill_decode_page_table_gpu,\n",
+          "once"
+        ],
+        [
+          "from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n    fused_dsa_decode_metadata,\n)\nfrom sglang.kernels.ops.attention.utils import (",
+          "from sglang.kernels.ops.attention.utils import (",
+          "once"
+        ],
+        [
+          "            # The target may activate legacy CP inside its model forward.\n            # The draft uses the runner's layout and is sharded only when\n            # the runner prepared CP metadata for this batch.\n            if can_dsa_prefill_cp_round_robin_split(forward_batch) and (\n                not self.model_runner.is_draft_worker\n                or forward_batch.attn_cp_metadata is not None\n            ):\n",
+          "            if can_dsa_prefill_cp_round_robin_split(forward_batch):\n",
+          "once"
+        ],
+        [
+          "                if dsa_use_prefill_cp(forward_batch) and k.shape[0] != cache_loc.numel():\n                    from hcu_sglang.layers.glm5_next_cp_utils import (\n                        cp_all_gather_rerange_output,\n                    )\n\n                    # GLM CP uses the same metadata for MLA KV and hidden-state gathers.\n                    nope_dim = k.shape[-1]\n                    latent = k if k_rope is None else torch.cat((k, k_rope), dim=-1)\n                    latent = cp_all_gather_rerange_output(\n                        latent.flatten(1).contiguous(),\n                        get_parallel().attn_cp_size,\n                        forward_batch,\n                        torch.cuda.current_stream(),\n                    ).reshape(-1, *latent.shape[1:])\n                    k = latent[..., :nope_dim]\n                    if k_rope is not None:\n                        k_rope = latent[..., nope_dim:]\n                assert k.shape[0] == cache_loc.numel(), (\n                    f\"GLM MLA KV has {k.shape[0]} rows for {cache_loc.numel()} write slots\"\n                )\n                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore\n                    layer,\n                    cache_loc,\n                    k,\n                    k_rope,\n                )\n\n        # Use MHA kernel if in MHA_ONE_SHOT mode",
+          "                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore\n                    layer,\n                    cache_loc,\n                    k,\n                    k_rope,\n                )\n\n        # Use MHA kernel if in MHA_ONE_SHOT mode",
+          "once"
+        ],
+        [
+          "                accept_length=accept_length,\n                # Draft extend may initialize metadata before entering ModelRunner.forward.\n                tail_extra_slots=getattr(self.token_to_kv_pool, \"tail_extra_slots\", None),\n            )\n        return metadata",
+          "                accept_length=accept_length,\n            )\n        return metadata",
+          "once"
+        ],
+        [
+          "    def _translate_main_kv_loc_to_compact(self, locations: torch.Tensor) -> torch.Tensor:\n        pool = getattr(self.token_to_kv_pool, \"full_kv_pool\", self.token_to_kv_pool)\n        translate = getattr(pool, \"translate_main_kv_loc_to_compact\", None)\n        return locations if translate is None else translate(locations)\n\n    def _compute_flashmla_metadata(\n",
+          "    def _compute_flashmla_metadata(\n"
+        ],
+        [
+          "self._translate_main_kv_loc_to_compact(",
+          "self.token_to_kv_pool.translate_main_kv_loc_to_compact("
+        ],
         [
           "from hcu_sglang.layers.attention.glm5_next.dequant_k_cache import (\n",
           "from sglang.srt.layers.attention.glm5_next.dequant_k_cache import (\n",
@@ -468,7 +510,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/index_buf_accessor.py",
@@ -488,7 +530,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/indexer.py",
@@ -538,7 +580,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/__init__.py",
@@ -553,7 +595,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/indexer.py",
@@ -561,14 +603,39 @@
       "source_sha256": "11b95842a038ae37ae260566f82ef7ab7db67c87cd98d6382a96e32116b87368",
       "target_sha256": "6532641849cc0e880a9ecb02e40ca6a2c174209c1447243247a22ac3b07cbaf6",
       "reverse_replacements": [
-        ["from hcu_sglang.mem_cache.glm5_index_cache import (\n    commit_kpool_write_buffer,\n    get_kpool_write_buffer,\n)\nfrom hcu_sglang.utils.detection import is_hcu", "from hcu_sglang.utils.detection import is_hcu"],
-        ["pool.get_compress_tail_buffers(layer_id)", "pool.get_tail_buffers(layer_id)"],
-        ["get_kpool_write_buffer(pool, layer_id)", "pool.get_kpool_index_k_with_scale_write_buffer(layer_id=layer_id)"],
-        ["commit_kpool_write_buffer(pool, layer_id, write_loc)", "pool.commit_kpool_index_k_with_scale_write_buffer(layer_id, write_loc)"],
-        ["commit_kpool_write_buffer(\n                    pool, layer_id,", "pool.commit_kpool_index_k_with_scale_write_buffer(\n                    layer_id,"],
-        ["get_token_to_kv_pool().index_page_size", "get_token_to_kv_pool().slots_per_page"],
-        ["pool.index_page_size  # Compressed index slots in one KV page", "pool.slots_per_page  # PAGE_SIZE // pool_size in dense mode"],
-        ["\"KPool verify requires an initialized plan \"\n            f\"(layer={layer_id}, mode={forward_batch.forward_mode}, \"\n            f\"metadata={type(metadata.attn_metadata).__module__}.\"\n            f\"{type(metadata.attn_metadata).__name__})\"", "\"kpool target_verify plan is required; see \"\n            \"init_kpool_write_plan in dsa_backend.py\"", "once"],
+        [
+          "from hcu_sglang.mem_cache.glm5_index_cache import (\n    commit_kpool_write_buffer,\n    get_kpool_write_buffer,\n)\nfrom hcu_sglang.utils.detection import is_hcu",
+          "from hcu_sglang.utils.detection import is_hcu"
+        ],
+        [
+          "pool.get_compress_tail_buffers(layer_id)",
+          "pool.get_tail_buffers(layer_id)"
+        ],
+        [
+          "get_kpool_write_buffer(pool, layer_id)",
+          "pool.get_kpool_index_k_with_scale_write_buffer(layer_id=layer_id)"
+        ],
+        [
+          "commit_kpool_write_buffer(pool, layer_id, write_loc)",
+          "pool.commit_kpool_index_k_with_scale_write_buffer(layer_id, write_loc)"
+        ],
+        [
+          "commit_kpool_write_buffer(\n                    pool, layer_id,",
+          "pool.commit_kpool_index_k_with_scale_write_buffer(\n                    layer_id,"
+        ],
+        [
+          "get_token_to_kv_pool().index_page_size",
+          "get_token_to_kv_pool().slots_per_page"
+        ],
+        [
+          "pool.index_page_size  # Compressed index slots in one KV page",
+          "pool.slots_per_page  # PAGE_SIZE // pool_size in dense mode"
+        ],
+        [
+          "\"KPool verify requires an initialized plan \"\n            f\"(layer={layer_id}, mode={forward_batch.forward_mode}, \"\n            f\"metadata={type(metadata.attn_metadata).__module__}.\"\n            f\"{type(metadata.attn_metadata).__name__})\"",
+          "\"kpool target_verify plan is required; see \"\n            \"init_kpool_write_plan in dsa_backend.py\"",
+          "once"
+        ],
         [
           "from hcu_sglang.layers.attention.glm5_next.topk_transform import TopkTransformMethod\nfrom hcu_sglang.layers.attention.glm5_next.indexer import (\n",
           "from sglang.srt.layers.attention.glm5_next.dsa_backend import TopkTransformMethod\nfrom sglang.srt.layers.attention.glm5_next.indexer import (\n",
@@ -611,7 +678,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/kernels.py",
@@ -619,10 +686,13 @@
       "source_sha256": "1a2b3bdd89405013b825ae403d45d83ee6b7c6604d2988b6bc23f1713334d423",
       "target_sha256": "5c58731bf7818f223f5caca770a461821bd302d37bef516e5971ba440daaf74b",
       "reverse_replacements": [
-        ["pool.index_page_size", "pool.slots_per_page"]
+        [
+          "pool.index_page_size",
+          "pool.slots_per_page"
+        ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/planner.py",
@@ -630,9 +700,21 @@
       "source_sha256": "c4f995c94c9021aa7cb1855b9b86fa134361109a302ee744fa15d82df06621f0",
       "target_sha256": "83eebd1725c095a0aa313253408580dfee0af05b0cfd062b62ebc3101182777c",
       "reverse_replacements": [
-        ["        assert tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={tail_extra_slots}, \"", "        pool = get_token_to_kv_pool()\n        assert pool.tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={pool.tail_extra_slots}, \"", "once"],
-        ["    accept_length: Optional[torch.Tensor] = None,\n    tail_extra_slots: Optional[int] = None,\n) -> DSAMetadata:\n    \"\"\"Build the layer-invariant kpool write plan (eager path).", "    accept_length: Optional[torch.Tensor] = None,\n) -> DSAMetadata:\n    \"\"\"Build the layer-invariant kpool write plan (eager path).", "once"],
-        ["from sglang.srt.model_executor.forward_context import get_req_to_token_pool\n", "from sglang.srt.model_executor.forward_context import (\n    get_req_to_token_pool,\n    get_token_to_kv_pool,\n)\n", "once"],
+        [
+          "        assert tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={tail_extra_slots}, \"",
+          "        pool = get_token_to_kv_pool()\n        assert pool.tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={pool.tail_extra_slots}, \"",
+          "once"
+        ],
+        [
+          "    accept_length: Optional[torch.Tensor] = None,\n    tail_extra_slots: Optional[int] = None,\n) -> DSAMetadata:\n    \"\"\"Build the layer-invariant kpool write plan (eager path).",
+          "    accept_length: Optional[torch.Tensor] = None,\n) -> DSAMetadata:\n    \"\"\"Build the layer-invariant kpool write plan (eager path).",
+          "once"
+        ],
+        [
+          "from sglang.srt.model_executor.forward_context import get_req_to_token_pool\n",
+          "from sglang.srt.model_executor.forward_context import (\n    get_req_to_token_pool,\n    get_token_to_kv_pool,\n)\n",
+          "once"
+        ],
         [
           "from hcu_sglang.kernels.kpool_write_plan import (\n",
           "from sglang.kernels.jit.kpool_write_plan import (\n",
@@ -665,7 +747,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/mtp_precompute.py",
@@ -680,7 +762,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/quant_k_cache.py",
@@ -689,7 +771,7 @@
       "target_sha256": "6adee228291a895fb6d3852a0b3d3bb53a2223f1d5758bbdd8148d5b277de423",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/runtime.py",
@@ -698,7 +780,7 @@
       "target_sha256": "c76b69153df8a9f9f386ae919229e98ed698524da8b5365fb64810fbbba6287e",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/transform_index.py",
@@ -707,7 +789,7 @@
       "target_sha256": "58b98416e8017b6214e92630a9a40696bae82ca67cd0e8c728b6d2cbb26b4243",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/triton_kernel.py",
@@ -716,7 +798,7 @@
       "target_sha256": "cc33e2ec40cf6277069712ecde26cc8993878266b9c70a64ba524a211cf65290",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/glm5_next/utils.py",
@@ -724,9 +806,21 @@
       "source_sha256": "84770e38d606712fe91908665a462074066cdce2334a42066361b95387de058a",
       "target_sha256": "ea6c4d79001ec488f2458bcee4f2c59b658d5e79802ddf70966caa5ae96b0453",
       "reverse_replacements": [
-        ["get_parallel().attn_cp_size > 1 and get_global_server_args().enable_prefill_cp", "get_global_server_args().enable_dsa_prefill_context_parallel", "once"],
-        ["get_parallel().cp_strategy == \"zigzag\"", "get_global_server_args().dsa_prefill_cp_mode == \"in-seq-split\"", "once"],
-        ["get_parallel().cp_strategy == \"interleave\"", "get_global_server_args().dsa_prefill_cp_mode == \"round-robin-split\"", "once"],
+        [
+          "get_parallel().attn_cp_size > 1 and get_global_server_args().enable_prefill_cp",
+          "get_global_server_args().enable_dsa_prefill_context_parallel",
+          "once"
+        ],
+        [
+          "get_parallel().cp_strategy == \"zigzag\"",
+          "get_global_server_args().dsa_prefill_cp_mode == \"in-seq-split\"",
+          "once"
+        ],
+        [
+          "get_parallel().cp_strategy == \"interleave\"",
+          "get_global_server_args().dsa_prefill_cp_mode == \"round-robin-split\"",
+          "once"
+        ],
         [
           "from hcu_sglang.layers.attention.glm5_next.runtime import (\n",
           "from sglang.srt.layers.attention.glm5_next.runtime import (\n",
@@ -754,7 +848,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/attention/index_topk_share.py",
@@ -764,7 +858,7 @@
       "adapter_suffix": "\n\ndef register_hooks() -> None:\n    from hcu_sglang.utils.detection import is_hcu\n\n    if not is_hcu():\n        return\n    from sglang.srt.layers.attention import index_topk_share as native\n    from sglang.srt.plugins.hook_registry import HookRegistry, HookType\n\n    if not hasattr(native, \"write_mtp_seed\"):\n        native.write_mtp_seed = write_mtp_seed\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.IndexTopKShareState\",\n        IndexTopKShareState,\n        HookType.REPLACE,\n    )\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.write_mtp_seed\",\n        write_mtp_seed,\n        HookType.REPLACE,\n    )\n",
       "source_header_lines": [],
       "reverse_replacements": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/communicator_glm5_next_cp.py",
@@ -786,7 +880,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/communicator_glm5_next_mhc.py",
@@ -812,7 +906,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/communicator_glm5_next_mhc_cp.py",
@@ -838,7 +932,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/glm5_next_cp_utils.py",
@@ -852,7 +946,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/glm5_next_layer_boundary.py",
@@ -886,7 +980,7 @@
         "# communicator became this package. Only the GLM5-Next (GLM-5.3 Flash) model",
         "# and its CP / MHC communicators still build on this API."
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/__init__.py",
@@ -895,7 +989,7 @@
       "target_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_audio.py",
@@ -909,7 +1003,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_bf16_moe.py",
@@ -927,7 +1021,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_fp4_moe.py",
@@ -945,7 +1039,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_int4_moe.py",
@@ -954,7 +1048,7 @@
       "target_sha256": "5cb1d7d790e938e8729f3b11ca25f57ff8e5ac102d9b021b3f0a6485319600fd",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_layers.py",
@@ -963,7 +1057,7 @@
       "target_sha256": "930e66da715bae576ae681f2dfd8353a36a9ca469a229d88fa3f77bc1e74cef0",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_megamoe.py",
@@ -977,7 +1071,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_navit.py",
@@ -991,7 +1085,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/muse_spark/muse_spark_nvfp4_moe.py",
@@ -1005,7 +1099,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/quantization/quant_ops.py",
@@ -1054,7 +1148,7 @@
         "# See the License for the specific language governing permissions and",
         "# limitations under the License."
       ],
-      "source_declaration": "保留来源声明"
+      "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cleanup.py",
@@ -1063,7 +1157,7 @@
       "target_sha256": "a3a347d73b6cdf1e48f4ef446d6b7ec51f14f17afac969d4abdf42731c3c0b3c",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/__init__.py",
@@ -1081,7 +1175,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/deepseek_v4_layout.py",
@@ -1095,7 +1189,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/pool_base.py",
@@ -1109,21 +1203,26 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/transfer.py",
       "source_sha256": "5eb6b333d33fc6c629c25c68aad1513d96cf83ed172b0cd234744f5bdfa98216",
-      "target_sha256": "da7a21fcf5fe1b2b5c934e24bff3c57a7a6c3d0bef84ec89ac99b39f323ec4e4",
+      "target_sha256": "738b0586a066bc77444ac65e0587369f68ed2a100eb490d8e0781e27d380fd7e",
       "reverse_replacements": [
         [
           "from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool",
           "from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool"
+        ],
+        [
+          "        elif state_type in (StateType.PD_HIDDEN, StateType.REQUEST_ROW):\n            layout = [(state_type.value, index) for index in range(len(ptrs))]\n",
+          "",
+          "once"
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/utils.py",
@@ -1132,7 +1231,7 @@
       "target_sha256": "ebc80c484f4abbb729a3c32853e14c63b38e1b0c14689a72f28ac8a1679ecec8",
       "reverse_replacements": [],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/multimodal/processors/muse_spark_omni.py",
@@ -1146,7 +1245,7 @@
         ]
       ],
       "source_header_lines": [],
-      "source_declaration": "来源无声明"
+      "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     }
   ],
   "extracted_files": [
@@ -1159,25 +1258,25 @@
           "source": "python/sglang/srt/mem_cache/layout/token_major.py",
           "source_sha256": "5e98b0ca2e3c5a39c586c14d87edc1f596013ee672ae1ba64d3f6c6af43e6842",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/multimodal_cache.py",
           "source_sha256": "ca496dc41f2ab8e938ca741afeb5c25db1c389893732838578d93a234d533ea3",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/hf3fs/storage_hf3fs.py",
           "source_sha256": "2a8640ec06470ed58ad60728e187d5d5fff86a8727209b0b785a5b20b1070d4e",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/seaweedfs/seaweedfs_store.py",
           "source_sha256": "3ce6d286615cd3e49953b0efdb0a93d18d99b292f629a6c5fce391ed9504a59c",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/tensorcast_store/tensorcast_store.py",
@@ -1186,25 +1285,25 @@
             "# SPDX-License-Identifier: Apache-2.0",
             "# SPDX-FileCopyrightText: Copyright contributors to SGLang project"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/components/mamba.py",
           "source_sha256": "092f4527184756ebd900c09a47fe3dc91de6e63ab07991c61921ee4c6ec2c2ec",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/storage_attachment.py",
           "source_sha256": "b8154695db3a415dbe9767aafbbff022e3a014712387a3257764d050b0b3770b",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
           "source_sha256": "1805429222fc418218d006598e76ed43df2d42fbf5f20f1c62dae6eb6ff9e1ca",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
@@ -1214,7 +1313,7 @@
             "# SPDX-License-Identifier: Apache-2.0",
             "# Modified by Hygon Information Technology Co., Ltd., 2026."
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "source_header_lines": [
@@ -1222,7 +1321,7 @@
         "# SPDX-FileCopyrightText: Copyright contributors to SGLang project"
       ],
       "scope": "Only the definitions declared in definition_contract; not whole-source-file equivalence.",
-      "source_declaration": "来源声明原样保留：Tensorcast 为 SGLang Apache 声明，Mooncake 为 Hygon 声明；其余来源无声明"
+      "source_declaration": "\u6765\u6e90\u58f0\u660e\u539f\u6837\u4fdd\u7559\uff1aTensorcast \u4e3a SGLang Apache \u58f0\u660e\uff0cMooncake \u4e3a Hygon \u58f0\u660e\uff1b\u5176\u4f59\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
       "target": "hcu_sglang/layers/quantization/kv_cache.py",
@@ -1237,7 +1336,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/kv_cache.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "source_header_lines": [
@@ -1268,7 +1367,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/moe_wna16.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "source_header_lines": [
@@ -1297,7 +1396,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "source_header_lines": [
@@ -1320,7 +1419,7 @@
           "source": "python/sglang/srt/layers/attention/glm5_next/dsa_backend.py",
           "source_sha256": "9cbf93216b537f00cbe5a01e58c979ae0df6f04d94db68bd4eee3e7fce58cd04",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         }
       ]
     },
@@ -1347,7 +1446,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Only the complete MainKVPagePlan, _build_unique_physical_pages and build_main_kv_page_plan definitions; remaining LayerSplit pool code is outside this source-file row."
@@ -1363,25 +1462,25 @@
           "source": "python/sglang/srt/mem_cache/layout/token_major.py",
           "source_sha256": "5e98b0ca2e3c5a39c586c14d87edc1f596013ee672ae1ba64d3f6c6af43e6842",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/multimodal_cache.py",
           "source_sha256": "ca496dc41f2ab8e938ca741afeb5c25db1c389893732838578d93a234d533ea3",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/hf3fs/storage_hf3fs.py",
           "source_sha256": "2a8640ec06470ed58ad60728e187d5d5fff86a8727209b0b785a5b20b1070d4e",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/seaweedfs/seaweedfs_store.py",
           "source_sha256": "3ce6d286615cd3e49953b0efdb0a93d18d99b292f629a6c5fce391ed9504a59c",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/tensorcast_store/tensorcast_store.py",
@@ -1390,25 +1489,25 @@
             "# SPDX-License-Identifier: Apache-2.0",
             "# SPDX-FileCopyrightText: Copyright contributors to SGLang project"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/components/mamba.py",
           "source_sha256": "092f4527184756ebd900c09a47fe3dc91de6e63ab07991c61921ee4c6ec2c2ec",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/storage_attachment.py",
           "source_sha256": "b8154695db3a415dbe9767aafbbff022e3a014712387a3257764d050b0b3770b",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
           "source_sha256": "1805429222fc418218d006598e76ed43df2d42fbf5f20f1c62dae6eb6ff9e1ca",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
@@ -1418,7 +1517,7 @@
             "# SPDX-License-Identifier: Apache-2.0",
             "# Modified by Hygon Information Technology Co., Ltd., 2026."
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1436,7 +1535,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/hcu/glm5_next.py",
@@ -1456,7 +1555,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_vision.py",
@@ -1464,7 +1563,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_nextn.py",
@@ -1484,7 +1583,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm_visual.py",
@@ -1492,19 +1591,19 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark.py",
           "source_sha256": "cd12755d2a71940ad33df3993c140be46b5eb0aaee191ba2d42a3b5fd15b22bc",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark_omni.py",
           "source_sha256": "f186e56bbfa76ecb06d92330a5597513f5179efd7c1b9bc567955d4e800ef777",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1522,7 +1621,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/hcu/glm5_next.py",
@@ -1542,7 +1641,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_vision.py",
@@ -1550,7 +1649,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_nextn.py",
@@ -1570,7 +1669,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm_visual.py",
@@ -1578,7 +1677,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1596,7 +1695,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/hcu/glm5_next.py",
@@ -1616,7 +1715,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_vision.py",
@@ -1624,7 +1723,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_nextn.py",
@@ -1644,7 +1743,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm_visual.py",
@@ -1652,7 +1751,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1670,7 +1769,7 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/hcu/glm5_next.py",
@@ -1690,7 +1789,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_vision.py",
@@ -1698,7 +1797,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm5_next_nextn.py",
@@ -1718,7 +1817,7 @@
             "# limitations under the License.",
             "# =============================================================================="
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/glm_visual.py",
@@ -1726,7 +1825,7 @@
           "source_header_lines": [
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1744,19 +1843,19 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark.py",
           "source_sha256": "cd12755d2a71940ad33df3993c140be46b5eb0aaee191ba2d42a3b5fd15b22bc",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark_omni.py",
           "source_sha256": "f186e56bbfa76ecb06d92330a5597513f5179efd7c1b9bc567955d4e800ef777",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1774,19 +1873,19 @@
             "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
             "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark.py",
           "source_sha256": "cd12755d2a71940ad33df3993c140be46b5eb0aaee191ba2d42a3b5fd15b22bc",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         },
         {
           "source": "python/sglang/srt/models/muse_spark_omni.py",
           "source_sha256": "f186e56bbfa76ecb06d92330a5597513f5179efd7c1b9bc567955d4e800ef777",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         }
       ],
       "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
@@ -1804,7 +1903,7 @@
             "# Modified by Hygon Information Technology Co., Ltd., 2026.",
             "# SPDX-License-Identifier: Apache-2.0"
           ],
-          "source_declaration": "保留来源声明"
+          "source_declaration": "\u4fdd\u7559\u6765\u6e90\u58f0\u660e"
         }
       ],
       "scope": "Only HCU detection and disabling the AITER shuffle branch; no scheme body copied."
@@ -1818,7 +1917,7 @@
           "source": "python/sglang/srt/multimodal/encoder_preprocessing.py",
           "source_sha256": "e347ad90494ca9daee39cd4852193998fd563e409df59900f84293e01284e89b",
           "source_header_lines": [],
-          "source_declaration": "来源无声明"
+          "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
         }
       ],
       "scope": "Only the two Source fields are added; native defaults and consumers preserved."

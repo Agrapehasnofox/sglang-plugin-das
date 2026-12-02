@@ -13,7 +13,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import compressed
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.layers import qwen_rms_fp8
 from hcu_sglang.utils.detection import is_hcu
-from hcu_sglang.layers.quantization import fp8_block as B
+from hcu_sglang.layers.quantization import fp8_block as B, fp8_linear as L
 
 _is_hcu = is_hcu()
 _use_lightop_channel_fp8 = get_bool_env_var("SGLANG_USE_LIGHTOP_CHANNEL_FP8") and _is_hcu
@@ -238,7 +238,7 @@ def apply_weights(
             # token. Preserve the pair so apply_fp8_linear selects its
             # DeepGEMM prequantized-input path instead of the generic
             # scalar-scale path (which only accepts scale.numel() == 1).
-            return Q.apply_fp8_linear(
+            return L.apply_fp8_linear(
                 input=(qx, x_scale),
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
@@ -278,11 +278,12 @@ def apply_weights(
     else:
         from sglang.srt.environ import envs
 
+        apply_fn = L.apply_fp8_linear if _is_hcu else Q.apply_fp8_linear
         if envs.SGLANG_HCU_GLM53_FP8_TOKEN_INVERSE.get():
             from hcu_sglang.layers.quantization.glm53_fp8_token_inverse import projection_scope
 
             with projection_scope(self, layer, x):
-                return Q.apply_fp8_linear(
+                return apply_fn(
                     input=x,
                     weight=layer.weight,
                     weight_scale=layer.weight_scale,
@@ -291,7 +292,7 @@ def apply_weights(
                     use_per_token_if_dynamic=True,
                     compressed_tensor_quant=True,
                 )
-        return Q.apply_fp8_linear(
+        return apply_fn(
             input=x,
             weight=layer.weight,
             weight_scale=layer.weight_scale,
@@ -343,21 +344,22 @@ _SCHEME_APPLY_PARAMETERS = frozenset(inspect.signature(apply_weights).parameters
 
 
 def around_linear_apply(original, self, layer, x, bias=None, input_quant_args=None, silu_quant_args=None):
-    if not is_hcu():
+    if not _is_hcu:
         return original(self, layer, x, bias)
     if type(layer.scheme) is Q.CompressedTensorsW8A8Fp8:
         layer.scheme._apply_weights_supported_kwargs = _SCHEME_APPLY_PARAMETERS
+        return apply_weights(layer.scheme, layer, x, bias, input_quant_args, silu_quant_args)
     return linear_apply(self, layer, x, bias, input_quant_args, silu_quant_args)
 
 
 def around_process_weights(original, self, layer):
-    if not is_hcu():
+    if not _is_hcu:
         return original(self, layer)
     return process_weights_after_loading(self, layer)
 
 
 def around_apply_weights(original, self, layer, x, bias=None, input_quant_args=None, silu_quant_args=None):
-    if not is_hcu():
+    if not _is_hcu:
         return original(self, layer, x, bias)
     return apply_weights(self, layer, x, bias, input_quant_args, silu_quant_args)
 

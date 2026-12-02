@@ -477,6 +477,7 @@ class DeepEPBuffer:
                 num_topk=None,
                 low_latency_rdma_bytes=0,
                 low_latency_num_qps=0,
+                num_qps_per_rank=None,
             )
             buffers["deepep_ep_state"] = state
         return state
@@ -495,6 +496,53 @@ class DeepEPBuffer:
         )
         state.low_latency_num_qps = max(
             state.low_latency_num_qps, num_experts // group.size()
+        )
+
+    @classmethod
+    def prepare_for_models(cls, *models):
+        if not _is_hcu:
+            return
+        impls = []
+        for model in models:
+            for module in model.modules():
+                dispatcher = getattr(module, "dispatcher", None)
+                for inner in getattr(dispatcher, "_inners", (dispatcher,)):
+                    if isinstance(inner, DeepEPDispatcher):
+                        impls.append(
+                            inner._low_latency_dispatcher
+                            if inner.deepep_mode.enable_low_latency()
+                            else inner._normal_dispatcher
+                        )
+        ll_impls = [impl for impl in impls if impl.deepep_mode.enable_low_latency()]
+        if not ll_impls:
+            return
+        group, hidden = ll_impls[0].group, ll_impls[0].hidden_size
+        for impl in impls:
+            if impl.hidden_size != hidden or (
+                impl.group is not group
+                and dist.get_process_group_ranks(impl.group) != dist.get_process_group_ranks(group)
+            ):
+                raise ValueError("Shared HCU DeepEP requires identical hidden sizes and ordered EP ranks")
+        mode = DeepEPMode.AUTO if any(i.deepep_mode.enable_normal() for i in impls) else DeepEPMode.LOW_LATENCY
+        max_tokens = max(i.num_max_dispatch_tokens_per_rank for i in ll_impls)
+        experts = max(i.num_experts for i in ll_impls)
+        topk = max(i.router_topk for i in ll_impls)
+        qps = experts // group.size()
+        if mode.enable_normal():
+            qps = max(qps, DeepEPConfig.get_instance().num_sms)
+        state = cls._state()
+        if state.buffer is not None and (
+            not state.deepep_mode.enable_low_latency()
+            or (mode.enable_normal() and not state.deepep_mode.enable_normal())
+            or state.group_size != group.size()
+            or state.hidden_size != hidden
+            or state.num_qps_per_rank is None or state.num_qps_per_rank < qps
+        ):
+            raise RuntimeError("Prepare the shared HCU DeepEP buffer before the first forward or Graph capture")
+        return cls.get_deepep_buffer(
+            group=group, hidden_size=hidden,
+            param_bytes=max(i.params_bytes for i in impls), deepep_mode=mode,
+            num_max_dispatch_tokens_per_rank=max_tokens, num_experts=experts, num_topk=topk,
         )
 
     @classmethod
@@ -657,6 +705,7 @@ class DeepEPBuffer:
             buffer_kwargs["use_fabric"] = True
 
         state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        state.num_qps_per_rank = num_qps_per_rank
         return state.buffer
 
     @classmethod

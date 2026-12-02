@@ -142,6 +142,15 @@ class HCUW4A8Int8TPMoEMethod(_HCUW4A8Int8MoEMethod):
 class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
     hcu_w4a8_hipc = True
 
+    def __init__(self, quant_config, *, use_mega_moe: bool = False):
+        if use_mega_moe:
+            from sglang.srt.runtime_context import get_disagg
+
+            if get_disagg().disaggregation_mode != "prefill":
+                raise ValueError("HCU compressed-tensors W4A8 MegaMoE is prefill-only")
+        super().__init__(quant_config)
+        self.use_mega_moe = use_mega_moe
+
     def create_moe_runner(self, layer, moe_runner_config):
         if moe_runner_config.activation != "silu" or not moe_runner_config.is_gated:
             raise ValueError("HCU W4A8 HIPC supports gated SiLU only")
@@ -151,6 +160,32 @@ class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
         self.runner = None  # DeepEPMoE owns contiguous/masked compute.
 
     def process_weights_after_loading(self, layer):
+        if self.use_mega_moe:
+            if getattr(layer, "_mega_moe_weights_built", False):
+                return
+            from hcu_sglang.layers.moe.mega_moe import (
+                build_hcu_w4a8_mega_moe_experts_weights,
+            )
+
+            for prefix in ("w13", "w2"):
+                weight = self._convert_packed_weight(
+                    getattr(layer, prefix + "_weight_packed").data
+                )
+                layer.register_parameter(
+                    prefix + "_weight",
+                    torch.nn.Parameter(weight, requires_grad=False),
+                )
+                scale_name = prefix + "_weight_scale"
+                scale = self._channel_scale(getattr(layer, scale_name).data)
+                setattr(
+                    layer,
+                    scale_name,
+                    torch.nn.Parameter(scale, requires_grad=False),
+                )
+                delattr(layer, prefix + "_weight_packed")
+            build_hcu_w4a8_mega_moe_experts_weights(layer)
+            return
+
         import deepgemm
         from hcu_sglang.layers.moe.ct_w4a8 import (
             _use_w4a8_contiguous_hipc,
@@ -324,6 +359,75 @@ def shared_experts_fusion_disable_reason(original, cls, hf_config, quant_config)
     return original(cls, hf_config, quant_config)
 
 
+def _is_channel_w4a8_scheme(scheme) -> bool:
+    if scheme is None:
+        return False
+    weight = scheme.get("weights")
+    activation = scheme.get("input_activations")
+    return (
+        weight is not None
+        and activation is not None
+        and weight.type == "int"
+        and activation.type == "int"
+        and weight.num_bits == 4
+        and activation.num_bits == 8
+        and weight.strategy == "channel"
+        and activation.strategy == "token"
+        and not weight.dynamic
+        and activation.dynamic
+        and weight.symmetric
+        and activation.symmetric
+        and weight.actorder is None
+    )
+
+
+def _is_dsv41_config(scheme_map, ignore) -> bool:
+    return any("engram" in pattern for pattern in ignore) and any(
+        "w[123]" in target and _is_channel_w4a8_scheme(scheme)
+        for target, scheme in scheme_map.items()
+    )
+
+
+def around_init(original, instance, *args, **kwargs):
+    from hcu_sglang.utils.detection import is_hcu
+
+    schemes = kwargs.get("target_scheme_map", args[0] if args else {})
+    ignore = kwargs.get("ignore", args[1] if len(args) > 1 else ())
+    saved = {}
+    if is_hcu() and _is_dsv41_config(schemes, ignore):
+        saved = {
+            target: scheme["input_activations"]
+            for target, scheme in schemes.items()
+            if _is_channel_w4a8_scheme(scheme)
+        }
+    result = original(instance, *args, **kwargs)
+    for target, activation in saved.items():
+        instance.target_scheme_map[target]["input_activations"] = activation
+    return result
+
+
+def _projection_scheme(config, layer, prefix):
+    config._add_fused_moe_to_target_scheme_map()
+    try:
+        schemes = [
+            config.get_scheme_dict(layer, prefix + suffix)
+            for suffix in (".0.gate_proj", ".0.up_proj", ".0.down_proj")
+        ]
+    except ValueError:
+        if not _is_dsv41_config(config.target_scheme_map, config.ignore):
+            raise
+        schemes = [
+            config.get_scheme_dict(layer, prefix + suffix)
+            for suffix in (".0.w1", ".0.w3", ".0.w2")
+        ]
+    scheme = schemes[0]
+    if not all(item == scheme for item in schemes):
+        raise ValueError(
+            "All MoE projections need to have the same quantization scheme"
+        )
+    return scheme
+
+
 def around_get_quant_method(original, config, layer, prefix):
     from compressed_tensors import CompressionFormat
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -337,7 +441,11 @@ def around_get_quant_method(original, config, layer, prefix):
     ):
         return original(config, layer, prefix)
     backend = get_moe_a2a_backend()
-    if backend.is_deepep() and get_moe_runner_backend().is_deep_gemm():
+    method_kwargs = {}
+    if backend.is_megamoe():
+        method = HCUW4A8Int8DeepEPMoEMethod
+        method_kwargs["use_mega_moe"] = True
+    elif backend.is_deepep() and get_moe_runner_backend().is_deep_gemm():
         method = HCUW4A8Int8DeepEPMoEMethod
     elif backend.is_none() and layer.moe_tp_size == 8 and layer.moe_ep_size == 1:
         from sglang.srt.runtime_context import process_model_config
@@ -347,29 +455,22 @@ def around_get_quant_method(original, config, layer, prefix):
         method = HCUW4A8Int8TPMoEMethod
     else:
         return original(config, layer, prefix)
-    config._add_fused_moe_to_target_scheme_map()
     try:
-        schemes = [
-            config.get_scheme_dict(layer, prefix + suffix)
-            for suffix in (".0.gate_proj", ".0.up_proj", ".0.down_proj")
-        ]
+        scheme = _projection_scheme(config, layer, prefix)
     except ValueError:
         return original(config, layer, prefix)
-    scheme = schemes[0]
-    if not all(item == scheme for item in schemes):
-        raise ValueError(
-            "All MoE projections need to have the same quantization scheme"
-        )
-    if _is_channel_w4a8(config, scheme):
-        return method(config)
+    if _is_channel_w4a8(config, scheme) or _is_channel_w4a8_scheme(scheme):
+        return method(config, **method_kwargs)
     return original(config, layer, prefix)
 
 
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    owner = "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsConfig"
+    HookRegistry.register(owner + ".__init__", around_init, HookType.AROUND)
     HookRegistry.register(
-        "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsConfig.get_quant_method",
+        owner + ".get_quant_method",
         around_get_quant_method,
         HookType.AROUND,
     )

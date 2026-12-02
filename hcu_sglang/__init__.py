@@ -90,6 +90,8 @@ def register() -> None:
     from hcu_sglang.models.qwen import qwen2, qwen3, qwen3_5, qwen3_moe, silu_int8
 
 
+    from hcu_sglang import weight_cache
+    weight_cache.register_hooks()
     jit_overlay_loader.register_hooks()
     configs.register_hooks()
     from hcu_sglang import configs_mamba
@@ -110,6 +112,8 @@ def register() -> None:
     base_backend.register_hooks()
     flashattention_backend.register()
     debug_flash_mla_adapter.register_hooks()
+    from hcu_sglang.layers import logits_gather
+    logits_gather.register_hooks()
     dsa_kernels.register_hooks()
     dsa_empty_batch.register_hooks()
     dsa_lightop_mla.register_hooks()
@@ -170,6 +174,8 @@ def register() -> None:
     from hcu_sglang import replay_validation, model_replay_budget
     replay_validation.register_hooks()
     model_replay_budget.register_hooks()
+    from hcu_sglang import hisparse
+    hisparse.register_hooks()
     from hcu_sglang import v4_defaults
     v4_defaults.register_hooks()
     from hcu_sglang.mem_cache import window_tree, window_rust
@@ -217,6 +223,8 @@ def register() -> None:
     linear_fusion.register_hooks()
     layer_boundary.register_hooks()
     rotary.register_hooks()
+    from hcu_sglang.layers import engram
+    engram.register_hooks()
     mem_cache_allocation.register_hooks()
     kv_cache_dtype.register_hooks()
     swa.register_hooks()
@@ -229,6 +237,8 @@ def register() -> None:
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()
+    from hcu_sglang.mem_cache import dsv41_request_window
+    dsv41_request_window.register_hooks()
     bailing_moe.register()
     dspark.register_hooks()
     hunyuan.register_hooks()

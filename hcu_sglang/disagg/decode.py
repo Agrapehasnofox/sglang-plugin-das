@@ -111,7 +111,10 @@ from hcu_sglang.mem_cache.common import (
     restore_kv_cache,
     suffix_page_indices,
 )
-from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+from hcu_sglang.mem_cache.hcu_v4_pool import (
+    DeepSeekV4TokenToKVPool,
+    uses_draft_swa_ring,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from hcu_sglang.mem_cache.cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
@@ -745,9 +748,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.token_to_kv_pool, "kv_cache_layout", None
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
+        v41_hisparse = getattr(self.scheduler.hisparse_coordinator, "is_dsv41", False)
         transfer_kv_pool = (
             self.scheduler.hisparse_coordinator.mem_pool_host
-            if self.scheduler.enable_hisparse
+            if self.scheduler.enable_hisparse and not v41_hisparse
             else self.token_to_kv_pool
         )
         kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(
@@ -758,7 +762,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.scheduler.enable_hisparse
             else ["VRAM"] * len(kv_data_ptrs)
         )
-        if self.scheduler.enable_hisparse and isinstance(
+        if v41_hisparse:
+            kv_data_ptrs, kv_data_lens, kv_item_lens, kv_data_mem_kinds = (
+                self.scheduler.hisparse_coordinator.get_transfer_buf_infos()
+            )
+        elif self.scheduler.enable_hisparse and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
             device_kv_data_ptrs, device_kv_data_lens, device_kv_item_lens = (
@@ -1676,15 +1684,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         hisparse_req_budget = float("inf")
         if self.scheduler.enable_hisparse:
             coordinator = self.scheduler.hisparse_coordinator
-            per_req_device_tokens = (
-                coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
-            )
-            hisparse_avail = (
-                self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
-            )
+            if getattr(coordinator, "is_dsv41", False):
+                available_buffers = self.token_to_kv_pool_allocator.available_request_buffers(coordinator.device_buffer_size)
+            else:
+                per_req_device_tokens = coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
+                hisparse_avail = self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size()
+                available_buffers = hisparse_avail // per_req_device_tokens
             hisparse_req_budget = max(
                 0,
-                hisparse_avail // per_req_device_tokens
+                available_buffers
                 - len(self.transfer_queue.queue),
             )
 
@@ -2186,9 +2194,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 ]
 
             def _swa_payload():
-                window_size = self.scheduler.sliding_window_size
+                request_window = getattr(self.token_to_kv_pool, "request_window", None)
+                window_size = (
+                    self.scheduler.sliding_window_size
+                    if request_window is None
+                    else self.token_to_kv_pool.sliding_window
+                )
                 window_start = max(total_prefix_len, seq_len - window_size)
                 window_start = page_align_floor(window_start, page_size)
+                if request_window is not None and uses_draft_swa_ring():
+                    return request_window.page_indices(
+                        int(decode_req.req.kv.req_pool_idx), window_start, seq_len
+                    )
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx, window_start:seq_len
                 ]
@@ -2362,6 +2379,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_page_indices = None
             if (
                 self.scheduler.enable_hisparse
+                and not getattr(self.scheduler.hisparse_coordinator, "is_dsv41", False)
                 and (
                     isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
                     or self.draft_token_to_kv_pool is not None
@@ -2913,13 +2931,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_tail_len=swa_tail_len,
             )
             # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
-                req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
-            )
+            if getattr(coordinator, "is_dsv41", False):
+                host_indices = kv_loc
+            else:
+                host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
+                    coordinator.req_to_host_pool,
+                    coordinator.req_to_host_pool_allocated_len,
+                    req.kv.req_pool_idx,
+                    0,
+                    coordinator.host_token_len(fill_len),
+                )
         else:
             kv_loc = self._alloc_for_decode_prealloc(
                 allocator,
@@ -4441,6 +4462,7 @@ _METHODS["HybridMambaDecodeReqToTokenPool.__init__"] = HybridMambaDecodeReqToTok
 HybridMambaDecodeReqToTokenPool = _NATIVE.HybridMambaDecodeReqToTokenPool
 _REPLACEMENTS["DecodeRequest"] = DecodeRequest
 _METHODS["DecodePreallocQueue.__init__"] = DecodePreallocQueue.__init__
+_METHODS["DecodePreallocQueue._uses_swa_tail_prealloc"] = DecodePreallocQueue._uses_swa_tail_prealloc
 _METHODS["DecodePreallocQueue._release_matched_prefix_lock"] = DecodePreallocQueue._release_matched_prefix_lock
 _METHODS["DecodePreallocQueue._uses_dsv4_decode_radix_cache"] = DecodePreallocQueue._uses_dsv4_decode_radix_cache
 _METHODS["DecodePreallocQueue._uses_glm53_decode_radix_mtp"] = DecodePreallocQueue._uses_glm53_decode_radix_mtp
@@ -4502,6 +4524,7 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeReqToTokenPool.__init__", _METHODS["DecodeReqToTokenPool.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.HybridMambaDecodeReqToTokenPool.__init__", _METHODS["HybridMambaDecodeReqToTokenPool.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.__init__", _METHODS["DecodePreallocQueue.__init__"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._uses_swa_tail_prealloc", _METHODS["DecodePreallocQueue._uses_swa_tail_prealloc"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager", _METHODS["DecodePreallocQueue._init_kv_manager"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._match_prefix_and_lock", _METHODS["DecodePreallocQueue._match_prefix_and_lock"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._create_receiver_and_enqueue", _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"], HookType.REPLACE)
