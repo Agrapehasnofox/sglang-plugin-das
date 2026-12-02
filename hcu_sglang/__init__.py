@@ -222,6 +222,7 @@ def register() -> None:
     qwen3_5.register()
     from hcu_sglang.models.qwen import qwen4_exp
     qwen4_exp.register_hooks()
-    from hcu_sglang import speculative_dspark
+    from hcu_sglang import speculative_dspark, numa_utils
     speculative_dspark.register_hooks()
+    numa_utils.register_hooks()
     logger.info("[hcu_sglang] optimization hooks registered")

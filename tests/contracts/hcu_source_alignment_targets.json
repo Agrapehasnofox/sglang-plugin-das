@@ -685,6 +685,9 @@
     "sglang.srt.speculative.spec_utils.commit_mamba_states_after_verify",
     "sglang.srt.speculative.uno_utils.sample_uno_tree_target_tokens",
     "sglang.srt.utils.common.get_cuda_graph_batch_size_alignment",
+    "sglang.srt.utils.numa_utils._create_numactl_executable",
+    "sglang.srt.utils.numa_utils._is_numa_available",
+    "sglang.srt.utils.numa_utils._query_numa_node_for_gpu",
     "sglang.srt.weight_cache.ipc_loader.IpcModelLoader.load_model",
     "uvicorn.run"
   ],
