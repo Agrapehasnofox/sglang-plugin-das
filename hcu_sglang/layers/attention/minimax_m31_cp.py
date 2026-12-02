@@ -1,5 +1,6 @@
 import logging
 from functools import cache, partial
+from types import MethodType
 
 import torch
 
@@ -10,6 +11,35 @@ from .minimax_m31_flashmla import flash_mla_gfx938_available
 from .minimax_m31_sparse import cp_prefill_metadata
 
 LOG = logging.getLogger(__name__)
+
+
+def _prepare_multimodal_cp_inputs(model, forward_batch, **kwargs):
+    input_embeds = kwargs.get("input_embeds")
+    model_kwargs = {}
+    pp_proxy_tensors = kwargs.get("pp_proxy_tensors")
+    if pp_proxy_tensors is not None:
+        model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
+
+    if forward_batch.contains_mm_inputs():
+        from sglang.srt.managers.mm_utils import prepare_mm_inputs
+
+        input_embeds = prepare_mm_inputs(
+            forward_batch.input_ids,
+            forward_batch,
+            model.model,
+            model_kwargs,
+            multimodal_model=model,
+        )
+    elif input_embeds is None:
+        input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+
+    positions = forward_batch.mrope_positions if model.is_mrope_enabled else forward_batch.positions
+    return input_embeds, positions, model_kwargs
+
+
+def _install_multimodal_cp_inputs(_result, model, *_args, **_kwargs):
+    if getattr(model, "prepare_cp_inputs", None) is None:
+        model.prepare_cp_inputs = MethodType(_prepare_multimodal_cp_inputs, model)
 
 
 @cache
@@ -186,6 +216,11 @@ def _prefill_cp(original, self, q, k, v, layer, forward_batch, save_kv_cache=Tru
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(
+        "sglang.srt.models.minimax_m3_vl.MiniMaxM3SparseForConditionalGeneration.__init__",
+        _install_multimodal_cp_inputs,
+        HookType.AFTER,
+    )
     HookRegistry.register(
         "sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend.forward_extend",
         partial(_prefill_cp, pack_prefill_segments=minimax_cp_pack_prefill_segments_enabled()),

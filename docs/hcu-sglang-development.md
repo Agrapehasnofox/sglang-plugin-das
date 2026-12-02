@@ -2644,3 +2644,31 @@ DeepSeek V4 缓存池按同一规则解析迁移到 `kvcache` 的主 KV 写入�
 入口。CPU 回归覆盖两种 DSA 模块的读写参数、Hook 归属及依赖异常传播。
 MiniMax 的模型专用入口保持原有选择。全量 `hcu` 入口与 HCU Graph、模型服务
 仍需在目标环境分别复验。
+
+## 2026-12-02 MiniMax CP Prefill 的多模态输入
+
+在插件基线 `bfa2af8`、SGLang 0.5.23 和 BW1101 144 GiB 八卡 CP8EP8 下，
+RealWorldQA 第 10 题输入 2,505 token，其中 2,255 是图像 token。服务在生成
+8 个 token 后以 `stop` 结束，输出无法解析为选项。
+
+SGLang 的 eager CP runner 通过 `prepare_cp_inputs` 在全序列上构造输入，随后
+按 Zigzag 分片。MiniMax VL 缺少该方法时，runner 使用文本嵌入表处理图像占位
+token。MiniMax CP 插件在模型构造后补齐这一方法，复用框架的 `prepare_mm_inputs`
+填充图像嵌入，并传递模型要求的位置和流水线代理张量。已有的框架实现优先使用。
+
+CPU 的 9 项 CP 回归通过。同一八卡服务切换输入准备逻辑后，第 10 题从
+4 个乱码 token 变为正确选项 `A`，共生成 211 个 token 并正常结束。两组均为
+2,505 输入 token 和零缓存命中。RealWorldQA 的整库分数需要在相同评测参数下单独复测。
+
+## 2026-12-02 MiniMax MoE 路由的批次一致性
+
+在 CP8EP8 的 AIME26 Q8 回放中，单请求和同批请求的第 4 层 MoE 输入一致。
+FP32 路由投影的最大差异约为 `1.4e-6`，Top-K 专家 ID 一致，差异继续传入
+BF16 专家结果。固定归约布局后，使用实际权重与已采集输入的第 4 层路由结果逐元素一致。
+
+在 DP8EP8 的 rank 1 和 4 对照中，原路由的 30 个首 token 有 27 个 `answer`、
+3 个 `factor`。固定归约布局的对照中，全部 30 个首 token 和 logprob 一致。
+插件为支持的 gfx938 BF16 形状固定每个 Triton program 的行数，并用一次 launch
+处理完整批次。真机对照和服务复验显式使用了 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER=1`。
+插件缺省为 `0`。启动注册回归覆盖缺省、显式 `1` 和显式 `0` 分别搭配原 GEMV 开关的六种
+组合，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)

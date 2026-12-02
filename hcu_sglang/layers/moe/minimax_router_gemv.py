@@ -24,6 +24,8 @@ def _minimax_router_gemv_kernel(
     token_offsets = token_block_id * TOKENS_PER_PROGRAM + tl.arange(
         0, TOKENS_PER_PROGRAM
     )
+    if NUM_TOKENS * HIDDEN_SIZE >= 2**31:
+        token_offsets = token_offsets.to(tl.int64)
     token_mask = token_offsets < NUM_TOKENS
     accumulator = tl.zeros((TOKENS_PER_PROGRAM,), dtype=tl.float32)
 
@@ -58,8 +60,10 @@ def _minimax_router_gemv_kernel(
 def can_use_minimax_router_gemv(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
+    *,
+    batch_invariant: bool = False,
 ) -> bool:
-    """Return whether the specialized small-M kernel supports this problem."""
+    """Return whether the MiniMax router kernel supports the given inputs."""
     return (
         hidden_states.is_cuda
         and router_weight.is_cuda
@@ -69,7 +73,8 @@ def can_use_minimax_router_gemv(
         # therefore presents M=32 at the strict c16 workload.  The specialized
         # kernel remains substantially faster than rocBLAS through M=64 on
         # gfx938; stopping at 16 made every sparse layer silently fall back.
-        and 0 < hidden_states.shape[0] <= 64
+        and hidden_states.shape[0] > 0
+        and (batch_invariant or hidden_states.shape[0] <= 64)
         and hidden_states.shape[1] == router_weight.shape[1]
         and router_weight.shape[0] == 128
         and hidden_states.shape[1] == 6144
@@ -86,12 +91,15 @@ def minimax_router_gemv(
     *,
     block_k: int = 256,
     num_warps: int = 4,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """Compute small-M MiniMax router logits with FP32 accumulation/output."""
-    if not can_use_minimax_router_gemv(hidden_states, router_weight):
+    """Compute MiniMax router logits with FP32 accumulation and output."""
+    if not can_use_minimax_router_gemv(
+        hidden_states, router_weight, batch_invariant=batch_invariant
+    ):
         raise ValueError(
             "MiniMax router GEMV requires CUDA/HIP contiguous BF16 tensors "
-            "with M=1..64, N=128 and K=6144"
+            "with N=128 and K=6144 and a supported positive batch size"
         )
     if block_k not in (128, 256, 512, 1024):
         raise ValueError(f"Unsupported MiniMax router GEMV block_k={block_k}")
@@ -104,7 +112,7 @@ def minimax_router_gemv(
     # Reuse each router-weight load across up to eight rows.  At the important
     # M=32 verify shape this cuts the grid/load duplication in half while
     # retaining enough programs to fill gfx938.
-    tokens_per_program = min(triton.next_power_of_2(num_tokens), 8)
+    tokens_per_program = 8 if batch_invariant else min(triton.next_power_of_2(num_tokens), 8)
     output = torch.empty(
         (num_tokens, num_experts),
         dtype=torch.float32,

@@ -23,6 +23,10 @@ def minimax_cp_pack_prefill_segments_enabled():
     return os.environ.get(MINIMAX_CP_PACK_PREFILL_SEGMENTS_ENV, "0") == "1"
 
 
+def minimax_batch_invariant_router_enabled():
+    return os.environ.get("SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER", "0") == "1"
+
+
 CP_CACHE_LAYER_SPLIT_ENV = "HCU_PLUGIN_CP_CACHE_LAYER_SPLIT"
 
 

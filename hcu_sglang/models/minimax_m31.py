@@ -1,5 +1,6 @@
 import os
 
+from hcu_sglang.config import minimax_batch_invariant_router_enabled
 from hcu_sglang.layers.quantization.registry import register_hooks
 
 ENTRY_POINT = "hcu_minimax_m31"
@@ -80,7 +81,10 @@ def register() -> None:
 
         minimax_m31_profile.register_hooks()
 
-    if os.getenv("SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV") == "1":
+    if (
+        os.getenv("SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV") == "1"
+        or minimax_batch_invariant_router_enabled()
+    ):
         from hcu_sglang.models import minimax_m31_router
 
         minimax_m31_router.register_hooks()
