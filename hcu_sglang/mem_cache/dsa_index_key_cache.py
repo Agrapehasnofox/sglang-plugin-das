@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import index_buf_accessor
+from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 
 from hcu_sglang.mem_cache.dsa_index_cache_mode import IndexKCacheMode
@@ -38,7 +38,7 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
     assert scale_dim == 1
     assert buf.dtype == torch.uint8
     assert loc.dtype == torch.int64
-    if index_buf_accessor._is_fp8_fnuz:
+    if dsa_index_k_cache._is_fp8_fnuz:
         fp8_dtype = torch.float8_e4m3fnuz
     else:
         fp8_dtype = torch.float8_e4m3fn
@@ -48,7 +48,7 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
     assert loc.is_contiguous()
     assert index_k.is_contiguous()
     assert index_k_scale.is_contiguous()
-    index_buf_accessor._set_k_and_s_triton_kernel[(num_tokens_to_write,)](
+    dsa_index_k_cache._set_k_and_s_triton_kernel[(num_tokens_to_write,)](
         buf.view(fp8_dtype),
         buf.view(torch.float32),
         loc,
@@ -183,9 +183,9 @@ class IndexKeyCache:
     ):
         buf = self.get_buffer(layer_id)
         getter = (
-            index_buf_accessor.GetKAndS.triton
+            dsa_index_k_cache.GetKAndS.triton
             if self._hcu_linear_fp8_index_cache
-            else index_buf_accessor.GetKAndS.execute
+            else dsa_index_k_cache.GetKAndS.execute
         )
         return getter(
             self.pool,
@@ -209,7 +209,7 @@ class IndexKeyCache:
         if self._hcu_linear_fp8_index_cache:
             _set_linear_k_and_scale(buf, loc, index_k, index_k_scale)
             return
-        index_buf_accessor.SetKAndS.execute(
+        dsa_index_k_cache.SetKAndS.execute(
             pool=self.pool,
             buf=buf,
             loc=loc,

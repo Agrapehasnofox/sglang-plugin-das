@@ -61,6 +61,7 @@
 2026 年 12 月：
 
 - [2026-12-01：MiniMax H3 HTTP Spectrum 采样参数](#2026-12-01-minimax-h3-http-spectrum-采样参数)
+- [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6176,3 +6177,17 @@ HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `for
 请求示例包含 `"enable_spectrum": true` 和 `"spectrum_params": {"warmup_steps": 15, "window_size": 5, "flex_window": 0.5}`。本提交包含 Hook、注册合同、专项测试和开发记录。现有镜像需安装包含本提交的插件版本才能接收这些字段。
 
 复验使用 1130 Sol-Attn 镜像（ID `115f8ea2be8f1`），只读加载候选插件源码，设置 `HCU_ADAPTER_HOST=none`。经插件注册、真实 diffusion HookRegistry、`VideoGenerationsRequest` 和上游 `request_model_kwargs()` 验证，启用时采样对象得到 15 / 5 / 0.5，显式关闭或省略时保持关闭，已有 `quality` 字段照常透传。同一进程完成 diffusion 插件注册专项测试 9 项，L0 与导览快照检查通过。本次验证限于注册和请求参数转换。完整服务、视频生成及性能待验证。
+
+## 2026-12-01 SGLang v0.5.23 的 DSA 缓存导入兼容
+
+以插件 `990ef620` 和社区 SGLang `297e54fd10` 为基线。DSA 的索引读写和
+`_set_k_and_s_triton` 写入 Hook 共用实际加载的模块。新版使用
+`sglang.kernels.ops.kvcache.dsa_index_k_cache`，旧版使用
+`sglang.kernels.ops.attention.dsa.index_buf_accessor`。同一缓存池使用原有的
+`GetKAndS`、`SetKAndS` 及参数顺序。新版模块缺失时才尝试旧路径，内部依赖
+缺失继续抛出原异常。
+
+DeepSeek V4 缓存池按同一规则解析迁移到 `kvcache` 的主 KV 写入和 C128 清理
+入口。CPU 回归覆盖两种 DSA 模块的读写参数、Hook 归属及依赖异常传播。
+MiniMax 的模型专用入口保持原有选择。全量 `hcu` 入口与 HCU Graph、模型服务
+仍需在目标环境分别复验。

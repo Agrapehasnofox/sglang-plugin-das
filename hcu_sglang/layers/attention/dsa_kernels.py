@@ -59,6 +59,7 @@ def before_set_k_and_s_triton(*args, **kwargs):
 
 
 def register_hooks() -> None:
+    from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
@@ -67,7 +68,7 @@ def register_hooks() -> None:
         HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.kernels.ops.attention.dsa.index_buf_accessor._set_k_and_s_triton",
+        f"{dsa_index_k_cache.__name__}._set_k_and_s_triton",
         before_set_k_and_s_triton,
         HookType.BEFORE,
     )
