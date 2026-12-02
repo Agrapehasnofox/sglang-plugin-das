@@ -91,6 +91,7 @@ from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from hcu_sglang.layers.attention.current_dsa.dsa_topk_backend import DSATopKBackend, TopkTransformMethod
 from hcu_sglang.layers.attention.current_dsa.mqa_schedule import resolve_paged_mqa_logits_metadata_fn
+from hcu_sglang.layers.attention.current_dsa.paged_mqa_logits_backend import use_native_paged_mqa_schedule
 from hcu_sglang.utils.detection import is_hcu
 _is_hcu = is_hcu()
 if _is_hcu:
@@ -601,7 +602,11 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         parallel = get_parallel()
-        from hcu_sglang.layers.attention.hisparse import _matches_channel_fp8
+        from hcu_sglang.layers.attention.hisparse import (
+            _matches_channel_fp8,
+            _matches_channel_w4a8,
+            _matches_glm53_shape,
+        )
         from hcu_sglang.layers.glm53_decode import model_matches
 
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -631,7 +636,17 @@ class DeepseekSparseAttnBackend(
             dcp_group_ranks=tuple(parallel.dcp_group.ranks) if self.dcp_enabled else (),
             attn_tp_group_ranks=tuple(parallel.attn_tp_group.ranks),
             index_share_for_mtp_iteration=getattr(hf_config, "index_share_for_mtp_iteration", False),
-            allow_index_share_for_mtp_iteration=_is_hcu and model_matches(hf_config) and _matches_channel_fp8(hf_config),
+            allow_index_share_for_mtp_iteration=(
+                _is_hcu
+                and model_matches(hf_config)
+                and (
+                    _matches_channel_fp8(hf_config)
+                    or (
+                        _matches_glm53_shape(hf_config)
+                        and _matches_channel_w4a8(hf_config)
+                    )
+                )
+            ),
             decode_cuda_graph_backend=get_exec().graph.cuda_graph_config.decode.backend,
             decode_cuda_graph_max_bs=get_exec().graph.cuda_graph_config.decode.max_bs,
         )
@@ -927,7 +942,7 @@ class DeepseekSparseAttnBackend(
         metadata: DSAMetadata,
         seqlens_32_2d: torch.Tensor,
     ) -> None:
-        if _is_hcu and envs.SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS.get():
+        if _is_hcu and use_native_paged_mqa_schedule():
             return
         new_schedule = resolve_paged_mqa_logits_metadata_fn()(
             seqlens_32_2d, 64, resolve_num_sms()
@@ -1369,9 +1384,7 @@ class DeepseekSparseAttnBackend(
 
         paged_mqa_schedule_metadata = None
         paged_mqa_ctx_lens_2d = None
-        if is_cuda() and not (
-            _is_hcu and envs.SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS.get()
-        ) and (
+        if is_cuda() and not (_is_hcu and use_native_paged_mqa_schedule()) and (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
@@ -1785,9 +1798,7 @@ class DeepseekSparseAttnBackend(
 
         paged_mqa_schedule_metadata = None
         paged_mqa_ctx_lens_2d = None
-        if is_cuda() and not (
-            _is_hcu and envs.SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS.get()
-        ) and (
+        if is_cuda() and not (_is_hcu and use_native_paged_mqa_schedule()) and (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()

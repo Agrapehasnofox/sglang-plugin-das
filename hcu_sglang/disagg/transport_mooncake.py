@@ -1264,6 +1264,10 @@ class MooncakeKVReceiverMethods:
 
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.disagg import mooncake_dcp_packing
+
+    mooncake_dcp_packing.register_hooks()
+
     N.MooncakeKVManager.PD_HIDDEN_CHUNK_READY_HEADER = b"PD_HIDDEN_CHUNK_READY"
     N.MooncakeKVManager.PD_HIDDEN_CHUNK_ACK_HEADER = b"PD_HIDDEN_CHUNK_ACK"
     if hasattr(N.MooncakeKVManager, '__init__'):

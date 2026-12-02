@@ -55,8 +55,8 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "474cca83c6f3da3102c45e452053c153511b462e667994b859fc36bbdb94169f",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+          "owned_ast_sha256": "56281e340c8754d509d0f601c612fc66ff2796c4c78bfca1196978e664b74708",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule()"
         },
         {
           "source": "Indexer.__init__",
@@ -145,8 +145,8 @@
           "source": "Indexer._get_topk_paged",
           "owned": "Indexer._get_topk_paged",
           "ast_sha256": "a0d60ace7b6e95f9ba88303226a2d89fb85a3b73a0fa88704da955357b8bc8fd",
-          "owned_ast_sha256": "0712aa777992015531d2ff86eff096dffb76014f83d386021a19c0c46511c6aa",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+          "owned_ast_sha256": "fc671892e57c46c58996904b47a9c3839eb3e189a892df2f2b8380388bc8c864",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule()"
         },
         {
           "source": "Indexer._get_mqa_logits_budget_bytes",

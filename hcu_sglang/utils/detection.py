@@ -33,8 +33,14 @@ def is_hcu() -> bool:
         return False
     try:
         gcn_arch = _detection_arch()
+        if not gcn_arch:
+            if getattr(torch.cuda, "is_available", lambda: False)():
+                raise RuntimeError("HIP returned an empty gcnArchName for device 0")
+            return False
         return any(gfx in gcn_arch for gfx in _SUPPORTED_ARCHS)
     except Exception as e:
+        if getattr(torch.cuda, "is_available", lambda: False)():
+            raise RuntimeError("Cannot determine the architecture of visible HIP device 0") from e
         logger.warning("HCU detection failed: %s", e)
         return False
 

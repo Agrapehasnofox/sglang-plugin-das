@@ -118,10 +118,45 @@ def _validate_dsa_dcp_launch(
         raise ValueError(
             "DSA DCP does not support fused DSA top-k in the first phase; set SGLANG_DSA_FUSE_TOPK=false."
         )
-    if dcp_comm_backend != "ag_rs":
+    if dcp_comm_backend not in ("ag_rs", "a2a"):
         raise ValueError(
-            f"DSA DCP first-phase support requires the ag_rs communication backend; got {dcp_comm_backend}."
+            f"DSA DCP first-phase supports ag_rs and a2a; got {dcp_comm_backend}."
         )
+
+
+def _active_dcp_backend(runner):
+    from sglang.srt.model_executor.forward_context import (
+        get_attn_backend,
+        has_forward_context,
+    )
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+
+    from hcu_sglang.layers.attention.current_dsa.backend import DeepseekSparseAttnBackend
+
+    if runner.enable_pdmux or not has_forward_context() or get_is_capture_mode():
+        return None
+    backend = get_attn_backend()
+    if isinstance(backend, DeepseekSparseAttnBackend) and backend.dcp_enabled:
+        return backend
+    return None
+
+
+def around_eager_decode_backend(original, self):
+    backend, context = original(self)
+    active = _active_dcp_backend(self)
+    return (active, context) if active is not None else (backend, context)
+
+
+def around_eager_decode(original, self, forward_batch, pp_proxy_tensors=None):
+    if (
+        forward_batch.forward_metadata_ready
+        and _active_dcp_backend(self) is not None
+    ):
+        from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+        if isinstance(forward_batch.spec_info, EagleDraftInput):
+            forward_batch.forward_metadata_replan_equivalent = True
+    return original(self, forward_batch, pp_proxy_tensors)
 
 
 def around_mla_dcp_phase(original, attn, forward_batch):

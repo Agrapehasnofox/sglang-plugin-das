@@ -196,10 +196,11 @@
       "source": "python/sglang/srt/layers/attention/dsa/paged_mqa_logits_backend.py",
       "owned": "hcu_sglang/layers/attention/current_dsa/paged_mqa_logits_backend.py",
       "source_ast_sha256": "afdbeaef80be83830d319a67301edec5d6f7b925b54fd6861b0558348648cca5",
-      "owned_ast_sha256": "afdbeaef80be83830d319a67301edec5d6f7b925b54fd6861b0558348648cca5",
+      "owned_ast_sha256": "5a343f7bfd1bb3ef8a313a8a0d069edd5efe42c95684d39cab930af1f85597ed",
       "callers": [
         "hcu_sglang/layers/attention/current_dsa/indexer.py"
-      ]
+      ],
+      "adaptation": "Port #113: add use_native_paged_mqa_schedule() helper for SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE"
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/candidate_indexer_lightop.py",
@@ -292,12 +293,12 @@
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",
       "owned": "hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py",
       "source_ast_sha256": "701c5f07613aa0a64030b73ea40e45b092aec8ad9ab8ce2d7465e957e6c892ce",
-      "owned_ast_sha256": "26f01c2ebc49d317bc94056be58bf4c89c1b1977239d7ad0ab9e7d74a8e683ca",
+      "owned_ast_sha256": "57f242a308ac2de07bd5f46e59b71bb7633917ce8e9dbbcdd8006fd9666b62eb",
       "callers": [
         "hcu_sglang/layers/quantization/slimquant_w4a8.py",
         "hcu_sglang/layers/quantization/registry.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up."
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE"
     }
   ]
 }

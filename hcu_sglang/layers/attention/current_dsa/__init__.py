@@ -8,7 +8,19 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from hcu_sglang.layers.attention.current_dsa import backend, rotation, indexer
+    from hcu_sglang.layers.attention.current_dsa import backend, dcp, rotation, indexer
+
+    eager_runner = "sglang.srt.model_executor.runner.eager_runner.EagerRunner"
+    HookRegistry.register(
+        f"{eager_runner}._resolve_decode_pdmux",
+        dcp.around_eager_decode_backend,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        f"{eager_runner}._execute_decode",
+        dcp.around_eager_decode,
+        HookType.AROUND,
+    )
 
     for name in ("DeepseekSparseAttnBackend", "DeepseekSparseAttnMultiStepBackend"):
         HookRegistry.register("sglang.srt.layers.attention.dsa_backend." + name, getattr(backend, name), HookType.REPLACE)
