@@ -5199,3 +5199,17 @@ DeepEP transport, broad model accuracy and performance are unvalidated here.
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
 变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
+
+## GLM DSA HiSparse 的 Mooncake 目的缓冲区选择
+
+按 SGLang DAS `139b0439` 的 `send_kvcache` 处理 GLM DSA。Mooncake
+根据 Decode 注册的全局层号选择 NextN 设备 KV 指针。Prefill 的 PP/CP
+分片即使没有本地 NextN 条目，也能识别 Decode 侧的设备缓冲区。层号缺失、
+数量与指针不符或缺少 draft 层时拒绝传输。
+
+在 GLM-5.3 CT W4A8、DCP1/VP8 的四机 P/D 环境中，短请求和
+6145-token 长请求完成生成。固定 Decode DP4 的冷缓存 A/B/A 实际重放，
+两次 A 的输出 token 相同，B 的输出随输入改变。HiSparse 实际换入的
+27 组抽样中，host 和 device 的 KV 字节一致。该验证使用 Plugin
+`5e7442c1`、Adapter `db6e8c83` 和同一份修复文件。独立 release
+组合的完整原生调用对照和性能对齐仍待验证。
