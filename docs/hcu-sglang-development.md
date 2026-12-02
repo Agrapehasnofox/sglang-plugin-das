@@ -5217,3 +5217,79 @@ HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `for
 27 组抽样中，host 和 device 的 KV 字节一致。该验证使用 Plugin
 `5e7442c1`、Adapter `db6e8c83` 和同一份修复文件。独立 release
 组合的完整原生调用对照和性能对齐仍待验证。
+
+## GDN SSM Replay
+
+在 HCU `gfx936` 或 `gfx938` 的 Qwen GDN TP2、PP1 路径显式使用
+`--enable-gdn-ssm-replay`，进程内可见的 HIP 设备须同构。启动检查要求显式开启 EAGLE 或 NEXTN 投机解码，
+并指定 `--speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4`。
+页大小为 64，状态布局要求每 rank 8 个 Q/K head、24 个 V head、维度 128，
+FP32 SSM 和 BF16 Conv。该策略拥有 VERIFY 工作区，和已有 ReplaySSM 开关互斥。
+
+三个 Triton 算子随插件打包，依次完成前处理、VERIFY 和融合提交。
+开启 Radix 时，必须显式使用 `--mamba-radix-cache-strategy extra_buffer_lazy` 并开启 overlap。
+使用 `--disable-radix-cache` 时，保留默认策略或显式选择 `no_buffer`，融合提交使用
+`TRACK=False`，只写本轮接受前缀的 live 状态。
+
+显存预算计入两部分及各自的一个 padding 槽。每个常驻槽每层
+1,603,584 字节，每个 VERIFY 请求每层 127,360 字节，后者涵盖 FP32 K、δ、γ 和
+六值 BF16 Conv 窗口。取消四步完整 SSM 快照。自动选择 Mamba 池容量时联合求解这两部分，
+并发上限从每 worker 的 Mamba 槽位和 KV 容量共同确定。显式指定缓存槽位时仍检查预算。
+预算使用 KV 上限生效前的请求上界，实际分配使用最终并发上限。
+
+以 SGLang v0.5.22 的 `baa9bef` 和 plugin 的 `7c2e4db` 为验证基线。
+使用真实 CLI 与运行时 Hook，覆盖 Radix 开启的 overlap、Radix 关闭、
+无效 VERIFY 宽度、预算到池分配的字节对账及 KV 并发上限。
+三个算子在 BW46 gfx936 上对冻结的 HIP/Triton 参考链通过 16 项逐位验证，
+Radix 开关各 8 项。专项 unittest 覆盖已有策略的 CLI 默认值以及 160 槽折算为
+40 并发的预算。Linux 全量 unittest 与 release 基线有相同的 5 项错误。
+
+清理前的 `13c69e9` 已在 BW47 的 Qwen3.8-27B INT8 TP2 Graph 服务完成六套
+EvalScope 测试。KV 压测的 40 个请求各输入 40,320 token 并生成 7,168 token。
+两次满池回退各涉及一个请求，两个请求都恢复，40 个请求全部完成。
+清理后的算子验证在独立环境运行，整模型评测与回退压测沿用上述服务版本的记录。
+
+PR #160 评审修订同步 release 基线 `cd0f9d5`。启动参数、模型和状态布局
+不受支持时抛出 `ValueError`，设备不受支持或 Mamba/KV 显存不足时抛出
+`RuntimeError`。这些校验在 `python -O` 下仍生效。启用已有 INT8 或 FP8
+GDN forward 融合时，仅注册已选的融合包装，避免额外注册 Replay 包装。
+
+本轮在普通与优化模式各通过 8 项 CPU 专项测试，覆盖 CLI、模型及设备准入、
+状态布局和预算不足。使用替身依赖执行实际注册入口，验证 INT8、FP8 和
+Replay 包装的选择，以及 Replay 关闭时调用原 forward。全量测试与 release
+基线的 14 项环境错误一致。本轮硬件测试范围未覆盖 Triton kernel、设备分配和
+整模型 Graph。
+
+### 2026-12-02 gfx938 VERIFY 调优
+
+按 VERIFY 输入张量的设备架构选择 launch 参数。`gfx938` 每个 CTA 使用 32 行、4 个 wave64，
+`gfx936` 使用 8 行、1 个 wave64。此次设备准入扩展到同构 `gfx938`，仍需显式开启 replay。
+
+此前在 nmz26 `gfx938` 上以 1350/875 MHz、48 层、CAP353 和 SCRATCH49 验证了同一份
+VERIFY 源码。23 个 Graph batch 档的正反序对拍中，BF16 输出和 FP32 delta 逐位一致。
+延迟的几何平均降幅为 13.74%，BS32 从 5.572 ms 降至 4.604 ms。
+BW47 `gfx936` 上 BS1/8/32/48 的 VERIFY 与原版逐位一致。使用原版 COMMIT 时，
+BW46 的 Qwen3.8-27B Channel INT8 和 nmz26 的 Qwen3.6-27B Channel FP8
+分别通过 TP2、EAGLE 3/1/4、`extra_buffer_lazy` 的服务启动、实际生成和 replay 检查。
+
+### 2026-12-02 COMMIT 去除 batch 特化
+
+将 COMMIT grid 改为 `(tiles_per_request * batch, layers)`。由第一个 program ID 拆出请求和
+tile，第二个 program ID 直接索引层。`batch` 仅用于设置 grid，`TRACK` 继续区分是否写 checkpoint。
+
+BW47 `gfx936` 锁频 1500/1800 MHz，nmz26 `gfx938` 锁频 1350/875 MHz。两边以
+48 层、CAP353、SCRATCH65 对 BS1–64 每个整数做正反序 A/B 扫描。无 checkpoint 和全部写
+checkpoint 两种模式的 FP32 SSM 与 BF16 Conv 写回均逐位一致。每种模式在每个架构上的
+编译对象数均从 64 降到 1。热态 GPU Events 的延迟几何平均变化如下。
+
+| 架构 | 无 checkpoint | 全部写 checkpoint |
+| --- | ---: | ---: |
+| `gfx936` | +0.13% | -0.08% |
+| `gfx938` | +0.46% | +0.28% |
+
+先前在 nmz26 的 Qwen3.6-27B Channel FP8 TP2 服务中，以 C32、4096 输入、1024 输出
+验证同一份 COMMIT 源码。首次遇到排空 batch 时，12 个编译对象减为 1 个。仅替换 COMMIT 的首波
+吞吐从 830.8 升到 936.9 tok/s，叠加本节前述 VERIFY 调优后为 939.6 tok/s。
+
+提交前确认两份 kernel 源码分别与实测版本逐字节一致。Windows 上普通与 `python -O` 模式各通过
+10 项 replay 专项，覆盖设备准入、VERIFY 分派和不同 batch 的 COMMIT grid 与编译参数。

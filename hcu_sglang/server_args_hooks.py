@@ -226,6 +226,9 @@ def enforce_hcu_mla_page_size(result: Any, server_args: Any) -> Any:
 
 
 def after_add_cli_args(result: Any, parser: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import add_cli_flag
+
+    add_cli_flag(parser)
     existing = parser._option_string_actions
     # The user's serving recipe uses the pre-split decode graph flag.
     # An exact alias also prevents argparse's ambiguous-prefix rejection.
@@ -287,6 +290,9 @@ def before_from_cli_args(cls, args):
 
 
 def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import configure_from_cli
+
+    configure_from_cli(result, args)
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
@@ -368,12 +374,14 @@ def register() -> None:
         around_check_mega_moe_compat, HookType.AROUND)
     if not _RESOLUTION_REGISTERED:
         from hcu_sglang.disagg.glm53_decode_radix import resolve_pd_disaggregation
+        from hcu_sglang.mem_cache.gdn_ssm_replay import validate_resolution
 
         for name, wrapper in (
             ("handle_pd_disaggregation", resolve_pd_disaggregation),
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_other_validations", validate_resolution),
         ):
             register_resolution_hook(name)(wrapper)
         register_model_override_predicate(lambda _architecture: True)(_hcu_model_defaults)
