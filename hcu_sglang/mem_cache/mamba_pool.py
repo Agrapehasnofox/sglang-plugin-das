@@ -38,6 +38,15 @@ def __init__(
     envelope_layout: bool = False,
     enable_linear_replayssm_spec: bool = False,
 ):
+    from hcu_sglang.mem_cache import gdn_ssm_replay
+
+    log_replay = speculative_num_draft_tokens is not None and gdn_ssm_replay.enabled()
+    if log_replay:
+        gdn_ssm_replay.check_geometry(cache_params)
+        assert speculative_num_draft_tokens == gdn_ssm_replay.VERIFY_TOKENS
+        assert speculative_eagle_topk == 1 and not envelope_layout
+        assert not enable_linear_replayssm and not enable_linear_replayssm_spec
+    self.gdn_ssm_replay = log_replay
     conv_state_shape = cache_params.shape.conv
     temporal_state_shape = cache_params.shape.temporal
     conv_dtype = cache_params.dtype.conv
@@ -276,7 +285,7 @@ def __init__(
             # KDA verify kernel takes intermediate_states_buffer=None (skips the
             # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
             # replays the ring into the checkpoint instead. This is the memory win.
-            if enable_linear_replayssm_spec:
+            if enable_linear_replayssm_spec or log_replay:
                 intermediate_ssm_state_cache = None
             else:
                 intermediate_ssm_state_cache = torch.zeros(
@@ -319,7 +328,12 @@ def __init__(
                 )
             )
             self._intermediate_conv_window_phys = []
-            if dedup_conv_window:
+            if log_replay:
+                window = gdn_ssm_replay.allocate(self, num_mamba_layers, spec_state_size, device)
+                intermediate_conv_window_cache = [window]
+                self._intermediate_conv_window_phys = [self.log4_conv]
+                self.conv_window_axis = self._detect_conv_window_axis(conv_state_shape, 3)
+            elif dedup_conv_window:
                 win_len = cache_params.shape.conv_kernel - 1
                 self.conv_window_axis = self._detect_conv_window_axis(
                     conv_state_shape, win_len
@@ -462,6 +476,12 @@ def __init__(
             mem_usage_bytes += get_tensor_size_bytes(
                 self._intermediate_conv_window_phys
             )
+        if log_replay:
+            from sglang.srt.mem_cache import memory_pool
+
+            mem_usage_bytes += memory_pool.get_tensor_size_bytes(
+                [self.log4_k, self.log4_delta, self.log4_decay]
+            )
         self.mem_usage = mem_usage_bytes / GB
         self.num_mamba_layers = num_mamba_layers
     # Full (unsharded) conv sub-block dims for PD transfer across different
@@ -543,6 +563,12 @@ def register_hooks():
         fn = globals()[name]
         _METHODS[name] = types.FunctionType(fn.__code__, vars(native), name, fn.__defaults__)
         _METHODS[name].__kwdefaults__ = fn.__kwdefaults__
+    from hcu_sglang.mem_cache.gdn_ssm_replay import around_memory_budget
+
+    HookRegistry.register(
+        'sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._handle_max_mamba_cache',
+        around_memory_budget, HookType.AROUND,
+    )
     HookRegistry.register('sglang.srt.mem_cache.memory_pool.MambaPool.__init__', around_init, HookType.AROUND)
     HookRegistry.register('sglang.srt.mem_cache.memory_pool.MambaPool._should_fuse_slot_ops', around_should_fuse_slot_ops, HookType.AROUND)
 

@@ -1861,6 +1861,16 @@ class _HybridMethods:
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
         mamba_pool = req_pool.mamba_pool
+        if getattr(mamba_pool, "gdn_ssm_replay", False):
+            from hcu_sglang.layers.attention.linear.gdn_ssm_replay import commit
+            from sglang.srt.runtime_context import get_memory
+
+            commit.launch(
+                mamba_pool, state_indices_tensor, last_correct_step_indices,
+                mamba_track_indices, mamba_steps_to_track,
+                disable_radix_cache=get_memory().disable_radix_cache,
+            )
+            return
         if getattr(mamba_pool, "replayssm_is_kda", False):
             from hcu_sglang.layers.attention.linear.kda_replayssm import (
                 commit_kda_replayssm_after_verify,

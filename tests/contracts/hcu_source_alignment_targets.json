@@ -576,6 +576,7 @@
     "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool",
     "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_mha_kv_pool",
     "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_token_to_kv_pool_allocator",
+    "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._handle_max_mamba_cache",
     "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
     "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
     "sglang.srt.mem_cache.kv_cache_dtype.configure_kv_cache_dtype",

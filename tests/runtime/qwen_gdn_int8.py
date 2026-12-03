@@ -39,20 +39,23 @@ class QwenGdnInt8Tests(TestCase):
         self.assertIs(gemm.call_args.args[2], scale)
         self.assertIs(gemm.call_args.kwargs["out_dtype"], torch.bfloat16)
 
-    def test_registers_gdn_forward_only_when_enabled(self):
+    def test_registers_int8_or_replay_gdn_forward(self):
+        from hcu_sglang.layers.attention.linear.gdn_ssm_replay import integration
+
         target = "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward"
         for enabled in (False, True):
             with (
                 self.subTest(enabled=enabled),
                 patch.object(gdn_int8, "enabled", enabled),
+                patch.object(qwen3_5, "get_bool_env_var", return_value=False),
                 patch.object(qwen3_5.HookRegistry, "register") as register,
             ):
                 qwen3_5.register()
                 hooks = [
                     call.args for call in register.call_args_list if call.args[0] == target
                 ]
-                expected = [(target, gdn_int8.around_forward, qwen3_5.HookType.AROUND)] if enabled else []
-                self.assertEqual(hooks, expected)
+                expected = gdn_int8.around_forward if enabled else integration.around_forward
+                self.assertEqual(hooks, [(target, expected, qwen3_5.HookType.AROUND)])
 
     def test_requires_dynamic_symmetric_local_projection(self):
         layer = SimpleNamespace(

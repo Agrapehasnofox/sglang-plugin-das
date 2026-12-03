@@ -124,6 +124,16 @@ V3 的外部运行时输出实际引入 `HCU_PLUGIN_MINIMAX_OPT`，由 `--minima
 
 后端初始化日志记录 requested/selected transport、disabled、ranks与world size。参数解析通过不代表 communicator 初始化或模型正确；IPC、Fabric、Graph及各组拓扑分别验收，见[开发记录](hcu-sglang-development.md)。
 
+### MiniMax MoE 路由精度回放
+
+`hcu_minimax_m31` 的 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER` 缺省为 `0`。
+启动前显式设置 `1` 会启用固定归约布局。
+支持 gfx938 上连续的同设备 BF16 路由输入，隐藏宽度为 6144，专家数为 128。
+各 worker 在注册 Hook 时读取此开关，覆盖符合条件的大小批次。
+
+缺省配置和显式设置 `0` 都按原配置选择路由。
+当 `SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV=1` 时使用此前的 GEMV 优化路径。
+
 ## 5. 变更与排障记录
 
 每次配置改动同步默认值说明、支持范围、测试与启动日志示例。发生冲突时先列出“原始值 → 解析值 → 最终值 → 实际分支命中”，再修改实现。验证模板见 [validation-record](../templates/validation-record.md)，详细状态约束见开发 Skill 的 [runtime-and-env](../skills/hcu-plugin-dev/references/runtime-and-env.md)。

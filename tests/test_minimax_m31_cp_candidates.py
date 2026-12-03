@@ -51,13 +51,18 @@ class TestMiniMaxCPCandidates(unittest.TestCase):
         registry = Mock()
         stubs = {
             "sglang.srt.plugins.hook_registry": SimpleNamespace(
-                HookRegistry=registry, HookType=SimpleNamespace(AROUND="around"),
+                HookRegistry=registry, HookType=SimpleNamespace(AROUND="around", AFTER="after"),
             ),
         }
         with patch.dict(sys.modules, stubs):
             for flag, expected in (("0", False), ("1", True)):
                 with patch.dict("os.environ", {MINIMAX_CP_PACK_PREFILL_SEGMENTS_ENV: flag}):
                     cp.register_hooks()
+                self.assertEqual(registry.register.call_args_list[-2].args, (
+                    "sglang.srt.models.minimax_m3_vl.MiniMaxM3SparseForConditionalGeneration.__init__",
+                    cp._install_multimodal_cp_inputs,
+                    "after",
+                ))
                 target, hook, kind = registry.register.call_args.args
                 self.assertTrue(target.endswith("MiniMaxSparseAttnBackend.forward_extend"))
                 self.assertIs(hook.func, cp._prefill_cp)
