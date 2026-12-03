@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from hcu_sglang.disagg.common import prefill_bootstrap_timeout
 from hcu_sglang.disagg.common_utils import (
     PDHiddenChunk,
     PDHiddenRequestState,
@@ -476,6 +477,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
         ] = {}
+        self._prefill_rank_query_retry_after: Dict[str, float] = {}
         self._ensure_retry_count: Dict[str, int] = {}
         self._max_ensure_retries: int = 15  # scheduling cycles
         self._ensure_last_attempt_time: Dict[str, float] = {}
@@ -1542,10 +1544,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             future.cancel()
         self._prefill_dp_rank_queries.clear()
 
+    def _consume_prefill_rank_query(self, bootstrap_addr, rooms, now):
+        queries = self._prefill_dp_rank_queries
+        query = queries.get(bootstrap_addr)
+        if query is None:
+            if now < self._prefill_rank_query_retry_after.get(bootstrap_addr, 0):
+                return {}
+            future = self.kv_manager._ensure_prefill_recompute_executor().submit(
+                CommonKVReceiver.query_prefill_dp_ranks, bootstrap_addr, rooms
+            )
+            queries[bootstrap_addr] = (tuple(rooms), future)
+            return {}
+
+        queried_rooms, future = query
+        if not future.done():
+            return {}
+
+        queries.pop(bootstrap_addr)
+        result = future.result()
+        if any(str(room) not in result for room in queried_rooms):
+            self._prefill_rank_query_retry_after[bootstrap_addr] = now + 0.02
+        return result
+
     def _resolve_pending_reqs(self) -> None:
         """Batch-resolve prefill_dp_ranks for pending requests and initialize receivers."""
         now = time.monotonic()
-        timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+        timeout = prefill_bootstrap_timeout()
+        async_rank_query = envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() > 0
         pending_reqs = []
         for decode_req in self.pending_reqs:
             receiver = decode_req.kv_receiver
@@ -1572,6 +1597,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pending_reqs = pending_reqs
         if not self.pending_reqs:
             self._cancel_prefill_dp_rank_queries()
+            self._prefill_rank_query_retry_after.clear()
             return
 
         # Group pending requests by bootstrap_addr
@@ -1579,6 +1605,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req in self.pending_reqs:
             addr = _bootstrap_addr(decode_req.req)
             addr_to_reqs.setdefault(addr, []).append(decode_req)
+
+        if async_rank_query:
+            for addr in set(self._prefill_dp_rank_queries) - addr_to_reqs.keys():
+                _, future = self._prefill_dp_rank_queries.pop(addr)
+                future.cancel()
+            for addr in self._prefill_rank_query_retry_after.keys() - addr_to_reqs.keys():
+                del self._prefill_rank_query_retry_after[addr]
 
         # Pass 1: ensure parallel info for each addr
         ready_addrs, remaining = self._ensure_prefill_info(addr_to_reqs)
@@ -1596,26 +1629,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Pass 2: resolve dp rank for addrs whose info is available
             if need_query:
                 rooms = [decode_req.req.bootstrap_room for decode_req in need_query]
-                prefetched = self._prefill_dp_rank_queries.pop(bootstrap_addr, None)
-                prefetched_rooms = prefetched[0] if prefetched is not None else ()
-                if (
-                    prefetched is not None
-                    and tuple(rooms[: len(prefetched_rooms)]) == prefetched_rooms
-                ):
-                    room_to_rank = prefetched[1].result()
-                    remaining_rooms = rooms[len(prefetched_rooms) :]
-                    if remaining_rooms:
-                        room_to_rank.update(
-                            CommonKVReceiver.query_prefill_dp_ranks(
-                                bootstrap_addr, remaining_rooms
-                            )
-                        )
-                else:
-                    if prefetched is not None:
-                        prefetched[1].cancel()
-                    room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
-                        bootstrap_addr, rooms
+                if async_rank_query:
+                    room_to_rank = _METHODS["DecodePreallocQueue._consume_prefill_rank_query"](
+                        self, bootstrap_addr, rooms, now
                     )
+                else:
+                    prefetched = self._prefill_dp_rank_queries.pop(bootstrap_addr, None)
+                    prefetched_rooms = prefetched[0] if prefetched is not None else ()
+                    if (
+                        prefetched is not None
+                        and tuple(rooms[: len(prefetched_rooms)]) == prefetched_rooms
+                    ):
+                        room_to_rank = prefetched[1].result()
+                        remaining_rooms = rooms[len(prefetched_rooms) :]
+                        if remaining_rooms:
+                            room_to_rank.update(
+                                CommonKVReceiver.query_prefill_dp_ranks(
+                                    bootstrap_addr, remaining_rooms
+                                )
+                            )
+                    else:
+                        if prefetched is not None:
+                            prefetched[1].cancel()
+                        room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
+                            bootstrap_addr, rooms
+                        )
                 for decode_req in need_query:
                     prefill_dp_rank = room_to_rank.get(
                         str(decode_req.req.bootstrap_room)
@@ -4130,7 +4168,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self._engine_paused:
+            if not self._engine_paused and envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
@@ -4188,7 +4226,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self._engine_paused:
+            if not self._engine_paused and envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
@@ -4521,6 +4559,7 @@ _METHODS["DecodePreallocQueue.drop_by_rids"] = DecodePreallocQueue.drop_by_rids
 _METHODS["DecodePreallocQueue.abort_matching"] = DecodePreallocQueue.abort_matching
 _METHODS["DecodePreallocQueue._match_prefix_and_lock"] = DecodePreallocQueue._match_prefix_and_lock
 _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"] = DecodePreallocQueue._create_receiver_and_enqueue
+_METHODS["DecodePreallocQueue._consume_prefill_rank_query"] = DecodePreallocQueue._consume_prefill_rank_query
 _METHODS["DecodePreallocQueue._resolve_pending_reqs"] = DecodePreallocQueue._resolve_pending_reqs
 _METHODS["DecodePreallocQueue.pop_preallocated"] = DecodePreallocQueue.pop_preallocated
 _METHODS["DecodePreallocQueue._send_kv_metadata"] = DecodePreallocQueue._send_kv_metadata

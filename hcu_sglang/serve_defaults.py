@@ -80,7 +80,14 @@ def apply_qwen4_serve_defaults(argv=None):
     if not is_hcu():
         return {}
     defaults = dict(_QWEN4_W4A8_DEFAULTS)
-    if _option(args, "--disaggregation-mode") == "prefill":
+    pd_mode = _option(args, "--disaggregation-mode")
+    if _option(args, "--disaggregation-transfer-backend", "mooncake") == "mooncake":
+        if pd_mode in ("prefill", "decode"):
+            defaults["SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT"] = "100"
+            defaults["SGLANG_HCU_PD_BALANCE"] = "1"
+        if pd_mode == "decode":
+            defaults["SGLANG_DISAGGREGATION_WAITING_TIMEOUT"] = "100"
+    if pd_mode == "prefill":
         defaults["SGLANG_HCU_PD_PREFILL_DRAIN_MODE"] = "wait"
         if "--enable-prefill-delayer" in args and _option(args, "--prefill-delayer-queue-min-ratio") is not None:
             if float(_option(args, "--prefill-delayer-queue-min-ratio")) == 0:

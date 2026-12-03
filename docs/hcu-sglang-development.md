@@ -37,9 +37,18 @@
 - [2026-11-24：Diffusion FP8 W8A16 回退](#2026-11-24-diffusion-fp8-w8a16-回退)
 - [2026-11-27：GDN 与 KDA VERIFY 掩码延迟求值](#2026-11-27-gdn-与-kda-verify-掩码延迟求值)
 - [2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移](#2026-12-01-glm-53-ct-w4a8-0522-回移)
+- [2026-12-02 Qwen3.8 6P1D 调度与排空](#2026-12-02-qwen38-6p1d-调度与排空)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-02 Qwen3.8 6P1D 调度与排空
+
+宿主 SGLang v0.5.22 `baa9befa`，Plugin 基线 `4d5d0421`，Adapter `0fa5d711`。HCU Qwen4 BF16 W4A8 Mooncake 部署启用 `SGLANG_HCU_PD_BALANCE=1`，Prefill 轮询同一实例的可用 attention DP，Decode 单 Tokenizer 进程直接根据未结束请求数在可用 rank 间分流，等载时轮询。多 Tokenizer、弹性 EP 与其他负载均衡模式交给宿主分流。显式 rank 路由继续生效。
+
+`SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT` 默认 100 秒，限制 P 等待 D 的 KV 索引和 D 等待 P 的 room rank。配置为 0 时采用原 bootstrap 配置。Decode 的 Mooncake 等待默认 100 秒，可通过 `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` 覆盖。后台 rank 查询按 P endpoint 合并，调度线程在结果完成后读取映射。发送 KV 后的清理由原 Mooncake abort 和 ACK 处理。
+
+定向检查覆盖 P/D 环境默认值和显式覆盖、rank 查询超时、慢查询与其他请求独立推进以及注册重试。节点 1 和 6 使用原版 Router 0.3.2，250K/1250 C12 与 60K/6000 C32 均通过 SLA，P90 TTFT 分别为 7.652 秒和 3.119 秒，P90 TPOT 分别为 15.09 毫秒和 18.27 毫秒。60K 输出吞吐为 1,731.62 token/s，D 最长排队为 0.884 毫秒。缺失的 P/D 握手在约 100 秒终止，客户端断开和慢查询故障注入后队列归零。250K 性能仍低于历史最佳，原始多阶段长稳轮次未复跑。
 
 ## 2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移
 

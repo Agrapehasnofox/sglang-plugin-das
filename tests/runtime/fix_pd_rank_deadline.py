@@ -11,7 +11,7 @@ bootstrap_aiter_compat()
 from hcu_sglang.environ import register_envs
 
 register_envs()
-from hcu_sglang.disagg import decode as D, transport_common as T
+from hcu_sglang.disagg import decode as D, decode_routing as R, transport_common as T
 from sglang.srt.disaggregation.common import conn as N
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.plugins.hook_registry import HookRegistry
@@ -60,6 +60,7 @@ class RankDeadlineTests(unittest.TestCase):
     def setUp(self):
         self.scope = patch.dict(os.environ, {
             'SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT': '600',
+            'SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT': '0',
             'SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK': '1',
         })
         self.scope.start()
@@ -69,6 +70,10 @@ class RankDeadlineTests(unittest.TestCase):
         self.queue.kv_manager = self.manager
         self.queue.pending_reqs = []
         self.queue._prefill_dp_rank_queries = {}
+        self.queue._prefill_rank_query_retry_after = {}
+        executor = Mock()
+        executor.submit.side_effect = lambda *args, **kwargs: Future()
+        self.manager._ensure_prefill_recompute_executor = Mock(return_value=executor)
         self.queue._ensure_prefill_info = lambda groups: (groups, [])
         self.queue._init_receiver = Mock()
 
@@ -113,6 +118,31 @@ class RankDeadlineTests(unittest.TestCase):
         item.kv_receiver.clear()
         self.assertNotIn(101, self.manager.request_status)
         self.assertNotIn(101, self.manager.addr_to_rooms_tracker['127.0.0.1:8990'])
+
+    def test_recipe_caps_rank_wait_within_client_drain_budget(self):
+        item = self.add(101)
+        with patch.dict(os.environ, {'SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT': '100'}):
+            self.resolve(99.9, {})
+            self.assertEqual(item.kv_receiver.poll(), KVPoll.Bootstrapping)
+            query = self.resolve(100.0, {})
+        query.assert_not_called()
+        self.assertEqual(item.kv_receiver.poll(), KVPoll.Failed)
+        self.assertEqual(self.queue.pending_reqs, [])
+
+    def test_unfinished_rank_lookup_does_not_block_another_request(self):
+        delayed = self.add(101)
+        ready = self.add(102)
+        ready.req.disagg_prefill_dp_rank = 0
+        future = Future()
+        self.queue._prefill_dp_rank_queries['127.0.0.1:8990'] = ((101,), future)
+        with patch.dict(os.environ, {'SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT': '100'}):
+            self.resolve(0.0, {})
+            self.queue._init_receiver.assert_called_once_with(ready, 0)
+            self.assertEqual(self.queue.pending_reqs, [delayed])
+            future.set_result({'101': 1})
+            self.resolve(0.01, {})
+        self.queue._init_receiver.assert_called_with(delayed, 1)
+        self.assertEqual(self.queue.pending_reqs, [])
 
     def test_registered_deadline_runs_on_the_native_queue(self):
         target = 'sglang.srt.disaggregation.decode.DecodePreallocQueue._resolve_pending_reqs'
@@ -182,6 +212,63 @@ class RankDeadlineTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2)
         self.assertIsNone(sender.conclude_state)
         self.assertNotIn(101, self.manager.failures)
+
+
+class DecodeRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = S(rid_to_state={})
+        self.role = S(disaggregation_mode='decode')
+        self.parallel = S(load_balance_method='total_requests', num_dp_ranks=4)
+        for name, settings in (
+            ('get_parallel', self.parallel),
+            ('get_disagg', self.role),
+            ('get_serving', S(tokenizer_worker_num=1)),
+            ('get_exec', S(moe=S(elastic_ep_backend=None))),
+        ):
+            scope = patch.object(R, name, return_value=settings)
+            scope.start()
+            self.addCleanup(scope.stop)
+        scope = patch.dict(os.environ, {'SGLANG_HCU_PD_BALANCE': '1'})
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def request(self, rid, rank=None):
+        self.manager.rid_to_state[rid] = S(dispatched=False, finished=False)
+        return R.TokenizedGenerateReqInput(
+            rid=rid, input_text=None, input_ids=None, input_embeds=None,
+            mm_inputs=None, token_type_ids=None, sampling_params=None,
+            return_logprob=False, logprob_start_len=-1, top_logprobs_num=0,
+            token_ids_logprob=None, stream=True, routed_dp_rank=rank,
+        )
+
+    def test_batch_counts_explicit_routes_and_refills_the_completed_rank(self):
+        reqs = [self.request(str(i)) for i in range(31)]
+        pinned = self.request('pinned', rank=3)
+        R.route_decode_requests(self.manager, R.BatchTokenizedGenerateReqInput(
+            batch=[pinned, *reqs],
+        ))
+        self.assertEqual(pinned.routed_dp_rank, 3)
+        for i in range(4):
+            self.assertEqual(sum(req.routed_dp_rank == i for req in [pinned, *reqs]), 8)
+        for state in self.manager.rid_to_state.values():
+            state.dispatched = True
+        ended = next(req for req in reqs if req.routed_dp_rank == 2)
+        self.manager.rid_to_state[ended.rid].finished = True
+        replacement = self.request('replacement')
+        R.route_decode_requests(self.manager, replacement)
+        self.assertEqual(replacement.routed_dp_rank, 2)
+
+    def test_only_active_ranks_and_explicit_policy(self):
+        R.route_decode_requests(self.manager, R.ActiveRanksOutput(
+            status=[False, False, True, False],
+        ))
+        req = self.request('new')
+        R.route_decode_requests(self.manager, req)
+        self.assertEqual(req.routed_dp_rank, 2)
+        self.parallel.load_balance_method = 'round_robin'
+        req = self.request('explicit-round-robin')
+        R.route_decode_requests(self.manager, req)
+        self.assertIsNone(req.routed_dp_rank)
 
 
 if __name__ == '__main__':

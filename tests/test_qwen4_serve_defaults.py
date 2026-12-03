@@ -79,6 +79,8 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.apply('--disaggregation-mode=prefill', '--enable-prefill-delayer')
         self.assertEqual(os.environ['SGLANG_HCU_QSA_FUSED_SELECT'], '1')
         self.assertEqual(os.environ['SGLANG_HCU_PD_PREFILL_DRAIN_MODE'], 'wait')
+        self.assertEqual(os.environ['SGLANG_HCU_PD_BALANCE'], '1')
+        self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '100')
         self.assertNotIn('SGLANG_HCU_PREFILL_MIXED_TIMEOUT', os.environ)
         self.apply('--disaggregation-mode=prefill', '--enable-prefill-delayer',
                    '--prefill-delayer-queue-min-ratio=0.0')
@@ -88,7 +90,20 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.apply('--disaggregation-mode', 'decode')
         self.assertEqual(os.environ['SGLANG_HCU_QSA_FUSED_SELECT'], '1')
         self.assertNotIn('SGLANG_HCU_PD_PREFILL_DRAIN_MODE', os.environ)
+        self.assertEqual(os.environ['SGLANG_HCU_PD_BALANCE'], '1')
+        self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '100')
+        self.assertEqual(os.environ['SGLANG_DISAGGREGATION_WAITING_TIMEOUT'], '100')
         self.assertNotIn('SGLANG_HCU_PREFILL_MIXED_TIMEOUT', os.environ)
+
+    def test_pd_defaults_are_mooncake_specific_and_overridable(self):
+        self.apply('--disaggregation-mode=decode', '--disaggregation-transfer-backend=nixl')
+        self.assertNotIn('SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT', os.environ)
+        self.assertNotIn('SGLANG_DISAGGREGATION_WAITING_TIMEOUT', os.environ)
+        os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'] = '0'
+        os.environ['SGLANG_DISAGGREGATION_WAITING_TIMEOUT'] = '200'
+        self.apply('--disaggregation-mode=decode', '--disaggregation-transfer-backend=mooncake')
+        self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '0')
+        self.assertEqual(os.environ['SGLANG_DISAGGREGATION_WAITING_TIMEOUT'], '200')
 
     def test_cli_forms_and_nested_text_checkpoint(self):
         self.args = ['serve', str(self.root)]

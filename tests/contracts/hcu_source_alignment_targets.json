@@ -497,6 +497,7 @@
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_prepare_tensor_dict",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin.event_loop_pp_disagg_prefill",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin.process_bootstrapped_queue",
+    "sglang.srt.managers.tokenizer_manager.TokenizerManager._dispatch_to_scheduler",
     "sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation",
     "sglang.srt.mem_cache.allocation.assign_req_to_token_pool_func",
     "sglang.srt.mem_cache.allocation.get_last_loc",

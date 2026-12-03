@@ -25,6 +25,12 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.environ import envs
 from .protocol import PrefillServerInfo, StateType
 
+def prefill_bootstrap_timeout() -> int:
+    timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+    limit = envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get()
+    return min(timeout, limit) if limit > 0 else timeout
+
+
 def manager_init(
     self,
     args: KVArgs,
@@ -175,7 +181,7 @@ def manager_init(
         # If a timeout happens on the prefill side, it means prefill instances
         # fail to receive the KV indices from the decode instance of this request.
         # These timeout requests should be aborted to release the tree cache.
-        self.bootstrap_timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+        self.bootstrap_timeout = prefill_bootstrap_timeout()
     elif self.disaggregation_mode == DisaggregationMode.DECODE:
         self.enable_staging: bool = False
         self._staging_handler = None
