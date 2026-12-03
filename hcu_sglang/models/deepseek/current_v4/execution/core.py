@@ -1763,9 +1763,12 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             full_cp_metadata = forward_batch.attn_cp_metadata
             if hcu_cp_tail:
                 forward_batch.attn_cp_metadata = tail.cp_metadata
-            pre_hc_head = gather_output(
-                pre_hc_head, self.cp_size, forward_batch, stream
-            )
+            if _is_hcu and capture_dspark and self.dspark_layers_to_capture:
+                pre_hc_head = None
+            else:
+                pre_hc_head = gather_output(
+                    pre_hc_head, self.cp_size, forward_batch, stream
+                )
             hidden_states = gather_output(
                 hidden_states, self.cp_size, forward_batch, stream
             )
@@ -1779,7 +1782,10 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                     ]
                     if isinstance(pd_aux_hidden, list)
                     else gather_output(
-                        pd_aux_hidden, self.cp_size, forward_batch, stream
+                        pd_aux_hidden, self.cp_size, forward_batch, stream,
+                        aux_workspace_scope=(
+                            None if hcu_cp_tail else getattr(self, "_dspark_aux_workspace_scope", None)
+                        ),
                     )
                 )
             forward_batch.attn_cp_metadata = full_cp_metadata
@@ -2270,7 +2276,8 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = [a[:n] for a in aux_hidden_states]
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)

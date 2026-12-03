@@ -13,7 +13,20 @@ from sglang.srt.models import qwen4_exp as N
 from sglang.srt.layers.quantization.compressed_tensors.utils import check_equal_or_regex_match, should_ignore_layer
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens, is_dp_gatherv_active
-from hcu_adapter.mapped_host_dtk import _hip_runtime, _device_ptr_for_host_tensor, _wrap_mapped_host_as_cuda_tensor
+try:
+    from hcu_adapter.infra.mapped_host_dtk import (
+        _device_ptr_for_host_tensor,
+        _hip_runtime,
+        _wrap_mapped_host_as_cuda_tensor,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name not in {"hcu_adapter.infra", "hcu_adapter.infra.mapped_host_dtk"}:
+        raise
+    from hcu_adapter.mapped_host_dtk import (
+        _device_ptr_for_host_tensor,
+        _hip_runtime,
+        _wrap_mapped_host_as_cuda_tensor,
+    )
 
 globals().update({name: value for name, value in vars(N).items() if not name.startswith("__")})
 get_attention_dp_size = lambda: get_parallel().attn_dp_size

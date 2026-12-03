@@ -18,7 +18,8 @@ import inspect
 import logging
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
 
@@ -105,6 +106,17 @@ _use_marlin_w4a16_moe = get_bool_env_var("SGLANG_USE_MARLIN_W4A16_MOE_OPT")
 use_groupgemm = get_bool_env_var("SGLANG_GROUPGEMM", default="true")
 
 logger = logging.getLogger(__name__)
+
+_dsv41_prefill_construction = ContextVar("dsv41_prefill_construction", default=False)
+
+
+@contextmanager
+def dsv41_prefill_dispatchers():
+    token = _dsv41_prefill_construction.set(True)
+    try:
+        yield
+    finally:
+        _dsv41_prefill_construction.reset(token)
 
 _NVSHMEM_QP_DEPTH_DEFAULT = 1024
 
@@ -1104,7 +1116,13 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_weights: torch.Tensor,
         previous_event,
     ):
+        context = getattr(self, "_dsv41_fixed_graph", None)
+        if context is not None:
+            return context.dispatch(self, x, topk_ids, topk_weights, previous_event)
         buffer = self._get_buffer()
+        if getattr(buffer, "_hcu_fixed_dispatch_pending", False):
+            buffer._hcu_fixed_dispatch_event.synchronize()
+            buffer._hcu_fixed_dispatch_pending = False
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -1205,6 +1223,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return hidden_states
 
     def _combine_core(self, x: torch.Tensor, previous_event):
+        context = getattr(self, "_dsv41_fixed_graph", None)
+        if context is not None:
+            return context.combine(self, x, previous_event)
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(
@@ -1612,7 +1633,18 @@ class DeepEPDispatcher(BaseDispatcher):
     ):
         super().__init__()
 
+        self._dsv41_prefill_graphs = (
+            _is_hcu
+            and _dsv41_prefill_construction.get()
+            and deepep_mode.is_normal()
+            and (hidden_size, num_experts, num_local_experts, router_topk)
+            == (5120, 384, 48, 6)
+        )
+        if self._dsv41_prefill_graphs:
+            deepep_mode = DeepEPMode.AUTO
         self.deepep_mode = deepep_mode
+        self._dsv41_tail_active = False
+        self._active_dispatcher = None
 
         common_kwargs = dict(
             group=group,
@@ -1674,7 +1706,10 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_output: TopKOutput,
     ):
         self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        inner_state = self._get_impl().dispatch_a(
+        impl = self._get_impl()
+        if self._dsv41_prefill_graphs:
+            self._active_dispatcher = impl
+        inner_state = impl.dispatch_a(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
@@ -1717,9 +1752,18 @@ class DeepEPDispatcher(BaseDispatcher):
         self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
+        try:
+            return self._get_impl().combine_b(*inner_state)
+        finally:
+            self._active_dispatcher = None
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
+        if getattr(self, "_active_dispatcher", None) is not None:
+            return self._active_dispatcher
+        if getattr(self, "_dsv41_tail_active", False):
+            return self._low_latency_dispatcher
+        if getattr(self, "_dsv41_prefill_graphs", False):
+            return self._normal_dispatcher
         is_extend_in_batch = get_is_extend_in_batch()
         resolved_deepep_mode = self.deepep_mode.resolve(is_extend_in_batch)
         if resolved_deepep_mode == DeepEPMode.NORMAL:

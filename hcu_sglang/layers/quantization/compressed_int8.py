@@ -275,6 +275,11 @@ def apply_weights(
             out_dtype=x.dtype,
             bias=bias,
             best_config=best_config,
+            dsv41_prefill=(
+                self.input_symmetric
+                and not self.is_static_input_scheme
+                and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+            ),
         )
     elif self.w8a8_strategy == 2:
         return ops.cutlass_scaled_mm(

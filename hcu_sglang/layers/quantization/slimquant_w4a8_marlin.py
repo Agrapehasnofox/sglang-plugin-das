@@ -1093,9 +1093,10 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
             return
 
         import deepgemm
-        from hcu_sglang.layers.moe.deepep_w4a8 import configure_hipc
+        from hcu_sglang.layers.moe.deepep_w4a8 import _hcu_deepep_dispatcher, configure_hipc
 
-        mode = get_deepep_mode()
+        dispatcher = _hcu_deepep_dispatcher(layer)
+        mode = dispatcher.deepep_mode if dispatcher._dsv41_prefill_graphs else get_deepep_mode()
         _use_w4a8_contiguous_hipc = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
         _use_w4a8_masked_hipc = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
         configure_hipc(
@@ -1161,10 +1162,9 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
             scale_name = prefix + "_weight_scale"
             scale = self._channel_scale(getattr(layer, scale_name).data)
             setattr(layer, scale_name, torch.nn.Parameter(scale, requires_grad=False))
-        from hcu_sglang.layers.moe.deepep_w4a8 import _hcu_deepep_dispatcher
         layer.dispatcher.set_quant_config(
             {
-                **(_hcu_deepep_dispatcher(layer).quant_config or {}),
+                **(dispatcher.quant_config or {}),
                 "normal_dispatcher_output_dtype": "int8",
                 "low_latency_dispatcher_output_dtype": "int8",
                 "normal_expert_alignment": 256,

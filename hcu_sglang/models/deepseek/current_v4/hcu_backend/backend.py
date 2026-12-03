@@ -8,6 +8,7 @@ import functools
 import itertools
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, TypeVar, Union
 import msgspec
@@ -88,6 +89,15 @@ def _has_native_hcu_rope_fake_quant() -> bool:
     except (ImportError, OSError):
         return False
     return callable(rope_fp4_fake_quant)
+
+def _lightop_pool_pairs_norm():
+    try:
+        from lightop import dsv41_pool_pairs_norm, op
+    except ImportError:
+        return None
+    if callable(getattr(op, 'dsv41_pool_pairs_norm', None)):
+        return dsv41_pool_pairs_norm
+    return None
 
 def _supports_index_q_rope_pack() -> bool:
     """Whether the fused C++ index-Q packer can be JIT compiled safely.
@@ -1877,14 +1887,42 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 and x.shape[0] == 4096 and total == 4096 * get_parallel().attn_cp_size
             )
             payload = layer.compressor.project_packed(x) if project_local else x
-            gathered = cp_materialize_global_token_order(
-                payload.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
+            payload = payload.contiguous()
+            stream = torch.cuda.current_stream()
             projected = None
-            if project_local:
-                projected = (gathered, None) if layer.compress_ratio == 1 else gathered.chunk(2, dim=-1)
+            borrow = nullcontext()
+            if (
+                _is_hcu and x.is_cuda and not project_local
+                and getattr(forward_batch, "encoder_swa_compress_rows", None) is None
+                and getattr(cp_meta, "gather_index", None) is None
+            ):
+                from hcu_sglang.cp_token_counts import enable_cp_v2
+                from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_cp_workspace
+                from .compat import is_dsa_prefill_cp_round_robin_split
+                from .hcu_cp_utils import _use_inplace_cp_output, cp_all_gather_rerange_output
+
+                cp_size = get_parallel().attn_cp_size
+                if (
+                    not enable_cp_v2() and is_dsa_prefill_cp_round_robin_split()
+                    and _use_inplace_cp_output(payload, payload.shape[0] * cp_size, cp_size)
+                ):
+                    borrow = reusable_cp_workspace(payload, cp_size)
+            with borrow as workspace:
+                if workspace is not None:
+                    gathered = cp_all_gather_rerange_output(
+                        payload, cp_size, forward_batch, stream, output_buffer=workspace
+                    )[:total]
+                    projected = layer.compressor.project(gathered)
+                    compressor_input = x
+                    del gathered
+                else:
+                    gathered = cp_materialize_global_token_order(payload, forward_batch, stream)[:total]
+                    compressor_input = gathered
+                    if project_local:
+                        projected = (gathered, None) if layer.compress_ratio == 1 else gathered.chunk(2, dim=-1)
+                        compressor_input = x
             self._low_ratio_compress_torch(
-                layer, x if project_local else gathered, req_global, pos_global,
+                layer, compressor_input, req_global, pos_global,
                 projected=projected, fuse_index_store=x.is_cuda and _supports_index_k_rope_pack(),
                 fuse_rope_fq_store=True,
             )
@@ -2038,13 +2076,30 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 and kv.is_cuda and kv.dtype == torch.float32 and kv.shape[-1] == 512
                 and kv.stride(-1) == 1 and layer.compressor.norm.weight.is_contiguous()
                 and layer.compressor.norm.weight.dtype in (torch.float32, torch.bfloat16)):
-            import lightop
-            op = getattr(lightop, "dsv41_pool_pairs_norm", None)
-            if op is not None:
-                norm = layer.compressor.norm
-                normalized = op(partner_kv, kv, partner_score, score, norm.weight, norm.eps)
+            norm = layer.compressor.norm
+            weight = norm.weight
+            operands = (partner_kv, kv, partner_score, score)
+            if (
+                weight.shape == (512,) and weight.device == kv.device
+                and all(t.shape == kv.shape and t.device == kv.device
+                        and t.dtype == torch.float32 and t.stride(-1) == 1 for t in operands)
+            ):
+                pool_norm = _lightop_pool_pairs_norm()
+                if pool_norm is not None:
+                    normalized = pool_norm(*operands, weight, norm.eps)
         if normalized is None:
-            pooled = layer.compressor.pool_pairs(torch.stack([partner_kv, kv], dim=1), torch.stack([partner_score, score], dim=1))
+            pool_pairs = layer.compressor.pool_pairs
+            rows_per_pool = 4096
+            if _is_hcu and num_tokens > rows_per_pool:
+                pooled = kv.new_empty(kv.shape)
+                for start in range(0, num_tokens, rows_per_pool):
+                    rows = slice(start, start + rows_per_pool)
+                    pooled[rows] = pool_pairs(
+                        torch.stack([partner_kv[rows], kv[rows]], dim=1),
+                        torch.stack([partner_score[rows], score[rows]], dim=1),
+                    )
+            else:
+                pooled = pool_pairs(torch.stack([partner_kv, kv], dim=1), torch.stack([partner_score, score], dim=1))
         group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
         out_loc = core.c2_out_loc[:num_tokens]
         slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))

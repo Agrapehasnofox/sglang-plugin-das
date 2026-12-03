@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import os
 from typing import Optional
 
 import torch
@@ -57,6 +58,79 @@ def _w8a8_smooth_asm_supported(device: torch.device) -> bool:
     return bool(arch) and arch not in _W8A8_SMOOTH_ASM_UNSUPPORTED_ARCHS
 
 
+@functools.lru_cache(maxsize=8)
+def _is_gfx936_80cu(device: torch.device) -> bool:
+    props = torch.cuda.get_device_properties(device)
+    return (
+        props.gcnArchName.split(":", 1)[0] == "gfx936"
+        and props.multi_processor_count == 80
+    )
+
+
+def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_config):
+    if (
+        bias is not None or out_dtype != torch.bfloat16
+        or a.ndim != 2 or b.ndim != 2
+        or a.dtype != torch.int8 or b.dtype != torch.int8
+        or not a.is_cuda or b.device != a.device
+        or not a.is_contiguous()
+        or os.getenv("LIGHTOP_GEMM_W8A8_SMOOTH", "1") != "1"
+        or not os.getenv("HIPBLASLT_TENSILE_LIBPATH")
+    ):
+        return None
+
+    try:
+        from lightop import gemmopt
+        from lightop._lmslim_native.quantize import quant_ops as lightop_quant
+    except ImportError:
+        return None
+
+    if not getattr(lightop_quant, "use_lightop", False):
+        return None
+
+    m, k = a.shape
+    n = b.shape[1]
+    if (
+        (m, k, n) != (4096, 1280, 32768)
+        and (m, k, n) not in getattr(gemmopt, "_W8A8_SMOOTH_GFX936_CACHED_ALGOS", ())
+    ):
+        return None
+    if (
+        b.shape[0] != k or b.stride() != (1, k)
+        or scale_a.shape != (m, 1) or scale_b.shape != (n, 1)
+        or scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32
+        or scale_a.device != a.device or scale_b.device != a.device
+        or not scale_a.is_contiguous() or not scale_b.is_contiguous()
+        or not _is_gfx936_80cu(a.device)
+    ):
+        return None
+
+    with torch.cuda.device(a.device):
+        if (m, k, n) == (4096, 1280, 32768):
+            channelwise = getattr(lightop_quant, "hipblaslt_w8a8_channelwise_gemm", None)
+            if channelwise is not None:
+                ok, output = channelwise(
+                    a, b.t(), scale_a, scale_b, m, n, k, "NT", out_dtype
+                )
+                if ok:
+                    return output.view(m, n)
+        if m <= 16:
+            warps, nperblock, kperwarp, splitk, use_n_warps, tuned = (
+                gemmopt.w8a8_smooth_quant_config(m, n, k)
+            )
+            if tuned:
+                return gemmopt.op.gemm_w8_a8_smooth_colmajor(
+                    a, b, scale_a, scale_b, bias, out_dtype,
+                    warps, nperblock, kperwarp, splitk, use_n_warps,
+                )
+        elif not gemmopt.isNOt_exist_co_dir():
+            tuned, slide = gemmopt.w8a8_smooth_asm_config(m, n, k)
+            return gemmopt.op.gemm_w8a8_smooth_asm(
+                a, b, scale_a, scale_b, bias, out_dtype, m, n, k, tuned, slide
+            )
+        return lightop_quant.matmul_int8(a, scale_a, b, scale_b, out_dtype, best_config)
+
+
 def triton_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -65,6 +139,8 @@ def triton_scaled_mm(
     out_dtype: torch.dtype,
     bias: Optional[torch.Tensor] = None,
     best_config: Optional[list] = None,
+    *,
+    dsv41_prefill: bool = False,
 ) -> torch.Tensor:
     # w8a8 decode with small M is not covered by the smooth GEMM tuning table;
     # explicit slide values avoid excessive padding in the default heuristic.
@@ -113,6 +189,12 @@ def triton_scaled_mm(
             except Exception:
                 pass
 
+    if dsv41_prefill:
+        output = _dsv41_prefill_scaled_mm(
+            a, b, scale_a, scale_b, out_dtype, bias, best_config
+        )
+        if output is not None:
+            return output
     return quant_ops.triton_scaled_mm(
         a, b, scale_a, scale_b, out_dtype, bias, best_config
     )

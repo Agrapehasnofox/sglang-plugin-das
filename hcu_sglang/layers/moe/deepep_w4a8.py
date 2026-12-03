@@ -92,6 +92,7 @@ def _fuse_silu_mul_clamp_quant(gateup, limit, **kwargs):
 def run_masked_moe_core(layer, dispatch):
     from deepgemm import m_grouped_w4a8_gemm_nt_masked_hipc
     from lightop.activation import fuse_silu_mul_quant_ep
+    from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_masked_gate_workspace
 
     x, scales, topk_ids, topk_weights, masked_m, expected_m = dispatch
     if x.dtype != torch.int8 or scales is None or scales.dtype != torch.float32:
@@ -99,26 +100,34 @@ def run_masked_moe_core(layer, dispatch):
 
     num_experts, capacity, _ = x.shape
     expected_m = min(capacity, expected_m)
-    gateup = x.new_empty(
-        (num_experts, capacity, layer.w13_weight_scale.size(1)),
-        dtype=torch.bfloat16,
+    gemm_kwargs = (
+        {"config": {"MODE": 1162, "PERSISTENT_MULTIPLIER": 0}}
+        if getattr(layer, "_dsv41_tail_graph", False)
+        else {}
     )
-    m_grouped_w4a8_gemm_nt_masked_hipc(
-        (x, scales),
-        (layer.w13_weight, layer.w13_weight_scale),
-        gateup,
-        masked_m,
-        expected_m,
-    )
-
-    limit = layer.moe_runner_config.swiglu_limit
-    if limit is None:
-        quantized = fuse_silu_mul_quant_ep(gateup, masked_m)
-    else:
-        quantized = _fuse_silu_mul_clamp_quant(
-            gateup, limit, mask_m=masked_m, expect_m=expected_m
+    with reusable_masked_gate_workspace(layer, x) as gateup:
+        if gateup is None:
+            gateup = x.new_empty(
+                (num_experts, capacity, layer.w13_weight_scale.size(1)),
+                dtype=torch.bfloat16,
+            )
+        m_grouped_w4a8_gemm_nt_masked_hipc(
+            (x, scales),
+            (layer.w13_weight, layer.w13_weight_scale),
+            gateup,
+            masked_m,
+            expected_m,
+            **gemm_kwargs,
         )
-    del gateup
+
+        limit = layer.moe_runner_config.swiglu_limit
+        if limit is None:
+            quantized = fuse_silu_mul_quant_ep(gateup, masked_m)
+        else:
+            quantized = _fuse_silu_mul_clamp_quant(
+                gateup, limit, mask_m=masked_m, expect_m=expected_m
+            )
+        del gateup
 
     output = x.new_empty(
         (num_experts, capacity, layer.w2_weight_scale.size(1)),
@@ -130,13 +139,20 @@ def run_masked_moe_core(layer, dispatch):
         output,
         masked_m,
         expected_m,
+        **gemm_kwargs,
     )
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
 
 
 def run_contiguous_moe_core(layer, dispatch):
+    context = getattr(layer, "_dsv41_fixed_graph", None)
+    if context is not None:
+        return DeepEPNormalCombineInput(
+            context.experts(layer), dispatch.topk_ids, dispatch.topk_weights
+        )
     from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
     from lightop.activation import fuse_silu_mul_quant
+    from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_contiguous_workspace
     from hcu_sglang.layers.moe.deepep_fp8 import (
         _ep_gather_with_optional_lightop,
         _ep_scatter_with_optional_lightop,
@@ -162,35 +178,42 @@ def run_contiguous_moe_core(layer, dispatch):
             x.device, non_blocking=True
         )
 
-    grouped_x = x.new_empty((total_rows, x.shape[1]))
-    grouped_scales = scales.new_empty((total_rows, 1))
-    m_indices, output_index = _ep_scatter_with_optional_lightop(
-        x, scales, topk_ids, counts_device, grouped_x, grouped_scales, total_rows,
-        counts_are_aligned=True,
-    )
-    gateup = x.new_empty(
-        (total_rows, layer.w13_weight_scale.size(1)), dtype=torch.bfloat16
-    )
-    m_grouped_w4a8_gemm_nt_contiguous_hipc(
-        (grouped_x, grouped_scales),
-        (layer.w13_weight, layer.w13_weight_scale),
-        gateup,
-        m_indices,
-    )
-    del grouped_x, grouped_scales
+    gate_width = layer.w13_weight_scale.size(1)
+    with reusable_contiguous_workspace(
+        x, scales, total_rows, gate_width, layer.w2_weight_scale.size(1)
+    ) as workspace:
+        if workspace is None:
+            grouped_x = x.new_empty((total_rows, x.shape[1]))
+            grouped_scales = scales.new_empty((total_rows, 1))
+        else:
+            grouped_x, grouped_scales, gateup, down = workspace
+        m_indices, output_index = _ep_scatter_with_optional_lightop(
+            x, scales, topk_ids, counts_device, grouped_x, grouped_scales, total_rows,
+            counts_are_aligned=True,
+        )
+        if workspace is None:
+            gateup = x.new_empty((total_rows, gate_width), dtype=torch.bfloat16)
+        m_grouped_w4a8_gemm_nt_contiguous_hipc(
+            (grouped_x, grouped_scales),
+            (layer.w13_weight, layer.w13_weight_scale),
+            gateup,
+            m_indices,
+        )
+        del grouped_x, grouped_scales
 
-    limit = layer.moe_runner_config.swiglu_limit
-    quantized = (
-        fuse_silu_mul_quant(gateup)
-        if limit is None
-        else _fuse_silu_mul_clamp_quant(gateup, limit)
-    )
-    del gateup
+        limit = layer.moe_runner_config.swiglu_limit
+        quantized = (
+            fuse_silu_mul_quant(gateup)
+            if limit is None
+            else _fuse_silu_mul_clamp_quant(gateup, limit)
+        )
+        del gateup
 
-    down = x.new_empty((total_rows, x.shape[1]), dtype=torch.bfloat16)
-    m_grouped_w4a8_gemm_nt_contiguous_hipc(
-        quantized, (layer.w2_weight, layer.w2_weight_scale), down, m_indices
-    )
-    result = x.new_empty(x.shape, dtype=torch.bfloat16)
-    _ep_gather_with_optional_lightop(down, topk_ids, topk_weights, output_index, result)
+        if workspace is None:
+            down = x.new_empty((total_rows, x.shape[1]), dtype=torch.bfloat16)
+        m_grouped_w4a8_gemm_nt_contiguous_hipc(
+            quantized, (layer.w2_weight, layer.w2_weight_scale), down, m_indices
+        )
+        result = x.new_empty(x.shape, dtype=torch.bfloat16)
+        _ep_gather_with_optional_lightop(down, topk_ids, topk_weights, output_index, result)
     return DeepEPNormalCombineInput(result, topk_ids, topk_weights)

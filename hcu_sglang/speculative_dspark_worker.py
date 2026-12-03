@@ -1847,6 +1847,29 @@ class _WorkerMethods:
     def _forward_prefill(
         self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
+        target = self.model_runner.model
+        if (
+            self._is_pd_prefill
+            and self._draft_is_moe
+            and self.ps.pp_size == 1
+            and getattr(getattr(target, "config", None), "model_type", None) == "deepseek_v41"
+            and pp_proxy_tensors is None
+            and batch.forward_mode.is_extend_without_speculative()
+            and torch.device(self.device) == torch.device(self._kv_injector.model_runner.device)
+        ):
+            model = target.model
+            previous = getattr(model, "_dspark_aux_workspace_scope", None)
+            with ExitStack() as scope:
+                model._dspark_aux_workspace_scope = scope
+                try:
+                    return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+                finally:
+                    model._dspark_aux_workspace_scope = previous
+        return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+
+    def _forward_prefill_impl(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
+    ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
             return self._forward_idle_prefill(
                 batch=batch,
@@ -2534,4 +2557,8 @@ def register_hooks():
     for name, decorators in [('weight_update_runners', []), ('__init__', []), ('_init_lifecycle_only_prefill', []), ('_attach_shared_modules', []), ('_init_pp_context_feature_indices', []), ('carries_confidence', ['property']), ('is_lifecycle_only_pp_prefill_rank', ['property']), ('_draft_model_runners', []), ('spec_v2_attn_backends', ['property']), ('_draft_context', ['contextmanager']), ('alloc_memory_pool', []), ('init_attention_backends', []), ('init_cuda_graphs', []), ('_refresh_partial_projection', []), ('update_weights_from_disk', []), ('update_weights_from_ipc', []), ('set_dspark_forced_budget_frac', []), ('dump_info_records', []), ('clear_info_records', []), ('block_accept_estimate_log_suffix', []), ('note_request_finished', []), ('set_pp_proxy_tensors_for_next_forward', []), ('forward_batch_generation', []), ('_forward_lifecycle_only_prefill', []), ('_forward_prefill', []), ('_forward_idle_prefill', []), ('inject_pd_hidden_chunk', []), ('_decode_idle_result', []), ('_forward_decode', []), ('get_confidence_budget_prepare', [])]:
         raw = vars(_WorkerMethods)[name]
         setattr(W.DSparkWorkerV2, name, _bind(raw, W, W.DSparkWorkerV2, name, decorators))
+    raw = _WorkerMethods._forward_prefill_impl
+    W.DSparkWorkerV2._forward_prefill_impl = _bind(
+        raw, W, W.DSparkWorkerV2, "_forward_prefill_impl", []
+    )
     _REGISTERED = True
