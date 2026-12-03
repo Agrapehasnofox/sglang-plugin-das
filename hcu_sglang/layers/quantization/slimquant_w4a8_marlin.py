@@ -1162,6 +1162,18 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
             scale_name = prefix + "_weight_scale"
             scale = self._channel_scale(getattr(layer, scale_name).data)
             setattr(layer, scale_name, torch.nn.Parameter(scale, requires_grad=False))
+        self.configure_deepep_dispatcher(layer, dispatcher=dispatcher)
+        logger.info_once(
+            "HCU W4A8 reference DeepEP enabled: normal=INT8, low_latency=INT8; "
+            f"contiguous_hipc={_use_w4a8_contiguous_hipc}, masked_hipc={_use_w4a8_masked_hipc}"
+        )
+
+    @staticmethod
+    def configure_deepep_dispatcher(layer, dispatcher=None):
+        if dispatcher is None:
+            from hcu_sglang.layers.moe.deepep_w4a8 import _hcu_deepep_dispatcher
+
+            dispatcher = _hcu_deepep_dispatcher(layer)
         layer.dispatcher.set_quant_config(
             {
                 **(dispatcher.quant_config or {}),
@@ -1171,10 +1183,6 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
                 "hcu_w4a8_int8_dispatch": True,
                 "hcu_w4a8_deepep_ll_producer_event": True,
             }
-        )
-        logger.info_once(
-            "HCU W4A8 reference DeepEP enabled: normal=INT8, low_latency=INT8; "
-            f"contiguous_hipc={_use_w4a8_contiguous_hipc}, masked_hipc={_use_w4a8_masked_hipc}"
         )
 
     def apply(self, layer, dispatch_output):
