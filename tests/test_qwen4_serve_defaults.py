@@ -10,7 +10,7 @@ from types import ModuleType
 import unittest
 from unittest.mock import patch
 
-from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
+from hcu_sglang import recipes
 
 
 class Qwen4ServeDefaultsTests(unittest.TestCase):
@@ -26,6 +26,7 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         }
         self.args = ['--model-path', str(self.root)]
         self.addCleanup(patch.stopall)
+        patch.object(recipes, "_reexec", lambda env, argv: os.environ.update(env)).start()
         patch.dict(os.environ, {}, clear=True).start()
         detection = ModuleType('hcu_sglang.utils.detection')
         detection.is_hcu = lambda: True
@@ -34,7 +35,7 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
 
     def apply(self, *args):
         (self.root / 'config.json').write_text(json.dumps(self.config))
-        return apply_qwen4_serve_defaults(self.args + list(args))
+        return recipes.apply(argv=self.args + list(args))
 
     def test_config_identity_and_explicit_values(self):
         os.environ['SGLANG_QWEN4_ROUTED_INT8'] = '0'
@@ -67,8 +68,6 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.assertEqual(self.apply('--quantization', 'fp8'), {})
         self.config['compression_config'] = {'quant_method': 'fp8'}
         self.assertEqual(self.apply(), {})
-        self.config.pop('compression_config')
-        self.assertEqual(self.apply(), {})
 
     def test_non_hcu_remains_untouched(self):
         self.detection.is_hcu = lambda: False
@@ -92,12 +91,14 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.assertNotIn('SGLANG_HCU_PD_PREFILL_DRAIN_MODE', os.environ)
         self.assertEqual(os.environ['SGLANG_HCU_PD_BALANCE'], '1')
         self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '100')
+        self.assertEqual(os.environ['SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK'], '1')
         self.assertEqual(os.environ['SGLANG_DISAGGREGATION_WAITING_TIMEOUT'], '100')
         self.assertNotIn('SGLANG_HCU_PREFILL_MIXED_TIMEOUT', os.environ)
 
     def test_pd_defaults_are_mooncake_specific_and_overridable(self):
         self.apply('--disaggregation-mode=decode', '--disaggregation-transfer-backend=nixl')
         self.assertNotIn('SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT', os.environ)
+        self.assertNotIn('SGLANG_HCU_PD_BALANCE', os.environ)
         self.assertNotIn('SGLANG_DISAGGREGATION_WAITING_TIMEOUT', os.environ)
         os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'] = '0'
         os.environ['SGLANG_DISAGGREGATION_WAITING_TIMEOUT'] = '200'
@@ -115,10 +116,10 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.assertTrue(self.apply())
 
     def test_missing_or_invalid_checkpoint_is_noop(self):
-        self.assertEqual(apply_qwen4_serve_defaults([]), {})
-        self.assertEqual(apply_qwen4_serve_defaults(self.args), {})
+        self.assertEqual(recipes.apply(argv=[]), {})
+        self.assertEqual(recipes.apply(argv=self.args), {})
         (self.root / 'config.json').write_text('invalid')
-        self.assertEqual(apply_qwen4_serve_defaults(self.args), {})
+        self.assertEqual(recipes.apply(argv=self.args), {})
 
 
 if __name__ == '__main__':

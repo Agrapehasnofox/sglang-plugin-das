@@ -11,9 +11,12 @@ def register() -> None:
 
     hook_guard.install()
 
-    from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
+    from hcu_sglang.recipes import RecipeError, apply as apply_launch_recipes
 
-    apply_qwen4_serve_defaults()
+    try:
+        apply_launch_recipes()
+    except RecipeError as exc:
+        raise SystemExit(str(exc)) from None
 
     from hcu_sglang.compat.aiter import install_aiter_compat
 

@@ -1,0 +1,35 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qwen3.8-Flash-Next Channel INT8 W8A8, 4x BW1100.
+---
+version: 1
+name: qwen38-flash-next-channel-int8
+
+match:
+  model_type: qwen4_exp
+  dtype: bfloat16
+  family: channel_int8
+
+auto:
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:
+    when: {moe_a2a_backend: deepep}
+    value: "256"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "600"
+
+env:
+  SGLANG_USE_LIGHTOP: "1"
+  SGLANG_USE_FUSED_TOPK_SOFTMAX: "1"
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
+  SGLANG_USE_AITER_AR: "1"
+  # channel-INT8 checkpoints need the pair32 GEMM path selected explicitly
+  W8A8_SUPPORT_METHODS: "3"
+
+require:
+  # W8A8_SUPPORT_METHODS selects the INT8 GEMM path; pairing it with an FP8 MoE
+  # selector means the operator pointed at the wrong weights. Only an explicit
+  # truthy value conflicts -- unset means "use the INT8 path", which is correct.
+  - env_not: {SGLANG_USE_FP8_W8A8_MOE: ["1", "true", "True", "TRUE"]}
