@@ -1,0 +1,32 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Qwen3.8-Flash-Next Channel FP8, 4x BW1100 (96 GB).
+#
+# Precedence: explicit env > HCU_CONFIG yaml > auto > this file's `env`.
+# Identity is matched on config.json content, never on the directory name.
+---
+version: 1
+name: qwen38-flash-next-channel-fp8
+
+match:
+  model_type: qwen4_exp
+  dtype: bfloat16
+  family: channel_fp8
+
+# Settings that only make sense for some launches. Evaluated after the file
+# defaults, so a rule here overrides `env` when its `when` holds.
+auto:
+  SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:
+    when: {moe_a2a_backend: deepep}
+    value: "256"
+  SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:
+    when: {disaggregation_mode: [prefill, decode]}
+    value: "600"
+
+env:
+  SGLANG_USE_LIGHTOP: "1"
+  SGLANG_USE_FUSED_TOPK_SOFTMAX: "1"
+  SGLANG_USE_CAUSAL_CONV1D: "1"
+  SGLANG_USE_AITER_LINEAR_ATTN: "1"
+  SGLANG_USE_AITER_AR: "1"
