@@ -31,6 +31,10 @@ def select_rows(original, indexer, q, keys, starts, ends, positions, lengths, *,
 
 def around_select_prefill_tokens(original, indexer, q, compressed_keys, row_starts,
                                  row_ends, query_positions, sequence_lengths_for_rows):
+    from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs, select_prefill
+    if isinstance(compressed_keys, PagedPrefillInputs):
+        return select_prefill(original, indexer, q, compressed_keys, query_positions,
+                              sequence_lengths_for_rows)
     from sglang.srt.environ import envs
     threshold = envs.SGLANG_HCU_QSA_PREFILL_TP_ROWS.get()
     if threshold == 0:

@@ -393,6 +393,7 @@ class DecodeRequest:
     req: Req
     kv_receiver: CommonKVReceiver
     waiting_for_input: bool = False
+    rank_query_start_time: float = field(default_factory=time.monotonic)
     metadata_buffer_index: int = -1
     is_rebootstrap: bool = False
     host_staged: bool = False
@@ -1543,6 +1544,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _resolve_pending_reqs(self) -> None:
         """Batch-resolve prefill_dp_ranks for pending requests and initialize receivers."""
+        now = time.monotonic()
+        timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+        pending_reqs = []
+        for decode_req in self.pending_reqs:
+            receiver = decode_req.kv_receiver
+            if receiver is None or receiver.conclude_state == KVPoll.Failed:
+                continue
+            if now - decode_req.rank_query_start_time >= timeout:
+                error_message = (
+                    f"Timed out resolving prefill DP rank after {timeout}s: "
+                    f"rid={decode_req.req.rid}, "
+                    f"bootstrap_room={decode_req.req.bootstrap_room}, "
+                    f"bootstrap_addr={_bootstrap_addr(decode_req.req)}"
+                )
+                receiver.kv_mgr.record_failure(
+                    decode_req.req.bootstrap_room, error_message
+                )
+                receiver.kv_mgr.update_status(
+                    decode_req.req.bootstrap_room, KVPoll.Failed
+                )
+                receiver.conclude_state = KVPoll.Failed
+                receiver.ensure_abort_notified()
+                logger.error(error_message)
+            else:
+                pending_reqs.append(decode_req)
+        self.pending_reqs = pending_reqs
         if not self.pending_reqs:
             self._cancel_prefill_dp_rank_queries()
             return
@@ -4494,6 +4521,7 @@ _METHODS["DecodePreallocQueue.drop_by_rids"] = DecodePreallocQueue.drop_by_rids
 _METHODS["DecodePreallocQueue.abort_matching"] = DecodePreallocQueue.abort_matching
 _METHODS["DecodePreallocQueue._match_prefix_and_lock"] = DecodePreallocQueue._match_prefix_and_lock
 _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"] = DecodePreallocQueue._create_receiver_and_enqueue
+_METHODS["DecodePreallocQueue._resolve_pending_reqs"] = DecodePreallocQueue._resolve_pending_reqs
 _METHODS["DecodePreallocQueue.pop_preallocated"] = DecodePreallocQueue.pop_preallocated
 _METHODS["DecodePreallocQueue._send_kv_metadata"] = DecodePreallocQueue._send_kv_metadata
 _METHODS["DecodePreallocQueue._pre_alloc"] = DecodePreallocQueue._pre_alloc
@@ -4522,6 +4550,11 @@ _METHODS["SchedulerDisaggregationDecodeMixin.process_decode_queue"] = SchedulerD
 SchedulerDisaggregationDecodeMixin = _NATIVE.SchedulerDisaggregationDecodeMixin
 
 
+def around_init_receiver(original, queue, decode_req, prefill_dp_rank):
+    decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
+    return original(queue, decode_req, prefill_dp_rank)
+
+
 def register_hooks():
     if not is_hcu():
         return
@@ -4535,6 +4568,7 @@ def register_hooks():
         HookType.AFTER,
     )
     decode_hicache.register_hooks()
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_receiver", around_init_receiver, HookType.AROUND)
     scheduler.register_hooks()
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeRequest", _REPLACEMENTS["DecodeRequest"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeReqToTokenPool.__init__", _METHODS["DecodeReqToTokenPool.__init__"], HookType.REPLACE)
@@ -4543,6 +4577,7 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager", _METHODS["DecodePreallocQueue._init_kv_manager"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._match_prefix_and_lock", _METHODS["DecodePreallocQueue._match_prefix_and_lock"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._create_receiver_and_enqueue", _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._resolve_pending_reqs", _METHODS["DecodePreallocQueue._resolve_pending_reqs"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.pop_preallocated", _METHODS["DecodePreallocQueue.pop_preallocated"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._send_kv_metadata", _METHODS["DecodePreallocQueue._send_kv_metadata"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._pre_alloc", _METHODS["DecodePreallocQueue._pre_alloc"], HookType.REPLACE)

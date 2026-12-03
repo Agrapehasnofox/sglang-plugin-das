@@ -43,6 +43,7 @@ class PrefillPlan(msgspec.Struct, frozen=True):
 
 class IndexerMetadata(M.QSAIndexerMetadata):
     hcu_prefill: object = None
+    hcu_paged_selection: object = None
 
 
 def after_metadata(result, backend, forward_batch):
@@ -57,12 +58,19 @@ def after_metadata(result, backend, forward_batch):
     meta = result.indexer_metadata
     ratio = meta.compress_ratio
     lengths = tuple(int(n) for n in forward_batch.seq_lens_cpu)
-    parts = [meta.token_slot_table[i, :length // ratio * ratio:ratio].long() // ratio
-             for i, length in enumerate(lengths) if length >= ratio]
-    locs = torch.cat(parts) if parts else meta.token_slot_table.new_empty((0,), dtype=torch.long)
     positions = forward_batch.positions
     if positions.ndim == 2:
         positions = positions[0]
+    from hcu_sglang.models.qwen import qsa_select
+    paged = qsa_select.prefill_plan(meta, result, positions, lengths)
+    if paged is not None:
+        fields = msgspec.structs.asdict(meta)
+        fields['prefill_sequence_lengths_cpu'] = lengths
+        fields['hcu_paged_selection'] = paged
+        return msgspec.structs.replace(result, indexer_metadata=IndexerMetadata(**fields))
+    parts = [meta.token_slot_table[i, :length // ratio * ratio:ratio].long() // ratio
+             for i, length in enumerate(lengths) if length >= ratio]
+    locs = torch.cat(parts) if parts else meta.token_slot_table.new_empty((0,), dtype=torch.long)
     starts, ends, _ = M.build_qsa_row_ranges(meta.sequence_lengths,
         positions[:meta.token_to_batch_idx.numel()], meta.token_to_batch_idx, ratio)
     fields = msgspec.structs.asdict(meta)
@@ -72,6 +80,12 @@ def after_metadata(result, backend, forward_batch):
 
 
 def around_prefill_inputs(original, meta, layer_id, positions, query_sequence_ids=None):
+    paged = getattr(meta, 'hcu_paged_selection', None)
+    if paged is not None and query_sequence_ids is None:
+        from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs
+
+        inputs = PagedPrefillInputs(paged, meta, layer_id, positions, original)
+        return inputs, None, None, paged.sequence_lengths
     plan = getattr(meta, "hcu_prefill", None)
     if plan is None or query_sequence_ids is not None:
         return original(meta, layer_id, positions, query_sequence_ids)

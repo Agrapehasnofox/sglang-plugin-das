@@ -72,10 +72,26 @@ def _overlay_enabled() -> bool:
     return get_bool_env_var("SGLANG_HCU_JIT_OVERLAY", default="false")
 
 
+def around_fast_topk_jit(original: Callable[..., Any], *args, **kwargs):
+    files = kwargs.get("cuda_files")
+    if is_hcu() and files is not None and "elementwise/fast_topk.cuh" in files:
+        kwargs["cuda_files"] = [
+            str(_OVERLAY_ROOT / "csrc" / value)
+            if value == "elementwise/fast_topk.cuh" else value
+            for value in files
+        ]
+    return original(*args, **kwargs)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     if not _overlay_enabled():
+        HookRegistry.register(
+            "sglang.kernels.jit.utils.compile.loader.load_jit",
+            around_fast_topk_jit,
+            HookType.AROUND,
+        )
         return
     prefer_overlay_headers()
     HookRegistry.register(

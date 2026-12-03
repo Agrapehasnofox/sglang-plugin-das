@@ -16,6 +16,17 @@ _FP8_DTYPES = tuple(getattr(torch, name) for name in (
 ) if hasattr(torch, name))
 
 
+def graph_safe_scratch(backend, meta, capacity, num_kv_heads, head_dim, dtype, device):
+    packed_k, packed_v = backend._get_fa2_scratch(
+        capacity, num_kv_heads, head_dim, dtype, device
+    )
+    if meta.is_cuda_graph:
+        if not hasattr(backend, "_hcu_fa2_graph_scratch"):
+            backend._hcu_fa2_graph_scratch = {}
+        backend._hcu_fa2_graph_scratch[(packed_k.data_ptr(), packed_v.data_ptr())] = (packed_k, packed_v)
+    return packed_k, packed_v
+
+
 def around_paged_attention(original, backend, q, layer, forward_batch, topk_indices):
     if not q.is_cuda:
         return original(backend, q, layer, forward_batch, topk_indices)
@@ -32,6 +43,9 @@ def around_paged_attention(original, backend, q, layer, forward_batch, topk_indi
         output = native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta)
         if output is not None:
             return output.flatten(1)
+        if envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
+            indices = compact_indices(indices, meta.sequence_lengths)
+            topk_indices = indices
     if k.ndim != 4 or v.ndim != 4:
         return original(backend, q, layer, forward_batch, topk_indices)
     if k.shape != v.shape:
@@ -48,7 +62,7 @@ def around_paged_attention(original, backend, q, layer, forward_batch, topk_indi
         cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
     N.qwen_sparse_fa2_cu_seqlens_triton(meta.sequence_lengths, indices, counts, cu_k, batch, topk)
     capacity = backend._cuda_graph_max_tokens * topk if meta.is_cuda_graph else batch * topk
-    packed_k, packed_v = backend._get_fa2_scratch(capacity, k.shape[1], k.shape[3], q.dtype, k.device)
+    packed_k, packed_v = graph_safe_scratch(backend, meta, capacity, k.shape[1], k.shape[3], q.dtype, k.device)
     requests = meta.row_req_pool_indices if meta.row_req_pool_indices is not None else forward_batch.req_pool_indices
     qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         k, v, backend.req_to_token_pool.req_to_token, requests, indices,
@@ -59,6 +73,32 @@ def around_paged_attention(original, backend, q, layer, forward_batch, topk_indi
     relative = relative.masked_fill(relative >= counts[:, None], -1).contiguous()
     output = N.sparse_gqa_packed_decode_triton(q.contiguous(), packed_k, packed_v, relative, cu_q, cu_k, counts, layer.scaling)
     return output.reshape(q.shape[0], -1)
+
+
+@triton.jit
+def _compact_indices_kernel(source, lengths, output, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    values = tl.load(source + row * WIDTH + cols, cols < WIDTH, other=-1)
+    valid = (values >= 0) & (values < tl.load(lengths + row))
+    ranks = tl.cumsum(valid.to(tl.int32))
+    total = tl.sum(valid.to(tl.int32), 0)
+    tl.store(output + row * WIDTH + tl.maximum(ranks - 1, 0), values, valid)
+    tl.store(output + row * WIDTH + cols, -1, (cols >= total) & (cols < WIDTH))
+
+
+def compact_indices(indices, sequence_lengths):
+    if indices.is_cuda and indices.shape[0]:
+        result = torch.empty_like(indices, memory_format=torch.contiguous_format)
+        width = indices.shape[1]
+        _compact_indices_kernel[(indices.shape[0],)](
+            indices.contiguous(), sequence_lengths.contiguous(), result, width,
+            triton.next_power_of_2(width), num_warps=8,
+        )
+        return result
+    valid = (indices >= 0) & (indices < sequence_lengths[:, None])
+    order = (~valid).to(torch.int32).argsort(dim=-1, stable=True)
+    return indices.masked_fill(~valid, -1).gather(-1, order)
 
 
 def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):

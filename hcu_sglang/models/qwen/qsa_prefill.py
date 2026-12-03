@@ -151,6 +151,11 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
         output = native_paged_prefill(backend, layer, q, indices, meta, plan)
         if output is not None:
             return backend._pad_extend_output(output, num_rows)
+    if getattr(meta.indexer_metadata, 'hcu_paged_selection', None) is not None:
+        from hcu_sglang.models.qwen.qsa_kv import compact_indices
+
+        indices = compact_indices(indices, meta.sequence_lengths.index_select(
+            0, meta.token_to_batch_idx.long()))
     if native:
         from flash_attn.flash_attn_interface import sparse_gqa_attn_func
         if all(length == extend for length, extend in zip(plan.lengths, plan.extend_lengths)):
