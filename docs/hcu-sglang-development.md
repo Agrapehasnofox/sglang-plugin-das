@@ -39,9 +39,16 @@
 - [2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移](#2026-12-01-glm-53-ct-w4a8-0522-回移)
 - [2026-12-02 Qwen3.8 6P1D 调度与排空](#2026-12-02-qwen38-6p1d-调度与排空)
 - [2026-12-03 Qwen3.8 YAML 启动配方](#2026-12-03-qwen38-yaml-启动配方)
+- [2026-12-03 CT W4A8 masked HiPC 返回值兼容](#2026-12-03-ct-w4a8-masked-hipc-返回值兼容)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-03 CT W4A8 masked HiPC 返回值兼容
+
+CT W4A8 的 masked HiPC custom op 调用 DeepGEMM 写入预分配输出，再返回该输出 Tensor。回移 `2a074840efb14cb23762e8b2aee90429c906df0f` 中 `hcu_sglang/layers/moe/ct_w4a8.py` 的返回值修复，兼容 vendor 返回 `None` 或 launch metadata。
+
+本地验证执行 L0 结构门禁、Python 语法检查和 PR 合规检查。实机请求与图重放未执行。
 
 ## 2026-12-03 Qwen3.8 YAML 启动配方
 
