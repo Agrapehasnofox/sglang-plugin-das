@@ -51,28 +51,34 @@ def test_mhc_entry_physical_rows():
     assert not core._can_defer_mhc_repeat_cp_split(x, batch, 4, 8, 0)
 
 
-def test_mhc_bf16x3_threshold():
+@pytest.mark.parametrize("rows", [128, 4095, 4096])
+def test_mhc_bf16x3_threshold(rows):
     import lightop
     from lightop import split_bf16_hc_weight, split_tf32_hc_weight
     from hcu_sglang.models.deepseek.current_v4.execution import mhc
+    from hcu_sglang.utils.detection import get_gcn_arch
     from sglang.srt.environ import envs
 
     torch.manual_seed(727)
-    x = torch.randn(128, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    supports_bf16x3 = rows >= 4096 or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
     fn = torch.randn(24, 20480, device="cuda") * 0.003
     hc = SimpleNamespace(
         fn=fn, scale=torch.ones(3, device="cuda"), base=torch.zeros(24, device="cuda"),
-        cfg=SimpleNamespace(sinkhorn_iters=20, rms_eps=1e-6, eps=1e-6, mult=4),
+        cfg=SimpleNamespace(sinkhorn_iters=20, rms_eps=1e-6, eps=1e-6, mult=4, cp_prefill=False),
         tf32_parts=split_tf32_hc_weight(fn), bf16_parts=split_bf16_hc_weight(fn),
     )
     platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_blackwell=False)
     with patch.object(mhc, "get_platform", return_value=platform), patch.object(mhc, "_use_hcu_hc_mix_stats", True):
         with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(128), patch.object(
             lightop, "hc_mix_stats_sinkhorn_bf16x3", wraps=lightop.hc_mix_stats_sinkhorn_bf16x3
-        ) as bf16x3:
+        ) as bf16x3, patch.object(
+            lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm
+        ) as tf32:
             fast = mhc.mix_stats(hc, x)
-            bf16x3.assert_called_once()
-        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(129), patch.object(
+            assert bf16x3.call_count == int(supports_bf16x3)
+            assert tf32.call_count == int(not supports_bf16x3)
+        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows + 1), patch.object(
             lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm
         ) as tf32:
             baseline = mhc.mix_stats(hc, x)
