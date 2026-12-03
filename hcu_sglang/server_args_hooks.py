@@ -342,6 +342,25 @@ def _attention_resolution(server_args, previous):
     return enforce_hcu_mla_page_size(result, server_args)
 
 
+def _load_balance_resolution(server_args, previous):
+    from sglang.srt.environ import envs
+
+    cfg = _resolving_view(server_args)
+    if (
+        envs.SGLANG_HCU_PD_BALANCE.get()
+        and cfg.disaggregation_mode in ("prefill", "decode")
+        and cfg.load_balance_method == "auto"
+    ):
+        _declare_values(
+            server_args,
+            "hcu_sglang:pd_balance",
+            load_balance_method=(
+                "round_robin" if cfg.disaggregation_mode == "prefill" else "total_requests"
+            ),
+        )
+    return previous(server_args)
+
+
 def _moe_resolution(server_args, previous):
     result = previous(server_args)
     return handle_a2a_moe(result, server_args)
@@ -354,6 +373,7 @@ def register() -> None:
     from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
     from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
     from sglang.srt.arg_groups.overrides import register_post_process
+    from hcu_sglang.disagg.decode_routing import register_hooks as register_decode_routing
     from hcu_sglang.disagg.glm53_dcp import around_dsa_dcp_overrides
 
     for target, hook, kind in (
@@ -372,6 +392,7 @@ def register() -> None:
     HookRegistry.register(
         "sglang.srt.arg_groups.mega_moe_hook.check_mega_moe_compat",
         around_check_mega_moe_compat, HookType.AROUND)
+    register_decode_routing()
     if not _RESOLUTION_REGISTERED:
         from hcu_sglang.disagg.glm53_decode_radix import resolve_pd_disaggregation
         from hcu_sglang.mem_cache.gdn_ssm_replay import validate_resolution
@@ -381,6 +402,7 @@ def register() -> None:
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_load_balance_method", _load_balance_resolution),
             ("handle_other_validations", validate_resolution),
         ):
             register_resolution_hook(name)(wrapper)

@@ -70,6 +70,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_QSA_PREFILL_TP_ROWS": (EnvInt, 0),
     "SGLANG_HCU_QSA_FUSED_SELECT": (EnvBool, False),
     "SGLANG_HCU_PD_PREFILL_DRAIN_MODE": (EnvStr, "off"),
+    "SGLANG_HCU_PD_BALANCE": (EnvBool, False),
+    "SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT": (EnvInt, 0),
     "SGLANG_HCU_PREFILL_MIXED_TIMEOUT": (EnvBool, False),
     "SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU": (EnvBool, False),
     "SGLANG_ENABLE_DP_GATHER_INT8": (EnvBool, False),
