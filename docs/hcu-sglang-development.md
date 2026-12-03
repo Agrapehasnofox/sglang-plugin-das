@@ -40,6 +40,7 @@
 - [2026-12-02 Qwen3.8 6P1D 调度与排空](#2026-12-02-qwen38-6p1d-调度与排空)
 - [2026-12-03 Qwen3.8 YAML 启动配方](#2026-12-03-qwen38-yaml-启动配方)
 - [2026-12-03 CT W4A8 masked HiPC 返回值兼容](#2026-12-03-ct-w4a8-masked-hipc-返回值兼容)
+- [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -49,6 +50,17 @@
 CT W4A8 的 masked HiPC custom op 调用 DeepGEMM 写入预分配输出，再返回该输出 Tensor。回移 `2a074840efb14cb23762e8b2aee90429c906df0f` 中 `hcu_sglang/layers/moe/ct_w4a8.py` 的返回值修复，兼容 vendor 返回 `None` 或 launch metadata。
 
 本地验证执行 L0 结构门禁、Python 语法检查和 PR 合规检查。实机请求与图重放未执行。
+## 2026-12-03 Qwen GDN LoRA 0.5.22 回移
+
+宿主基线为 SGLang v0.5.22 `baa9befa3815`，Plugin 基线为 `7bc6d7a7a11d`。本次迁移来源为飞书部署文档中的 `qwen35-gdn-lora-backport.patch`，SHA256 为 `542c2ae76eca3411b5d2662715a7ed6e57a16a475b4b825dc8c5b026e0c7fb35`。
+
+Qwen 模型插件注册时为 LoRA 加载接入分组 `in_proj_qkv` 与 `in_proj_z` 的四切片布局，以及 `in_proj_b` 与 `in_proj_a` 的双切片布局。已有的分离 Q/K/V/Z 和预融合 QKVZ 继续由 SGLang 处理。`in_proj_ba` 复用框架的 LoRA 缓冲区及其 attention TP 分片规则。识别到安装包已经带有飞书补丁的 `_normalize_in_proj_ba` 时，保留安装包的归一化，避免重复展开 LoRA A。
+
+从干净的 0.5.22 环境启用插件即可使用上述权重布局。读取 PEFT 配置时，插件把 `checkpoint-295` 的 `^(model\.language_model(?=\.).*\.(a|b|c))$` 形式展开为模块列表，保留原始配置。启动推导、显式目标子集检查和热加载容量检查共用展开后的列表。原有列表和 `all-linear`、`all` 仍由 SGLang 处理。可在 `--lora-paths` 使用原始 `checkpoint-295` 目录。`--lora-target-modules` 接受空格分隔的模块名，新增可选项为 `in_proj_qkvz`、`in_proj_ba` 与 `out_proj`。
+
+在 BW47 的 SGLang 0.5.22 环境使用独立 Python 进程运行 `tests/runtime/qwen_gdn_lora_cpu.py`。原始权重回移的三项用例在插件和飞书附件上均通过，覆盖 A/B 张量、模块识别和 attention TP 缓冲区。后续补充磁盘和字典配置、12 项展开、目标子集与热加载容量检查、错误输入和参数解析用例。
+
+合入候选基于 `release/sglang_v0.5.22` 的 `823310c13986`。该基线上的 L0、导览快照及 6 项 LoRA 定向测试通过。BW47 容器上的 269 项单测在候选和基线均有 3 个失败、5 个错误、17 项跳过，失败项一致。以 SGLang 0.5.22、HCU Adapter `99df3d`、gfx936 TP2 和 Triton LoRA 复验 Qwen3.6-27B Channel INT8 的 eager 首 token 前向。两个适配器共用同一份合成权重，两张卡均将 `in_proj_qkvz` 与 `in_proj_ba` 加载到 LoRA 缓冲区。三条提示词共完成 27 个请求，每条在 16–17 个相同 token ID 上比较 logprobs，列表版与正则版最大绝对差均为 0，相对基座的最大绝对差为 0.328–0.638。本次使用合成 GDN 权重，真实 `checkpoint-295`、Graph 和 MTP 尚未验收。
 
 ## 2026-12-03 Qwen3.8 YAML 启动配方
 
