@@ -5245,7 +5245,10 @@ DeepEP transport, broad model accuracy and performance are unvalidated here.
 ## HCU SageAttention 公共后端
 
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
-变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
+变长调用使用 `sageattn_varlen`。调用方显式标记尾部补位且原始边界符合约定时，
+只将有效 Q/K/V 和相应边界传入算子，避免补位 K 影响量化均值，再把输出尾段补零。
+普通多文档保留所有有效段。月英 gfx92a BF16 算子验证中，仅改变 63 行补位 K 后，
+513 行有效输出逐元素一致。此结果仅覆盖算子级验证。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
 
 ## GLM DSA HiSparse 的 Mooncake 目的缓冲区选择
