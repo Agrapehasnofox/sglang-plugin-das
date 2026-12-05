@@ -231,3 +231,6 @@ def register_hooks() -> None:
     from hcu_sglang.mem_cache.hcu_v4_integration import register_hooks as register_current
 
     register_current()
+    from hcu_sglang.mem_cache.dsv41_direct_linker import register_hooks as register_linker
+
+    register_linker()

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
+
+from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
 from sglang.srt.models.deepseek_v4 import (
     Aligner,
     Backend,
@@ -112,7 +114,7 @@ from sglang.srt.models.deepseek_v4 import (
     wo_a_fp8_gemm_enabled,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model as NativeDeepseekV4Model, DeepseekV4ForCausalLM as NativeDeepseekV4ForCausalLM
-from hcu_sglang.models.deepseek.current_v4.attention import MqaAttentionBase, MQALayer
+from hcu_sglang.models.deepseek.current_v4.attention import MQALayer
 from hcu_sglang.models.deepseek.current_v4.execution import mhc, hip as _hip, lazy_boundary as hc_boundary
 from hcu_sglang.models.deepseek.current_v4.execution.platform_stage import NonCudaDecoderMixin, forward_layer_fused_boundary
 from hcu_sglang.models.deepseek.current_v4.execution.replay_tail import DecoderReplayTail
@@ -150,31 +152,22 @@ def _can_defer_mhc_repeat_cp_split(
     cp_size: int,
     cp_rank: int,
 ) -> bool:
-    """Require an unpadded, equal-sized legacy RR split without device reads."""
+    """Check physical RR row consistency, including padded and ragged batches.
+
+    Hidden width, HC/CP sizes and equal per-rank lengths do not constrain the
+    fused copy. Layout/mode selection stays at the caller; other layouts must
+    retain their own sharding implementation.
+    """
     if (
         hidden_states.ndim != 2
-        or hidden_states.shape[1] == 0
         or hc_mult <= 0
-        or cp_size <= 1
+        or cp_size <= 0
         or not 0 <= cp_rank < cp_size
     ):
         return False
     num_tokens = hidden_states.shape[0]
-    if num_tokens == 0 or num_tokens % cp_size != 0:
-        return False
-    # Existing CPU batch metadata proves logical rows; no device-value reads.
-    extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
-    if not isinstance(extend_lens, (list, tuple)) or not all(
-        isinstance(length, int) and not isinstance(length, bool) and length >= 0
-        for length in extend_lens
-    ):
-        return False
-    if sum(extend_lens) != num_tokens:
-        return False
-    # None is the real ForwardBatch default, set only when padding is applied.
-    original_num_tokens = getattr(forward_batch, "_original_num_tokens", None)
-    if original_num_tokens is not None and original_num_tokens != num_tokens:
-        return False
+    # Shard the same physical rows as repeat-then-split. Logical request lengths
+    # and _original_num_tokens need not equal this padded physical row count.
     return all(
         tensor is not None and tensor.ndim > 0 and tensor.shape[0] == num_tokens
         for tensor in (
@@ -366,6 +359,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             and not getattr(config, "language_model_only", False),
         )
 
+        if _is_hcu and config.model_type == "deepseek_v41":
+            from hcu_sglang.layers.row_fusion import configure_dsv41_shared_fp8
+            configure_dsv41_shared_fp8(self.mlp)
+
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -391,7 +388,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
             self.use_fused_mhc_post_pre = False
-        if _is_hip:
+        self.hc_boundary_fused = False
+        self.attn_norm_fp8_operand = self.attn_norm_int8_operand = False
+        self.ffn_norm_fp8_operand = self.ffn_norm_int8_operand = False
+        if _is_hip or _is_hcu:
             _hip.init_decoder_layer(self, quant_config)
         self.hc_cfg = mhc.HcConfig(
             mult=hc_mult,
@@ -528,6 +528,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         )
         if self.hc_pre_from_prev_sublayer:
             self._init_hyper_connections()
+            if _is_hcu:
+                self._hcu_mhc_ffn_packed = mhc.prepare_hcu_mega_weight(
+                    self.ffn_hc, getattr(self, "_hcu_mhc_ffn_packed", None)
+                )
         # The fuse gates and boundaries snapshot load-time facts; weight updates
         # re-run this, so drop them and re-resolve on the next forward.
         self.__dict__.pop("_can_fuse_attn_mhc", None)
@@ -542,7 +546,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """input_layernorm(hidden_states) as (the bf16 norm attention reads, the pre-quantized
         operand of its dense projections or None); coefficients is a ROCm boundary's pending
         reduce + sinkhorn."""
-        if _is_hip:
+        if _is_hip or _is_hcu:
             return _hip.input_norm(
                 self,
                 hidden_states,
@@ -681,7 +685,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             norm_fused = norm is not None and not (_is_hcu and _use_aiter_tilelang_mhc)
             return y, post.squeeze(-1), comb, norm_fused
 
-        if _is_hip:
+        if _is_hip or _is_hcu:
             from aiter.ops.mhc import mhc_pre
 
             post, comb, y = mhc_pre(
@@ -948,7 +952,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             # ROCm starts the tail after the source layer: the gfx950 fused boundary
             # runs a whole layer in one call, and the ROCm backend carries the source
             # layer's top-k and candidates into the tail itself.
-            self.tail_writes_source_kv = not _is_hip
+            self.tail_writes_source_kv = not (_is_hip or _is_hcu)
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
@@ -1065,7 +1069,20 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             and forward_batch.forward_mode.is_extend()
         )
         if self.engram_hasher is not None:
-            if cp_extend:
+            if forward_batch.forward_mode.is_idle():
+                # Eager DP padding can give an idle rank nonempty token rows.
+                # Do not hash/update request history, but keep the embedding
+                # lookup below: its TP-sharded table uses DP collectives.
+                hash_ids = torch.zeros(
+                    (
+                        input_ids.shape[0],
+                        self.engram_hasher.primes.shape[0],
+                        self.engram_hasher.offsets.shape[1],
+                    ),
+                    dtype=torch.int64,
+                    device=input_ids.device,
+                )
+            elif cp_extend:
                 # n-gram hashing needs each token's predecessors: hash the whole prompt
                 # Legacy HCU round-robin metadata has total_seq_lens=0. Keep its
                 # global execution padding, matching forward_batch.positions;
@@ -1146,6 +1163,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        fused_boundary = (_is_hip or _is_hcu) and _hip.fused_boundary_allowed(forward_batch, tail)
         for i in range(self.start_layer, end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -1259,7 +1277,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                         input_ids_global=input_ids_global,
                     )
                 else:
-                    if _is_hip and self.layers[i].hc_boundary_fused:
+                    if fused_boundary and self.layers[i].hc_boundary_fused:
                         state = forward_layer_fused_boundary(
                             self,
                             i,
@@ -1739,26 +1757,35 @@ class DeepseekV4Model(NativeDeepseekV4Model):
         )
         if cp_gather_output:
             stream = torch.cuda.current_stream()
+            gather_output = cp_all_gather_rerange_output
+            if _is_hcu:
+                gather_output = functools.partial(gather_output, chunk_large_output=True)
             full_cp_metadata = forward_batch.attn_cp_metadata
             if hcu_cp_tail:
                 forward_batch.attn_cp_metadata = tail.cp_metadata
-            pre_hc_head = cp_all_gather_rerange_output(
-                pre_hc_head, self.cp_size, forward_batch, stream
-            )
-            hidden_states = cp_all_gather_rerange_output(
+            if _is_hcu and capture_dspark and self.dspark_layers_to_capture:
+                pre_hc_head = None
+            else:
+                pre_hc_head = gather_output(
+                    pre_hc_head, self.cp_size, forward_batch, stream
+                )
+            hidden_states = gather_output(
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
                 pd_aux_hidden = (
                     [
-                        cp_all_gather_rerange_output(
+                        gather_output(
                             aux, self.cp_size, forward_batch, stream
                         )
                         for aux in pd_aux_hidden
                     ]
                     if isinstance(pd_aux_hidden, list)
-                    else cp_all_gather_rerange_output(
-                        pd_aux_hidden, self.cp_size, forward_batch, stream
+                    else gather_output(
+                        pd_aux_hidden, self.cp_size, forward_batch, stream,
+                        aux_workspace_scope=(
+                            None if hcu_cp_tail else getattr(self, "_dspark_aux_workspace_scope", None)
+                        ),
                     )
                 )
             forward_batch.attn_cp_metadata = full_cp_metadata
@@ -1825,6 +1852,10 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         # DeepseekV4 enables, by default, the CK w8a8-block GEMM (MLA proj) and the
         # batched/contiguous-load rope kernels (faster on gfx95; .
         # Module-level toggles default OFF; flipped True here for DSV4
+        if _is_hcu and not _is_hip:
+            from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
+
+            set_batched_rope(True)
         if _is_hip:
             from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
             from sglang.srt.layers.quantization.fp8_utils import (
@@ -1856,7 +1887,11 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         self.config = config
         self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
-        self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
+        channelwise_fp8.configure_checkpoint(quant_config, config)
+        self.channelwise_fp8 = (
+            config.model_type == "deepseek_v41" and channelwise_fp8.enabled(quant_config)
+        )
+        self.wo_a_fp8 = not self.channelwise_fp8 and wo_a_fp8_gemm_enabled(quant_config)
         self.determine_num_fused_shared_experts()
         self.vision = None
         if (
@@ -1901,6 +1936,14 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 )
         else:
             self.lm_head = PPMissingLayer()
+        if self.pp_group.is_last_rank and self.channelwise_fp8:
+            if config.tie_word_embeddings:
+                raise ValueError("Channelwise FP8 LM head does not support tied embeddings")
+            channelwise_fp8.install(self.lm_head)
+        elif (self.pp_group.is_last_rank
+            and getattr(config, "model_type", None) == "deepseek_v41"
+            and channelwise_int8.enabled(self.lm_head, quant_config, add_prefix("lm_head", prefix))):
+            channelwise_int8.install(self.lm_head)
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
@@ -2233,7 +2276,8 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = [a[:n] for a in aux_hidden_states]
             logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
@@ -2339,6 +2383,10 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if _is_hcu:
+            from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import prepare_hcu_nn_weights
+
+            prepare_hcu_nn_weights(self)
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
@@ -2363,6 +2411,31 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             layer.refresh_mhc_norm_weight_cache()
         layers = self.model.layers
+        for i, layer in enumerate(layers):
+            if isinstance(layer, DeepseekV4PlatformDecoderLayer):
+                layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
+
+    def post_ipc_weight_load(self):
+        """Rebuild process-local references after mapping the daemon's finished weights."""
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import prepare_hcu_nn_weights
+
+        prepare_hcu_nn_weights(self)
+        if any(getattr(m, "_mega_moe_hcu_w8a8_weights", False)
+               and getattr(m, "_mega_moe_hcu_runtime", None) == "deep_gemm"
+               for m in self.modules()):
+            from hcu_sglang.layers.moe.mega_moe import _configure_deepgemm_w8a8_decode_limit
+
+            _configure_deepgemm_w8a8_decode_limit()
+        # The daemon already produced norm/packed operands. extra_state installs
+        # them on the canonical layers before this hook. Rebuild the immutable
+        # HcSubLayer objects with those operands and this process's parameters.
+        for module in self.modules():
+            if isinstance(module, DeepseekV4PlatformDecoderLayer):
+                module._init_hyper_connections()
+
+        # The single NextN decoder has no successor. For target models use
+        # bind_next's normal Engram and PP boundaries, as on the disk load path.
+        layers = getattr(self.model, "layers", ())
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
@@ -2554,7 +2627,7 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or use_npu_arch35_mxfp8_wo_a(self.quant_config)):
+        if not (self.channelwise_fp8 or self.wo_a_fp8 or use_npu_arch35_mxfp8_wo_a(self.quant_config)):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -2588,6 +2661,11 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             # materialized layer parameter is named *_scale. The generic
             # DeepSeek-V4 config alias does not expose this mapping itself.
             candidate_names = []
+            if self.channelwise_fp8:
+                for suffix in (".wo_a", "lm_head"):
+                    for scale in (".scale", ".weight_scale"):
+                        if param_name.endswith(suffix + scale):
+                            candidate_names.append(param_name.removesuffix(scale) + ".weight_scale_inv")
             if param_name.endswith(".weight_scale_inv"):
                 candidate_names.append(
                     param_name.replace(".weight_scale_inv", ".weight_scale")

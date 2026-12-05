@@ -33,6 +33,7 @@ class DeepEPW4A8Tests(unittest.TestCase):
         layer = SimpleNamespace(
             deprecate_flag=False,
             use_w4afp8=False,
+            quant_method=SimpleNamespace(hcu_w4a8_hipc=True),
             _hcu_slimquant_w4a8_hipc=True,
             moe_runner_config=SimpleNamespace(activation="silu", swiglu_limit=None),
             w13_weight=torch.empty(2, 8, 4, dtype=torch.int8),
@@ -270,6 +271,7 @@ class DeepEPW4A8Tests(unittest.TestCase):
             deprecate_flag=False,
             use_w4afp8=False,
             quant_config=object(),
+            quant_method=SimpleNamespace(hcu_w4a8_hipc=True),
             _hcu_slimquant_w4a8_contiguous_hipc=True,
             moe_runner_config=SimpleNamespace(swiglu_limit=None),
             w13_weight=torch.empty(2, 8, 4, dtype=torch.int8),

@@ -679,7 +679,7 @@ def around_run_moe_core(original, layer, dispatch_output, *args, **kwargs):
     # MoriDAS output uses its own masked INT8 ABI and matching GEMM/combine path.
     if isinstance(getattr(layer, "dispatcher", None), mori_das.MoriDasDispatcher):
         return mori_das.run_moe_core(layer, dispatch_output)
-    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_w4a8_hipc", False):
+    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_ct_w4a8_hipc", False):
         from hcu_sglang.layers.moe.ct_w4a8 import run_moe_core
         return run_moe_core(layer, dispatch_output)
     if _is_hcu and getattr(layer, "_hcu_slimquant_w4a8_hipc", False):

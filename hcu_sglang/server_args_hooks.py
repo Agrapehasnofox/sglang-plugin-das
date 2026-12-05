@@ -88,6 +88,18 @@ def handle_model_specific_adjustments(
     snapshot = _snapshot_env_fields(envs, _DEEPSEEK_V4_HIP_OVERRIDES)
     result = original(server_args)
     _restore_env_fields(envs, snapshot)
+    for name, value in (
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", False),
+        ("SGLANG_OPT_USE_JIT_INDEXER_METADATA", False),
+        ("SGLANG_OPT_USE_TOPK_V2", True),
+        ("SGLANG_OPT_USE_TILELANG_MHC_PRE", False),
+        ("SGLANG_OPT_USE_TILELANG_MHC_POST", False),
+        ("SGLANG_OPT_USE_MULTI_STREAM_OVERLAP", False),
+        ("SGLANG_EAGER_INPUT_NO_COPY", True),
+    ):
+        field = getattr(envs, name)
+        if not field.is_set():
+            field.set(value)
     envs.SGLANG_OPT_USE_FUSED_COMPRESS.set(True)
     return result
 
@@ -124,21 +136,6 @@ def after_a2a_backend_overrides(result: dict[str, Any], view: Any):
     if envs.SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE.get():
         return {"moe_a2a_backend": "megamoe"}
     return result
-
-
-def around_validate_deepseek_v4_mega_moe_token_budget(
-    original: Callable[..., Any], server_args: Any
-):
-    from sglang.srt.environ import envs
-
-    if not envs.SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE.get():
-        return original(server_args)
-    previous = server_args.moe_a2a_backend
-    server_args.moe_a2a_backend = "megamoe"
-    try:
-        return original(server_args)
-    finally:
-        server_args.moe_a2a_backend = previous
 
 
 def _declare_values(server_args, source, **values):
@@ -306,6 +303,22 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
 _RESOLUTION_REGISTERED = False
 
 
+def _validate_external_linker_cache(view):
+    if view.enable_unified_cache_external_linker and view.disable_radix_cache:
+        raise ValueError(
+            "--enable-unified-cache-external-linker requires radix cache; "
+            "remove --disable-radix-cache."
+        )
+    return {}
+
+
+def _cache_resolution(server_args, previous):
+    _validate_external_linker_cache(_resolving_view(server_args))
+    result = previous(server_args)
+    _validate_external_linker_cache(_resolving_view(server_args))
+    return result
+
+
 def _hcu_model_defaults(server_args, hf_config):
     return after_deepseek_family_overrides({}, server_args, hf_config)
 
@@ -366,6 +379,66 @@ def _moe_resolution(server_args, previous):
     return handle_a2a_moe(result, server_args)
 
 
+def _load_format_resolution(server_args, previous):
+    if not is_hcu():
+        return previous(server_args)
+    view = _resolving_view(server_args)
+    try:
+        return previous(server_args)
+    except ValueError as err:
+        if (
+            view.weight_cache_mode != "off"
+            and view.speculative_algorithm in ("EAGLE", "EAGLE3", "DSPARK")
+            and "--weight-cache-mode is not supported together with speculative decoding"
+            in str(err)
+        ):
+            return None
+        raise
+
+
+def around_check_mega_moe_compat(original, server_args):
+    from importlib.util import find_spec
+    from sglang.srt.environ import envs
+
+    if not is_hcu():
+        return original(server_args)
+    view = _resolving_view(server_args)
+    provider = envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower()
+    if (
+        view.moe_a2a_backend != "megamoe"
+        or provider not in {"megamoe", "deep_gemm"}
+    ):
+        return original(server_args)
+    if view.enable_two_batch_overlap or view.enable_single_batch_overlap:
+        raise ValueError("HCU MegaMoE does not support two-batch or single-batch overlap")
+    is_prefill_cp = (
+        view.disaggregation_mode == "null"
+        and getattr(view, "enable_prefill_cp", False)
+        and getattr(view, "attn_cp_size", 1) > 1
+    )
+    is_dp_decode = (
+        view.disaggregation_mode == "null"
+        and (
+            getattr(view, "enable_dp_attention", False)
+            or getattr(view, "attn_dp_size", 1) > 1
+        )
+    )
+    if provider == "deep_gemm":
+        if view.disaggregation_mode not in {"prefill", "decode"} and not (
+            is_prefill_cp or is_dp_decode
+        ):
+            raise ValueError(
+                "HCU deep_gemm MegaMoE requires prefill/decode disaggregation, standalone prefill CP, or DP attention"
+            )
+    elif view.disaggregation_mode != "prefill" and not is_prefill_cp:
+        raise ValueError("HCU MegaMoE requires prefill disaggregation or standalone prefill CP")
+    if provider == "deep_gemm":
+        if find_spec("deepgemm") is None:
+            raise RuntimeError("HCU W4A8 MegaMoE requires the deep_gemm provider package")
+    elif find_spec("megamoe") is None:
+        raise RuntimeError("HCU standalone MegaMoE requires the megamoe provider package")
+
+
 def register() -> None:
     """Use official named resolution seams instead of removed ServerArgs methods."""
     global _RESOLUTION_REGISTERED
@@ -399,11 +472,14 @@ def register() -> None:
 
         for name, wrapper in (
             ("handle_pd_disaggregation", resolve_pd_disaggregation),
+            ("handle_hicache_ratio_default", _cache_resolution),
+            ("handle_cache_compatibility", _cache_resolution),
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
             ("handle_load_balance_method", _load_balance_resolution),
             ("handle_other_validations", validate_resolution),
+            ("handle_load_format", _load_format_resolution),
         ):
             register_resolution_hook(name)(wrapper)
         register_model_override_predicate(lambda _architecture: True)(_hcu_model_defaults)
