@@ -381,6 +381,7 @@ def is_generic_kvcache_state_type(self, st: StateType) -> bool:
         StateType.SWA_RING,
         StateType.DSV4_REQUEST_STATE,
         StateType.REQUEST_ROW,
+        StateType.DSV41_SWA_WINDOW,
         StateType.BLOCK_SCALE,
         StateType.BLOCK_SCALE_SWA,
     )
@@ -394,6 +395,7 @@ def requires_exact_state_index_match(self, st: StateType) -> bool:
         StateType.SWA_RING,
         StateType.DSV4_REQUEST_STATE,
         StateType.REQUEST_ROW,
+        StateType.DSV41_SWA_WINDOW,
     )
 
 

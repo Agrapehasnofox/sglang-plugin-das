@@ -71,6 +71,7 @@ import argparse
 import sys
 import types
 module = types.ModuleType('sglang.srt.arg_groups.arg_utils')
+module.field_names = lambda cls: ()
 module.is_record = lambda cls: False
 module.field_names = lambda cls: frozenset()
 sys.modules[module.__name__] = module

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
+
 import types
 import dis
 import builtins
@@ -285,6 +287,10 @@ class _ModelMethods:
         super(DeepseekV4ForCausalLMDSpark, self).__init__()
         self.config = config
         self.quant_config = quant_config
+        self._dsv41_channelwise_fp8 = False
+        if getattr(config, "model_type", None) == "deepseek_v41":
+            channelwise_fp8.configure_checkpoint(quant_config, config)
+            self._dsv41_channelwise_fp8 = channelwise_fp8.enabled(quant_config)
         self.num_fused_shared_experts = (
             0 if is_shared_experts_fusion_disabled() else config.n_shared_experts
         )
@@ -407,6 +413,12 @@ class _ModelMethods:
             markov_rank=int(dspark_config.markov_rank),
             is_dsv41=getattr(config, "model_type", None) == "deepseek_v41",
         )
+        if self._dsv41_channelwise_fp8:
+            channelwise_fp8.install(self.markov_head.markov_w2)
+        elif (getattr(config, "model_type", None) == "deepseek_v41"
+            and channelwise_int8.enabled(self.markov_head.markov_w2, quant_config,
+                                         add_prefix("markov_head.head", prefix))):
+            channelwise_int8.install(self.markov_head.markov_w2)
         self.confidence_head = build_dspark_v4_confidence_head(
             config=config, markov_rank=int(dspark_config.markov_rank)
         )
@@ -427,6 +439,9 @@ class _ModelMethods:
             self.embed_tokens: Optional[nn.Module] = None
             self.lm_head: Optional[nn.Module] = None
         if self.lm_head is not None:
+            if (getattr(config, "model_type", None) == "deepseek_v41"
+                and channelwise_int8.enabled(self.lm_head, quant_config, add_prefix("lm_head", prefix))):
+                channelwise_int8.install(self.lm_head)
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     def prune_to_ctx_projection(self) -> None:
@@ -654,7 +669,8 @@ class _ModelMethods:
             else "weight_scale_inv"
         )
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        if not self._dsv41_channelwise_fp8:
+            weights = _dequant_fp8_wo_a_streaming(weights)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -674,6 +690,13 @@ class _ModelMethods:
             )
             if mapped is None:
                 continue
+            if self._dsv41_channelwise_fp8 and mapped not in params_dict:
+                module, _, field = mapped.rpartition(".")
+                candidate = module + ".weight_scale_inv"
+                if (field in ("scale", "weight_scale") and
+                    (module == "markov_head.markov_w2" or module.endswith(".self_attn.wo_a")) and
+                    candidate in params_dict):
+                    mapped = candidate
             if self.num_fused_shared_experts > 0 and ".mlp.shared_experts." in mapped:
                 mapped = mapped.replace(
                     ".mlp.shared_experts.",
@@ -728,6 +751,37 @@ class _ModelMethods:
 
         self._assert_confidence_head_loaded(
             params_dict=params_dict, loaded_params=loaded_params
+        )
+
+        self._maybe_prepack_bf16_main_proj()
+
+    def _maybe_prepack_bf16_main_proj(self) -> None:
+        if not (
+            _is_hcu
+            and envs.SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK.get()
+            and get_disagg().disaggregation_mode == "prefill"
+        ):
+            return
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        main_proj = self.stages[0].main_proj
+        weight = main_proj.weight
+        if not (
+            isinstance(main_proj.quant_method, UnquantizedLinearMethod)
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.is_contiguous()
+        ):
+            return
+        # Keep the logical [out, in] parameter and loader attributes, replacing
+        # its storage once before KV allocation. F.linear then uses an NN GEMM
+        # without a per-forward transpose or a second persistent weight copy.
+        weight.data = weight.data.t().contiguous().t()
+        logger.info(
+            "DSV4.1 BF16 main_proj prepacked: shape=%s stride=%s bytes=%d",
+            tuple(weight.shape), tuple(weight.stride()),
+            weight.numel() * weight.element_size(),
         )
 
     def _remap_dspark_weight_name(self, name: str) -> Optional[str]:
@@ -1372,7 +1426,7 @@ class _WorkerMethods:
                 tp_sync=self._tp_sync,
                 fused_argmax=target_is_dsv41,
                 simulated_correct_len=self._simulated_correct_len,
-                simulate_fold=_is_hip and envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                simulate_fold=(_is_hip or _is_hcu) and envs.SGLANG_DSPARK_SIMULATE_FOLD.get() and "simulate_fold" in inspect.signature(DsparkVerifyEpilogue).parameters,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -1388,7 +1442,7 @@ class _WorkerMethods:
             )
 
         self._simulate_acc_greedy = (
-            _is_hip
+            (_is_hip or _is_hcu)
             and self._simulate_acc_len > 0
             and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
         )
@@ -1442,6 +1496,10 @@ class _WorkerMethods:
                 self.draft_model.prune_to_ctx_kv_injection()
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()
+
+        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False):
+            from hcu_sglang.layers.moe.deepep_current import DeepEPBuffer
+            DeepEPBuffer.prepare_for_models(self.target_worker.model_runner.model, self.draft_model)
 
     def _init_lifecycle_only_prefill(self) -> None:
         self._verify_planner = None
@@ -1787,6 +1845,29 @@ class _WorkerMethods:
         return batch_output
 
     def _forward_prefill(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
+    ) -> GenerationBatchResult:
+        target = self.model_runner.model
+        if (
+            self._is_pd_prefill
+            and self._draft_is_moe
+            and self.ps.pp_size == 1
+            and getattr(getattr(target, "config", None), "model_type", None) == "deepseek_v41"
+            and pp_proxy_tensors is None
+            and batch.forward_mode.is_extend_without_speculative()
+            and torch.device(self.device) == torch.device(self._kv_injector.model_runner.device)
+        ):
+            model = target.model
+            previous = getattr(model, "_dspark_aux_workspace_scope", None)
+            with ExitStack() as scope:
+                model._dspark_aux_workspace_scope = scope
+                try:
+                    return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+                finally:
+                    model._dspark_aux_workspace_scope = previous
+        return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+
+    def _forward_prefill_impl(
         self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
@@ -2143,6 +2224,10 @@ class _WorkerMethods:
             ),
         )
 
+        hisparse = self.model_runner.hisparse_coordinator
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.prepare_spec_verify(batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc)
+
         sampling_info = batch.sampling_info
         # Simulated acceptance overrides correct_len, so only the bonus token needs the
         # request's temperature: draft + accept run greedy, the bonus is still sampled.
@@ -2294,6 +2379,10 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.commit_spec_verify(
+                batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.commit_lens,
+            )
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
@@ -2432,10 +2521,24 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+def around_accept_and_finalize(original, self, *args, **kwargs):
+    if _is_hcu and not kwargs.get('folded_accept', False) and self._simulated_correct_len is not None:
+        kwargs = dict(kwargs)
+        kwargs['sampling_info'] = None
+    return original(self, *args, **kwargs)
+
+
 def register_hooks():
     global _REGISTERED
     if _REGISTERED or not is_hcu():
         return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    HookRegistry.register(
+        'sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.accept_and_finalize',
+        around_accept_and_finalize,
+        HookType.AROUND,
+    )
     C.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()
@@ -2445,7 +2548,7 @@ def register_hooks():
     W._is_hcu = is_hcu()
     W.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     W._is_context_only_pp_prefill_rank = _is_context_only_pp_prefill_rank
-    for name, decorators in [('__init__', []), ('prune_to_ctx_projection', []), ('project_target_hidden', []), ('prepare_target_hidden_partial', []), ('project_target_hidden_partial', []), ('write_target_hidden_kv', []), ('write_projected_context_kv', []), ('_write_context_hidden_kv', []), ('forward', []), ('_forward_impl', []), ('load_weights', []), ('_remap_dspark_weight_name', [])]:
+    for name, decorators in [('__init__', []), ('prune_to_ctx_projection', []), ('project_target_hidden', []), ('prepare_target_hidden_partial', []), ('project_target_hidden_partial', []), ('write_target_hidden_kv', []), ('write_projected_context_kv', []), ('_write_context_hidden_kv', []), ('forward', []), ('_forward_impl', []), ('load_weights', []), ('_maybe_prepack_bf16_main_proj', []), ('_remap_dspark_weight_name', [])]:
         raw = vars(_ModelMethods)[name]
         setattr(M.DeepseekV4ForCausalLMDSpark, name, _bind(raw, M, M.DeepseekV4ForCausalLMDSpark, name, decorators))
     for name, decorators in [('swa_ring_size', ['property']), ('inject_target_hidden', []), ('_record_cuda_event', ['staticmethod']), ('inject_projected_context', []), ('_inject_mla', []), ('_ring_inject_loc', []), ('inject_ragged', [])]:
@@ -2454,4 +2557,8 @@ def register_hooks():
     for name, decorators in [('weight_update_runners', []), ('__init__', []), ('_init_lifecycle_only_prefill', []), ('_attach_shared_modules', []), ('_init_pp_context_feature_indices', []), ('carries_confidence', ['property']), ('is_lifecycle_only_pp_prefill_rank', ['property']), ('_draft_model_runners', []), ('spec_v2_attn_backends', ['property']), ('_draft_context', ['contextmanager']), ('alloc_memory_pool', []), ('init_attention_backends', []), ('init_cuda_graphs', []), ('_refresh_partial_projection', []), ('update_weights_from_disk', []), ('update_weights_from_ipc', []), ('set_dspark_forced_budget_frac', []), ('dump_info_records', []), ('clear_info_records', []), ('block_accept_estimate_log_suffix', []), ('note_request_finished', []), ('set_pp_proxy_tensors_for_next_forward', []), ('forward_batch_generation', []), ('_forward_lifecycle_only_prefill', []), ('_forward_prefill', []), ('_forward_idle_prefill', []), ('inject_pd_hidden_chunk', []), ('_decode_idle_result', []), ('_forward_decode', []), ('get_confidence_budget_prepare', [])]:
         raw = vars(_WorkerMethods)[name]
         setattr(W.DSparkWorkerV2, name, _bind(raw, W, W.DSparkWorkerV2, name, decorators))
+    raw = _WorkerMethods._forward_prefill_impl
+    W.DSparkWorkerV2._forward_prefill_impl = _bind(
+        raw, W, W.DSparkWorkerV2, "_forward_prefill_impl", []
+    )
     _REGISTERED = True

@@ -55,14 +55,19 @@ def _sage_forward_varlen(
         if self.packed_trailing_padding
         else None
     )
-    if any(left == right for left, right in zip(bounds, bounds[1:])):
+    if used == 0:
+        return torch.zeros_like(query)
+    padded = None
+    if used is not None:
+        padded = torch.zeros_like(query)
+        query, key, value = query[:used], key[:used], value[:used]
+        cu_seqlens = cu_seqlens[:2]
+    elif any(left == right for left, right in zip(bounds, bounds[1:])):
         bounds = tuple(
             bound for i, bound in enumerate(bounds) if i == 0 or bound != bounds[i - 1]
         )
         cu_seqlens = torch.tensor(bounds, device=query.device, dtype=torch.int32)
     cu = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
-    if used is not None:
-        max_seqlen = max(max_seqlen, query.shape[0] - used)
     result = sageattn_varlen(
         query.contiguous(),
         key.contiguous(),
@@ -75,8 +80,9 @@ def _sage_forward_varlen(
         sm_scale=self.softmax_scale,
     )
     output = result[0] if isinstance(result, (tuple, list)) else result
-    if used is not None:
-        output[used:].zero_()
+    if padded is not None:
+        padded[:used] = output
+        return padded
     return output
 
 

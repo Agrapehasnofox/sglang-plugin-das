@@ -18,7 +18,8 @@ import inspect
 import logging
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
 
@@ -105,6 +106,17 @@ _use_marlin_w4a16_moe = get_bool_env_var("SGLANG_USE_MARLIN_W4A16_MOE_OPT")
 use_groupgemm = get_bool_env_var("SGLANG_GROUPGEMM", default="true")
 
 logger = logging.getLogger(__name__)
+
+_dsv41_prefill_construction = ContextVar("dsv41_prefill_construction", default=False)
+
+
+@contextmanager
+def dsv41_prefill_dispatchers():
+    token = _dsv41_prefill_construction.set(True)
+    try:
+        yield
+    finally:
+        _dsv41_prefill_construction.reset(token)
 
 _NVSHMEM_QP_DEPTH_DEFAULT = 1024
 
@@ -478,6 +490,7 @@ class DeepEPBuffer:
                 num_topk=None,
                 low_latency_rdma_bytes=0,
                 low_latency_num_qps=0,
+                num_qps_per_rank=None,
             )
             buffers["deepep_ep_state"] = state
         return state
@@ -496,6 +509,53 @@ class DeepEPBuffer:
         )
         state.low_latency_num_qps = max(
             state.low_latency_num_qps, num_experts // group.size()
+        )
+
+    @classmethod
+    def prepare_for_models(cls, *models):
+        if not _is_hcu:
+            return
+        impls = []
+        for model in models:
+            for module in model.modules():
+                dispatcher = getattr(module, "dispatcher", None)
+                for inner in getattr(dispatcher, "_inners", (dispatcher,)):
+                    if isinstance(inner, DeepEPDispatcher):
+                        impls.append(
+                            inner._low_latency_dispatcher
+                            if inner.deepep_mode.enable_low_latency()
+                            else inner._normal_dispatcher
+                        )
+        ll_impls = [impl for impl in impls if impl.deepep_mode.enable_low_latency()]
+        if not ll_impls:
+            return
+        group, hidden = ll_impls[0].group, ll_impls[0].hidden_size
+        for impl in impls:
+            if impl.hidden_size != hidden or (
+                impl.group is not group
+                and dist.get_process_group_ranks(impl.group) != dist.get_process_group_ranks(group)
+            ):
+                raise ValueError("Shared HCU DeepEP requires identical hidden sizes and ordered EP ranks")
+        mode = DeepEPMode.AUTO if any(i.deepep_mode.enable_normal() for i in impls) else DeepEPMode.LOW_LATENCY
+        max_tokens = max(i.num_max_dispatch_tokens_per_rank for i in ll_impls)
+        experts = max(i.num_experts for i in ll_impls)
+        topk = max(i.router_topk for i in ll_impls)
+        qps = experts // group.size()
+        if mode.enable_normal():
+            qps = max(qps, DeepEPConfig.get_instance().num_sms)
+        state = cls._state()
+        if state.buffer is not None and (
+            not state.deepep_mode.enable_low_latency()
+            or (mode.enable_normal() and not state.deepep_mode.enable_normal())
+            or state.group_size != group.size()
+            or state.hidden_size != hidden
+            or state.num_qps_per_rank is None or state.num_qps_per_rank < qps
+        ):
+            raise RuntimeError("Prepare the shared HCU DeepEP buffer before the first forward or Graph capture")
+        return cls.get_deepep_buffer(
+            group=group, hidden_size=hidden,
+            param_bytes=max(i.params_bytes for i in impls), deepep_mode=mode,
+            num_max_dispatch_tokens_per_rank=max_tokens, num_experts=experts, num_topk=topk,
         )
 
     @classmethod
@@ -658,6 +718,7 @@ class DeepEPBuffer:
             buffer_kwargs["use_fabric"] = True
 
         state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        state.num_qps_per_rank = num_qps_per_rank
         return state.buffer
 
     @classmethod
@@ -1098,7 +1159,13 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_weights: torch.Tensor,
         previous_event,
     ):
+        context = getattr(self, "_dsv41_fixed_graph", None)
+        if context is not None:
+            return context.dispatch(self, x, topk_ids, topk_weights, previous_event)
         buffer = self._get_buffer()
+        if getattr(buffer, "_hcu_fixed_dispatch_pending", False):
+            buffer._hcu_fixed_dispatch_event.synchronize()
+            buffer._hcu_fixed_dispatch_pending = False
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -1199,6 +1266,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         return hidden_states
 
     def _combine_core(self, x: torch.Tensor, previous_event):
+        context = getattr(self, "_dsv41_fixed_graph", None)
+        if context is not None:
+            return context.combine(self, x, previous_event)
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(
@@ -1622,7 +1692,18 @@ class DeepEPDispatcher(BaseDispatcher):
     ):
         super().__init__()
 
+        self._dsv41_prefill_graphs = (
+            _is_hcu
+            and _dsv41_prefill_construction.get()
+            and deepep_mode.is_normal()
+            and (hidden_size, num_experts, num_local_experts, router_topk)
+            == (5120, 384, 48, 6)
+        )
+        if self._dsv41_prefill_graphs:
+            deepep_mode = DeepEPMode.AUTO
         self.deepep_mode = deepep_mode
+        self._dsv41_tail_active = False
+        self._active_dispatcher = None
 
         common_kwargs = dict(
             group=group,
@@ -1684,7 +1765,10 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_output: TopKOutput,
     ):
         self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        inner_state = self._get_impl().dispatch_a(
+        impl = self._get_impl()
+        if self._dsv41_prefill_graphs:
+            self._active_dispatcher = impl
+        inner_state = impl.dispatch_a(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
@@ -1721,6 +1805,9 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_ids = combine_input.topk_ids
         topk_weights = combine_input.topk_weights
         self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
+        # A producer can combine without recording a ready event. Its input
+        # must not remain referenced across layers or CUDA graph captures.
+        self._combine_input_dispatch_output = None
         inner_state = self._get_impl().combine_a(
             hidden_states=hidden_states,
             topk_ids=topk_ids,
@@ -1733,9 +1820,18 @@ class DeepEPDispatcher(BaseDispatcher):
         self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
+        try:
+            return self._get_impl().combine_b(*inner_state)
+        finally:
+            self._active_dispatcher = None
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
+        if getattr(self, "_active_dispatcher", None) is not None:
+            return self._active_dispatcher
+        if getattr(self, "_dsv41_tail_active", False):
+            return self._low_latency_dispatcher
+        if getattr(self, "_dsv41_prefill_graphs", False):
+            return self._normal_dispatcher
         is_extend_in_batch = get_is_extend_in_batch()
         resolved_deepep_mode = self.deepep_mode.resolve(is_extend_in_batch)
         if resolved_deepep_mode == DeepEPMode.NORMAL:

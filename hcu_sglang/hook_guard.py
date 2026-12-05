@@ -52,6 +52,10 @@ logger = logging.getLogger(__name__)
 # safe. SGLang's "Multiple AROUND hooks" warning is suppressed for exactly these
 # targets and nothing else -- a new duplicate elsewhere still warns.
 SAFE_AROUND_PAIRS: dict[str, str] = {
+    "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
+    "CompressedTensorsConfig.get_moe_scheme":
+        "W4A8 channel-INT4/token-INT8 selection and W8A8-INT8 fallback have "
+        "disjoint weight-bit predicates; both miss-cases retain original",
     "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.apply":
         "lightop gate (_requested_lightop) and aiter gate (_use_aiter_runner) are "
         "mutually exclusive; both miss-cases return original(...)",
@@ -71,7 +75,7 @@ SAFE_AROUND_PAIRS: dict[str, str] = {
     "sglang.srt.layers.quantization.compressed_tensors.schemes."
     "compressed_tensors_w8a8_fp8_moe.CompressedTensorsW8A8Fp8MoE."
     "process_weights_after_loading":
-        "lightop channelwise gate vs aiter gate, both fall through to original",
+        "MegaMoE owns its expert packing before LightOp/DeepEP preprocessing; other routes delegate",
     "sglang.srt.arg_groups.parallel_hook.handle_eplb_and_dispatch":
         "placement and integration each call original(server_args) first, then "
         "apply their own validation; neither can skip the other",

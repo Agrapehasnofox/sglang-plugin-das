@@ -186,12 +186,19 @@ def _topk_ids_logical_to_physical_probability(
     from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
     layer_id = getattr(info, "layer_id", None)
-    solver = get_global_lplb_solver(layer_id) if layer_id is not None else None
-    dispatch_map = getattr(solver, "static_dispatch_map", None)
-    if dispatch_map is None:
-        dispatch_map = info.partial_logical_to_all_physical_map
-    if dispatch_map.shape != log2phy_prob.shape:
-        raise ValueError("LP probabilities and replica map must have the same shape")
-    return cuda_solver.dispatch_probability(
-        topk_ids, log2phy_prob, dispatch_map
-    )
+    replica_map = info.partial_logical_to_all_physical_map
+    if layer_id is not None:
+        solver = get_global_lplb_solver(layer_id)
+        static_map = getattr(solver, "static_dispatch_map", None)
+        if static_map is not None and static_map.shape == log2phy_prob.shape:
+            replica_map = static_map
+        elif replica_map.shape != log2phy_prob.shape:
+            from hcu_sglang.eplb.lplb_solver import get_global_lplb_solver as get_hcu_lplb_solver
+
+            solver = get_hcu_lplb_solver(layer_id)
+            replica_map = getattr(solver, "dispatch_map", None)
+            if replica_map is None:
+                replica_map = getattr(solver, "static_dispatch_map", None)
+    if replica_map is None or replica_map.shape != log2phy_prob.shape:
+        raise ValueError("LP replica probabilities have no matching physical expert map")
+    return cuda_solver.dispatch_probability(topk_ids, log2phy_prob, replica_map)

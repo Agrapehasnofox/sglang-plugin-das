@@ -175,7 +175,7 @@ def try_o_proj_quant(x, output, scale):
     return True
 
 
-def fp8_gemm(qinput, x_scale, weight, weight_scale, output):
+def fp8_gemm(qinput, x_scale, weight, weight_scale, output, *, fallback=None):
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
         has_forward_context,
@@ -186,6 +186,9 @@ def fp8_gemm(qinput, x_scale, weight, weight_scale, output):
     if gemm is not None and getattr(backend, "_glm53_model", False):
         if gemm.try_skinny_fp8(qinput, x_scale, weight, weight_scale, output):
             return
+    if fallback is not None:
+        fallback(qinput, x_scale, weight, weight_scale, output)
+        return
     import deepgemm
 
     deepgemm.fp8_gemm((qinput, x_scale), (weight, weight_scale), output)

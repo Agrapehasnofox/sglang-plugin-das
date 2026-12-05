@@ -4,6 +4,8 @@ The source layer and decode keep their existing paths.  This adapter only turns
 an existing candidate mask/table into sorted logical blocks, scores those blocks
 with FP32 head weights and logits, and restores the backend's sorted selections.
 """
+import os
+from hcu_sglang.utils.detection import is_hcu
 from typing import Callable, Optional
 import torch
 from sglang.srt.environ import envs
@@ -18,8 +20,17 @@ INVALID_BLOCK = torch.iinfo(torch.int32).max
 FP4_AMAX_FLOOR = 6 * 2.0 ** (-126)
 
 def prefill_paged_sparse_enabled() -> bool:
-    """Enable the HCU Prefill paged sparse consumer by default."""
-    return envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get()
+    """Use the HCU Prefill paged sparse consumer unless explicitly overridden or slower on gfx938."""
+    name = envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.name
+    if name in os.environ:
+        return envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get()
+    if not envs.SGLANG_HCU_PREFILL_PAGED_SPARSE.get():
+        return False
+    if is_hcu() and torch.cuda.is_available():
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch == "gfx938":
+            return False
+    return True
 if triton is not None:
 
     @triton.jit
@@ -239,7 +250,7 @@ def select_prefill_sparse_rows(*, q_fp4: torch.Tensor, q_sf: torch.Tensor, k_cac
         del logits, compact, page_chunk
     return selected
 
-def consume_prefill_candidate_sparse(*, pool, indexer, layer_id: int, x: torch.Tensor, q_lora: torch.Tensor, freqs_cis: torch.Tensor, positions: torch.Tensor, req_to_token: torch.Tensor, request_pool_indices: torch.Tensor, lc_per_request: list, rows_per_request: list, candidate_metadata, compress_ratio: int, page_indices: torch.Tensor, raw_indices: Optional[torch.Tensor], budget_bytes: int=1 << 30) -> bool:
+def consume_prefill_candidate_sparse(*, pool, indexer, layer_id: int, x: torch.Tensor, q_lora: torch.Tensor, freqs_cis: torch.Tensor, positions: torch.Tensor, req_to_token: torch.Tensor, request_pool_indices: torch.Tensor, lc_per_request: list, rows_per_request: list, candidate_metadata, compress_ratio: int, page_indices: torch.Tensor, raw_indices: Optional[torch.Tensor], budget_bytes: int=1 << 30, native_int8: bool=False) -> bool:
     """True when this consumer was handled, False for the existing fallback.
 
     There is no context-length dispatch threshold.  Capability/format checks
@@ -250,6 +261,8 @@ def consume_prefill_candidate_sparse(*, pool, indexer, layer_id: int, x: torch.T
     if indexer.candidate_block_size != 8 or indexer.index_head_dim != 128:
         return False
     if not 0 < indexer.n_local_heads <= 32 or indexer.n_local_heads % 4:
+        return False
+    if native_int8 and indexer.n_local_heads not in (16, 32):
         return False
     width = indexer.candidate_topk_blocks
     if width <= 0 or width % 4 or width > 4096:
@@ -267,10 +280,22 @@ def consume_prefill_candidate_sparse(*, pool, indexer, layer_id: int, x: torch.T
     page_size = pool.get_index_k_page_size(compress_ratio)
     if page_size <= 0 or page_size % 8:
         return False
+    if positions.is_cuda:
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend.mqa_logits_utils import (
+            dsv41_mqa_logits_rows_per_chunk,
+        )
+
+        budget_rows = dsv41_mqa_logits_rows_per_chunk(
+            num_rows=positions.numel(),
+            num_cols=width * SPARSE_BLOCK_KV,
+            device_index=positions.device.index,
+        )
+        if budget_rows is not None:
+            budget_bytes = min(budget_bytes, budget_rows * width * SPARSE_BLOCK_KV * 4)
     k_cache = pool.get_index_k_with_scale_buffer(layer_id)
     if k_cache is None:
         return False
-    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 68)
+    k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 132 if native_int8 else 68)
     fused_consumer = _lightop_fused_consumer(x)
     retained = getattr(candidate_metadata, 'request_block_ids', None)
     if fused_consumer is not None and retained is not None and callable(getattr(indexer, 'head_weights_raw', None)) and (indexer.index_topk in (512, 1024, 2048)):
@@ -284,8 +309,10 @@ def consume_prefill_candidate_sparse(*, pool, indexer, layer_id: int, x: torch.T
         raw_weights = indexer.head_weights_raw(x)
         (q, _) = indexer.wq_b(q_lora)
         q = q.view(positions.numel(), indexer.n_local_heads, indexer.index_head_dim)
-        fused_consumer(q, raw_weights, freqs_cis, positions, weight_scale=indexer.head_weight_scale, rope_dim=indexer.rope_head_dim, k_cache=k_cache, req_to_token=req_to_token, request_pool_indices=request_pool_indices, context_lens_per_request=lc_per_request, rows_per_request=rows_per_request, request_block_ids=retained, compress_ratio=compress_ratio, page_size=page_size, num_max_sparse_blocks=width, index_topk=indexer.index_topk, out_page_indices=page_indices, out_raw_indices=raw_indices, budget_bytes=budget_bytes)
+        fused_consumer(q, raw_weights, freqs_cis, positions, weight_scale=indexer.head_weight_scale, rope_dim=indexer.rope_head_dim, k_cache=k_cache, req_to_token=req_to_token, request_pool_indices=request_pool_indices, context_lens_per_request=lc_per_request, rows_per_request=rows_per_request, request_block_ids=retained, compress_ratio=compress_ratio, page_size=page_size, num_max_sparse_blocks=width, index_topk=indexer.index_topk, out_page_indices=page_indices, out_raw_indices=raw_indices, budget_bytes=budget_bytes, **({"native_int8": True} if native_int8 else {}))
         return True
+    if native_int8:
+        return False
     page_indices.fill_(-1)
     if raw_indices is not None:
         raw_indices.fill_(-1)

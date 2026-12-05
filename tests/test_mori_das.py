@@ -77,7 +77,7 @@ class MoriDasTest(unittest.TestCase):
             hidden_size=4,
             mori_op=FakeOp(),
         )
-        quant_method = SimpleNamespace(hcu_w4a8_hipc=True)
+        quant_method = SimpleNamespace(hcu_w4a8_hipc=True, hcu_ct_w4a8_hipc=True)
         mori_layer = SimpleNamespace(dispatcher=dispatcher, quant_method=quant_method)
         deepep_layer = SimpleNamespace(dispatcher=object(), quant_method=quant_method)
         output = object()
