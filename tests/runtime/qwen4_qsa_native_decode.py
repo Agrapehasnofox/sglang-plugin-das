@@ -75,56 +75,56 @@ class NativePagedDecodeTests(unittest.TestCase):
             if k.dtype != torch.bfloat16:
                 key *= layer.k_scale_float
                 value *= layer.v_scale_float
-            scores = torch.einsum("hgd,nhd->hgn", q[row].float().reshape(2, 12, 256), key) * layer.scaling
-            outputs.append(torch.einsum("hgn,nhd->hgd", scores.softmax(-1), value).reshape(24, 256))
+            scores = torch.einsum("hgd,nhd->hgn", q[row].float().reshape(2, -1, 256), key) * layer.scaling
+            outputs.append(torch.einsum("hgn,nhd->hgd", scores.softmax(-1), value).reshape(q.shape[1], 256))
         return torch.stack(outputs).flatten(1)
 
-    def check_case(self, dtype, speculative, graph, hcu_layout=True):
+    def check_case(self, dtype, speculative, graph, hcu_layout=True, group_size=12):
         from hcu_sglang.models.qwen import qsa_kv as K
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 
         backend, layer = self.make_backend(dtype, hcu_layout)
+        layer.tp_q_head_num = 2 * group_size
         batch = self.batch(speculative)
         backend.init_forward_metadata(batch)
         rows = batch.positions.numel()
         indices = torch.arange(128, device="cuda", dtype=torch.int32).repeat(rows, 1)
         indices[:, 100:] = -1
         indices[:, 95:100] = 200
-        q = torch.randn(rows, 24, 256, device="cuda", dtype=torch.bfloat16) * .15
+        q = torch.randn(rows, layer.tp_q_head_num, 256, device="cuda", dtype=torch.bfloat16) * .15
         original = N.QwenSparseAttnBackend._forward_paged_attention
         def run():
             return K.around_paged_attention(original, backend, q, layer, batch, indices)
-        with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}):
-            for _ in range(3):
-                output = run()
-            torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
-            self.assertTrue(backend._hcu_native_decode_logged)
-            if not graph:
-                indices.fill_(-1)
-                self.assertTrue(torch.isnan(run()).all())
-                return
-            with patch.object(N, "get_spec", return_value=SimpleNamespace(speculative_num_draft_tokens=4)):
-                backend.init_cuda_graph_state(2, rows)
-            backend.init_forward_metadata_out_graph(batch, in_capture=True)
-            self.assertEqual(backend.forward_metadata.token_slot_table.shape[-1], 1)
-            for _ in range(3):
-                run()
-            captured = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(captured):
-                output = run()
-            old = output.clone()
-            q.copy_(torch.randn_like(q) * .2)
-            indices[:, :95] = torch.arange(95, device="cuda", dtype=torch.int32).flip(0) + 4
-            batch.req_pool_indices.copy_(torch.tensor([2, 3], device="cuda", dtype=torch.int32))
-            batch.seq_lens.add_(8)
-            batch.seq_lens_cpu.add_(8)
-            batch.positions.add_(8)
-            backend.init_forward_metadata_out_graph(batch, in_capture=False)
-            backend.req_to_token_pool.req_to_token[3, :64] = torch.arange(64, device="cuda", dtype=torch.int32) + 13 * 64
-            captured.replay()
-            torch.cuda.synchronize()
-            self.assertFalse(torch.equal(output, old))
-            torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
+        for _ in range(3):
+            output = run()
+        torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
+        self.assertTrue(getattr(backend, "_hcu_native_decode_logged", False))
+        if not graph:
+            indices.fill_(-1)
+            self.assertTrue(torch.isnan(run()).all())
+            return
+        with patch.object(N, "get_spec", return_value=SimpleNamespace(speculative_num_draft_tokens=4)):
+            backend.init_cuda_graph_state(2, rows)
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        self.assertEqual(backend.forward_metadata.token_slot_table.shape[-1], 1)
+        for _ in range(3):
+            run()
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured):
+            output = run()
+        old = output.clone()
+        q.copy_(torch.randn_like(q) * .2)
+        indices[:, :95] = torch.arange(95, device="cuda", dtype=torch.int32).flip(0) + 4
+        batch.req_pool_indices.copy_(torch.tensor([2, 3], device="cuda", dtype=torch.int32))
+        batch.seq_lens.add_(8)
+        batch.seq_lens_cpu.add_(8)
+        batch.positions.add_(8)
+        backend.init_forward_metadata_out_graph(batch, in_capture=False)
+        backend.req_to_token_pool.req_to_token[3, :64] = torch.arange(64, device="cuda", dtype=torch.int32) + 13 * 64
+        captured.replay()
+        torch.cuda.synchronize()
+        self.assertFalse(torch.equal(output, old))
+        torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
 
     def test_eager_dtypes_scales_and_empty_rows(self):
         for dtype in (torch.bfloat16, torch.float8_e5m2, torch.float8_e4m3fn):
@@ -139,16 +139,24 @@ class NativePagedDecodeTests(unittest.TestCase):
                 with self.subTest(speculative=speculative, hcu_layout=hcu_layout):
                     self.check_case(torch.float8_e5m2, speculative, True, hcu_layout)
 
+    def test_fp8_graph_at_model_head_ratios(self):
+        for group_size in (4, 8):
+            with self.subTest(group_size=group_size):
+                self.check_case(torch.float8_e4m3fn, True, True, group_size=group_size)
+
+    def test_fp8_ratio_above_packed_attention_limit(self):
+        self.check_case(torch.float8_e4m3fn, False, False, group_size=17)
+
     def test_cpu_uses_current_original_without_loading_fa(self):
         from hcu_sglang.models.qwen import qsa_kv as K
         sentinel = object()
-        with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}):
-            output = K.around_paged_attention(lambda *args: sentinel, None, torch.zeros(1, 24, 256), None, None, None)
+        output = K.around_paged_attention(lambda *args: sentinel, None, torch.zeros(1, 24, 256), None, None, None)
         self.assertIs(output, sentinel)
 
-    def test_fallback_override_and_provider_failure(self):
+    def test_fallback_and_provider_failure(self):
         from hcu_sglang.models.qwen import qsa_kv as K
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
+        from sglang.srt.runtime_context import get_parallel
 
         backend, layer = self.make_backend(torch.float8_e5m2)
         batch = self.batch()
@@ -156,25 +164,22 @@ class NativePagedDecodeTests(unittest.TestCase):
         indices = torch.arange(128, device="cuda", dtype=torch.int32).repeat(2, 1)
         q = torch.randn(2, 24, 256, device="cuda", dtype=torch.bfloat16)
         original = N.QwenSparseAttnBackend._forward_paged_attention
-        for mode, query in (("triton", q), ("native-paged", q[:, :12])):
-            with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": mode}), patch.object(
-                N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(query)
-            ) as packed:
+
+        def check_triton(query):
+            with patch.object(N, "sparse_gqa_packed_decode_triton",
+                              return_value=torch.zeros_like(query)) as packed:
                 actual = K.around_paged_attention(original, backend, query, layer, batch, indices)
-                self.assertEqual(actual.shape, (2, query.shape[1] * 256))
-                packed.assert_called_once()
-        from sglang.srt.runtime_context import get_parallel
-        with get_parallel().override(attn_cp_size=2), patch.dict(
-            os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}
-        ), patch.object(N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(q)) as packed:
-            K.around_paged_attention(original, backend, q, layer, batch, indices)
+            self.assertEqual(actual.shape, (2, query.shape[1] * 256))
             packed.assert_called_once()
-        with patch("hcu_sglang.utils.detection.get_gcn_arch", return_value="gfx938"), patch.dict(
-            os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}
-        ), patch.object(N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(q)) as packed:
-            K.around_paged_attention(original, backend, q, layer, batch, indices)
-            packed.assert_called_once()
-        with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}), patch(
+
+        check_triton(q[:, :11])
+        with patch("flash_attn.flash_attn_interface.sparse_gqa_paged_attn_fp8_func", None):
+            check_triton(q)
+        with get_parallel().override(attn_cp_size=2):
+            check_triton(q)
+        with patch("hcu_sglang.utils.detection.get_gcn_arch", return_value="gfx938"):
+            check_triton(q)
+        with patch(
             "flash_attn.flash_attn_interface.sparse_gqa_paged_attn_fp8_func",
             side_effect=RuntimeError("provider sentinel"),
         ):
@@ -188,9 +193,8 @@ class NativePagedDecodeTests(unittest.TestCase):
         batch = self.batch()
         backend.init_forward_metadata(batch)
         q = torch.empty(0, 24, 256, device="cuda", dtype=torch.bfloat16)
-        with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}):
-            output = K.around_paged_attention(None, backend, q, layer, batch,
-                                             torch.empty(0, 128, device="cuda", dtype=torch.int32))
+        output = K.around_paged_attention(None, backend, q, layer, batch,
+                                         torch.empty(0, 128, device="cuda", dtype=torch.int32))
         self.assertEqual(output.shape, (0, 6144))
 
 

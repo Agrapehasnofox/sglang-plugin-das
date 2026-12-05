@@ -6140,3 +6140,42 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - 在 Plugin 的 `batch_overlap.py` 注册初始化 Hook。对已识别的宿主门禁，仅在该函数的私有命名空间内使用 HCU 的平台判定。保留原函数的 MoE 参数、SBO 状态和其他平台行为。容器的 SGLang 和 adapter 继续使用镜像原装文件。
 - 用镜像内的原始初始化函数和 HookRegistry 执行六项合同，覆盖原错误、HCU 上启用 SBO、已导入调用点、其他 MoE 标志和非 HCU 的 SM90／SM80 分支。同镜像运行新增的定向单测通过。实际 gfx936 P、D 八 rank 就绪时，`/server_info` 均报告 SBO 已启用。
 - Decode 使用 128K 输入、1,024 输出、并发 64 和模拟接受长度 3.2。关闭与开启 SBO 两轮均完成 128 个请求。开启后输出吞吐从 2,521.30 提升至 2,802.83 token/s，平均 TPOT 从 21.43 降至 19.90 ms。IFB 沿用原有配置，在相同镜像中完成六个场景和 292 个请求。本轮精度验证覆盖生成冒烟。
+
+## 2026-12-05 Qwen4 paged sparse GQA head 分组
+
+基于 `release/sglang_v0.5.22@20d8fc6`。QSA decode 和 paged prefill
+按 FA paged 接口的要求检查正整数 Q/KV head 比例。FA 的 packed prefill
+接口继续使用其 1–16 分组限制。已有 KV 布局、dtype、设备和 Graph
+检查继续适用。
+
+在 bw46 DTK2610、gfx936、镜像 `6d002051af81` 上验证。先复现了
+4:1 和 8:1 在原分支没有进入 paged decode 的回归。随后用 BF16、
+E4M3FN 和 E5M2 KV 直调 FA，逐一验证 1:1 到 17:1，并抽测 24:1、
+32:1、64:1、128:1、257:1，66 个样本均通过 FP32 对拍。零 Q head
+和非整除 head 数均被 FA 拒绝。插件 GPU 单测 7 项通过，覆盖真实
+KV pool、4:1 和 8:1 的变输入 Graph replay，以及 17:1 的 eager 调用。
+TP4、TP4/EP4、TP2、TP2/EP2 的所有 rank 均使用 FP8 paged decode。
+TP4、TP4/EP4 和 TP2 的长输入性能请求也命中 FP8 paged prefill。
+EP1 使用 AITER MoE，EP2 和 EP4 使用 Triton MoE。
+
+验证范围为单机 Qwen4-35B-A3B、BF16 权重、E4M3FN KV 和 EAGLE
+的 smoke。全量精度、多机、其他 HCU 架构及原生 FA kernel 调优留待
+独立验证。
+
+### QSA 默认选择 FA paged attention
+
+Prefill、decode 和 BF16 压缩 K 选点自动使用满足条件的 FA 接口。旧的
+三个 QSA 路径开关及 W4A8 配方注入已移除。Prefill 和 decode 的
+Triton 回退覆盖未支持的输入或缺失的 FA 导出。回退的 KV gather
+保留索引的顺序和重复。FA 内核错误继续由调用方处理。
+
+在 bw46 DTK2610 上运行专项 CPU 测试 24 项和 GPU 测试 23 项，
+其中 GPU 测试覆盖 NHD 和 BHSD、真实 KV pool、空行、Graph replay、
+缺失 FA 导出、非整除 head 比例、CP 和架构回退。
+
+未设置 QSA 路径变量时，Qwen4-35B-A3B 的 TP4、TP4/EP4、TP2
+和 TP2/EP2 四种布局均通过健康检查。所有 rank 命中 FA FP8 paged
+decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
+每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
+图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
+MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。

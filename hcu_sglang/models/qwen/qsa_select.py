@@ -18,8 +18,8 @@ Two consequences shape this hook:
    packs each row into ``[cu_k[b], cu_k[b+1])`` from a valid count, so it needs
    prefix-packed rows and would mis-gather a holed result. The HCU FA paged
    sparse attention masks negative entries wherever they sit and keeps
-   duplicates, so it consumes the fused result unchanged. The hook therefore
-   only engages when decode is configured for ``native-paged``.
+   duplicates, so it consumes the fused result unchanged. The Triton fallback
+   compacts the indices before gathering KV.
 2. Deferred block expansion exists purely to postpone the third launch until
    the attention backend. The fused selector already returns expanded token
    positions, so it supersedes ``defer_expansion`` instead of honoring it.
@@ -55,10 +55,6 @@ def eligible(indexer, q, compressed_cache, compressed_page_table,
     pool, dtype or shape costs the fast path only, never correctness.
     """
     import torch
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_HCU_QSA_DECODE_IMPL.get() != "native-paged":
-        return False
     if not getattr(q, "is_cuda", False) or q.dim() != 3 or q.shape[0] == 0:
         return False
     if q.dtype != torch.bfloat16 or compressed_cache.dtype != torch.bfloat16:
@@ -133,8 +129,6 @@ def around_select_decode_tokens(
     sequence_lengths,
     defer_expansion: bool = False,
 ):
-    from sglang.srt.environ import envs
-
     def delegate():
         return original(
             indexer, q, compressed_cache, compressed_page_table,
@@ -142,8 +136,6 @@ def around_select_decode_tokens(
             sequence_lengths, defer_expansion=defer_expansion,
         )
 
-    if not envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
-        return delegate()
     if not eligible(
         indexer, q, compressed_cache, compressed_page_table,
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
@@ -157,8 +149,10 @@ def around_select_decode_tokens(
 
 
 def resolve_selector():
-    from flash_attn import flash_attn_interface
-
+    try:
+        from flash_attn import flash_attn_interface
+    except ImportError:
+        return None
     return getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
 
 
@@ -185,10 +179,8 @@ def prefill_plan(meta, attention_meta, positions, lengths):
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_parallel
 
-    if not envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
-        return None
     sparse = getattr(attention_meta, 'hcu_sparse_prefill', None)
-    if sparse is None or sparse.page_table is None or sparse.impl != 'native-paged':
+    if sparse is None or sparse.page_table is None:
         return None
     pool = meta.token_to_kv_pool
     if (not lengths or meta.is_cuda_graph or get_parallel().attn_tp_size != 1

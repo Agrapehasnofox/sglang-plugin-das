@@ -9,7 +9,9 @@ import triton
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 from sglang.srt.layers.attention.qsa import sparse_attn as S
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.environ import envs
+
+from hcu_sglang.models.qwen.qsa_kv import resolve_paged_attention, supports_paged_gqa_heads
+from hcu_sglang.models.qwen.qsa_select import _is_hcu_gfx936
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +21,6 @@ class SparsePrefillPlan(msgspec.Struct, frozen=True):
     cu_k: object
     lengths: tuple
     extend_lengths: tuple
-    impl: str = 'triton'
     page_table: object = None
     unit_scale: object = None
 
@@ -40,14 +41,11 @@ def prepare_metadata(result, backend, batch):
     extend = tuple(int(n) for n in batch.extend_seq_lens_cpu)
     if not lengths:
         return result
-    impl = envs.SGLANG_QWEN4_PREFILL_QSA_IMPL.get()
-    if impl not in ('triton', 'native-packed', 'native-paged'):
-        raise ValueError(f'Unsupported Qwen4 prefill QSA implementation: {impl}')
     page_table = unit_scale = None
     pool = backend.token_to_kv_pool
     storage = getattr(pool, 'full_kv_pool', pool)
     page = getattr(storage, 'page_size', 1)
-    if (impl == 'native-paged' and page > 1
+    if (page > 1 and _is_hcu_gfx936(batch.positions)
         and not getattr(storage, 'is_quantized_kv_cache', True)
         and not getattr(storage, 'use_hnd', True)):
         page_table = (result.token_slot_table[:, ::page] // page).to(torch.int32).contiguous()
@@ -55,7 +53,7 @@ def prepare_metadata(result, backend, batch):
     plan = SparsePrefillPlan(
         F.pad(batch.extend_seq_lens.to(torch.int32).cumsum(0, dtype=torch.int32), (1, 0)),
         F.pad(result.sequence_lengths.cumsum(0, dtype=torch.int32), (1, 0)),
-        lengths, extend, impl, page_table, unit_scale,
+        lengths, extend, page_table, unit_scale,
     )
     fields = msgspec.structs.asdict(result)
     fields['hcu_sparse_prefill'] = plan
@@ -66,7 +64,9 @@ def native_paged_prefill(backend, layer, q, indices, meta, plan):
     if (plan.page_table is None or indices.ndim != 2
         or any(length - extend < indices.shape[-1]
                for length, extend in zip(plan.lengths, plan.extend_lengths))
-        or layer.scaling != layer.head_dim ** -.5):
+        or layer.scaling != layer.head_dim ** -.5
+        or getattr(layer, "k_scale_float", None) not in (None, 1.0)
+        or getattr(layer, "v_scale_float", None) not in (None, 1.0)):
         return None
     pool = backend.token_to_kv_pool
     storage = getattr(pool, 'full_kv_pool', pool)
@@ -82,14 +82,17 @@ def native_paged_prefill(backend, layer, q, indices, meta, plan):
         if not isinstance(storage, HCUMHATokenToKVPool) or k.shape[2] != page:
             return None
         paged_k, paged_v = k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
-    elif k.ndim == 3 and k.shape[0] % page == 0:
+    elif (k.ndim == 3 and getattr(storage, "kv_cache_layout", None) == "nhd"
+          and k.shape[0] % page == 0 and k.is_contiguous() and v.is_contiguous()):
         paged_k, paged_v = k.view(-1, page, *k.shape[1:]), v.view(-1, page, *v.shape[1:])
     else:
         return None
-    if q.shape[1] != paged_k.shape[2] * 12:
+    if not supports_paged_gqa_heads(q.shape[1], paged_k.shape[2]):
         return None
-    from flash_attn.flash_attn_interface import sparse_gqa_paged_attn_fp8_func
-    output = sparse_gqa_paged_attn_fp8_func(
+    attention = resolve_paged_attention(k.dtype)
+    if attention is None:
+        return None
+    output = attention(
         q, paged_k, paged_v,
         indices, plan.page_table, meta.token_to_batch_idx.to(torch.int32).contiguous(),
         k_scale=plan.unit_scale, v_scale=plan.unit_scale,
@@ -142,12 +145,9 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
         raise ValueError('QSA top-k rows exceed query rows')
     q = q[:valid_rows].contiguous()
     indices = topk_indices.to(torch.int32).contiguous()
-    native = (plan.impl != 'triton' and q.dtype == torch.bfloat16
-              and layer.head_dim == 256 and k is not None and k.dtype == q.dtype
-              and 1 <= layer.tp_q_head_num // k.shape[1] <= 16)
-    if native and valid_rows == 0:
+    if valid_rows == 0:
         return backend._pad_extend_output(torch.empty_like(q), num_rows)
-    if native and plan.impl == 'native-paged':
+    if q.dtype == torch.bfloat16 and layer.head_dim == 256:
         output = native_paged_prefill(backend, layer, q, indices, meta, plan)
         if output is not None:
             return backend._pad_extend_output(output, num_rows)
@@ -156,35 +156,6 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
 
         indices = compact_indices(indices, meta.sequence_lengths.index_select(
             0, meta.token_to_batch_idx.long()))
-    if native:
-        from flash_attn.flash_attn_interface import sparse_gqa_attn_func
-        if all(length == extend for length, extend in zip(plan.lengths, plan.extend_lengths)):
-            packed_k, packed_v = k[:valid_rows], v[:valid_rows]
-        else:
-            pool = backend.token_to_kv_pool
-            packed_k, packed_v = N.pack_qsa_prefill_kv(
-                k=pool.get_key_buffer(layer.layer_id), v=pool.get_value_buffer(layer.layer_id),
-                req_to_token=backend.req_to_token_pool.req_to_token,
-                req_indices=forward_batch.req_pool_indices, cu_k=plan.cu_k,
-                total_k=sum(plan.lengths), max_k=max(plan.lengths, default=1), output_dtype=q.dtype,
-            )
-        output = sparse_gqa_attn_func(
-            q, packed_k, packed_v, indices, plan.cu_q, plan.cu_k,
-            meta.sequence_lengths, scale=layer.scaling,
-            max_seqlen_q=max(plan.extend_lengths, default=1),
-        )
-        block_n = S._get_best_config(q.shape[0])[0]
-        empty = (indices[..., :block_n] < 0).all(dim=-1)
-        if empty.ndim == 2:
-            empty = empty.repeat_interleave(q.shape[1] // empty.shape[1], dim=1)
-            output.masked_fill_(empty[:, :, None], float('nan'))
-        else:
-            output.masked_fill_(empty[:, None, None], float('nan'))
-        if not getattr(backend, '_hcu_native_packed_logged', False):
-            logger.info('Qwen4 QSA native packed BF16 prefill active: Q=%s, KV=%s',
-                        tuple(q.shape), tuple(packed_k.shape))
-            backend._hcu_native_packed_logged = True
-        return backend._pad_extend_output(output, num_rows)
     if all(length == extend for length, extend in zip(plan.lengths, plan.extend_lengths)):
         output = N.sparse_gqa_fwd_interface_triton(
             q, k[:valid_rows].contiguous(), v[:valid_rows].contiguous(),

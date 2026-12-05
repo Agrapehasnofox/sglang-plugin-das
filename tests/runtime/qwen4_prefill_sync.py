@@ -13,6 +13,8 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 @pytest.fixture
 def registered(monkeypatch):
     from hcu_sglang.environ import register_envs
+    from sglang.srt.runtime_context import get_parallel
+
     register_envs()
     hooks = []
     monkeypatch.setattr(Q, 'is_hcu', lambda: True)
@@ -34,7 +36,8 @@ def registered(monkeypatch):
             cls = getattr(importlib.import_module(module_name), cls_name)
             saved.append((cls, method, getattr(cls, method)))
             HookRegistry._apply_target(target, [(kind, fn, None)])
-    yield
+    with get_parallel().override(attn_tp_size=2):
+        yield
     for cls, method, original in reversed(saved):
         setattr(cls, method, original)
 
@@ -140,13 +143,11 @@ def test_mrope_mm_and_other_model_preserve_effective_baseline():
 
 @pytest.mark.skipif(os.environ.get('HCU_PLUGIN_RUN_GPU_TESTS') != '1' or not torch.cuda.is_available(), reason='explicit GPU lane required')
 @pytest.mark.parametrize('layout', ['nhd', 'bhsd'])
-@pytest.mark.parametrize('impl', ['native-packed', 'native-paged'])
 @pytest.mark.parametrize('heads,kvheads', [(24, 2), (6, 1)])
 @pytest.mark.parametrize('prefix', [False, True])
-def test_native_prefill_public_pool_write_and_read(registered, monkeypatch, impl, heads, kvheads, prefix, layout):
+def test_native_prefill_public_pool_write_and_read(registered, monkeypatch, heads, kvheads, prefix, layout):
     from hcu_sglang.environ import register_envs
     from hcu_sglang.models.qwen import qsa_prefill as P
-    from sglang.srt.environ import envs
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from hcu_sglang.mem_cache.hcu_mha_pool import HCUMHATokenToKVPool
     register_envs()
@@ -189,23 +190,22 @@ def test_native_prefill_public_pool_write_and_read(registered, monkeypatch, impl
     indices[-1] = -1
     indices[-2] = -1
     indices[-2, 66] = 1
-    with envs.SGLANG_QWEN4_PREFILL_QSA_IMPL.override('triton'):
+    with monkeypatch.context() as m:
+        m.setattr(P, 'resolve_paged_attention', lambda dtype: None)
         backend.init_forward_metadata(batch)
         expected = backend.forward_extend(q, k, v, layer, batch, topk_indices=indices)
-    with envs.SGLANG_QWEN4_PREFILL_QSA_IMPL.override(impl):
-        backend.init_forward_metadata(batch)
-        scalar = torch.Tensor.item
-        def forbid_gpu_item(tensor, *args, **kwargs):
-            assert not tensor.is_cuda, 'per-layer GPU scalar synchronization'
-            return scalar(tensor, *args, **kwargs)
-        with monkeypatch.context() as m:
-            m.setattr(torch.Tensor, 'item', forbid_gpu_item)
-            actual = backend.forward_extend(q, k, v, layer, batch, topk_indices=indices)
+        assert not getattr(backend, '_hcu_native_paged_logged', False)
+    backend.init_forward_metadata(batch)
+    scalar = torch.Tensor.item
+    def forbid_gpu_item(tensor, *args, **kwargs):
+        assert not tensor.is_cuda, 'per-layer GPU scalar synchronization'
+        return scalar(tensor, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, 'item', forbid_gpu_item)
+        actual = backend.forward_extend(q, k, v, layer, batch, topk_indices=indices)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=.035, atol=.025, equal_nan=True)
     torch.testing.assert_close(actual[-2:], torch.zeros_like(actual[-2:]))
-    paged = prefix and impl == 'native-paged' and heads == kvheads * 12
-    assert getattr(backend, '_hcu_native_paged_logged', False) == paged
-    assert getattr(backend, '_hcu_native_packed_logged', False) == (not paged)
+    assert getattr(backend, '_hcu_native_paged_logged', False) == prefix
     stored = pool.get_key_buffer(0)
     stored = stored[locs] if layout == 'nhd' else stored[locs // 64, :, locs % 64, :]
     torch.testing.assert_close(stored.float(), k.to(torch.float8_e5m2).float())

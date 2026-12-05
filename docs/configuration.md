@@ -65,12 +65,16 @@ set +a
 | `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936/BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |
 | `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936、36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
 | `SGLANG_QWEN4_PREFILL_DIAGNOSTICS` | bool / false | 首次 compact 布局输出 rank/counts，和 routing 日志一起诊断实际路径 |
-| `SGLANG_QWEN4_PREFILL_QSA_IMPL` | str / `triton` | 实验性 QSA P 端 reader：`native-packed` 使用容器 FlashAttention 的 packed BF16 API；`native-paged` 在单位 scale、FP8 E5M2/E4M3、NHD 或 HCUMHA BHSD 分页缓存且各请求 prefix 不短于 top-k 槽位数时直接读分页缓存（该 paged provider 仅支持 GQA group12），其余受支持输入用 packed API。BF16 Q、head_dim=256、GQA group 1–16、CP=1；其他形状保留 Triton 路径。冷 prefill 保留 BF16 当前 K/V，不改 D 或 MTP。需包含这些专项 API 的 HCU FlashAttention；首次命中记录 provider/shape，缺依赖或内核错误直接传播。当前验证目标为 disabled prefill Graph，不能据此宣称 Graph 可用。`triton` 保留原有效路径；环境字段在 metadata 阶段读取，修改需重启 worker。 |
-| `SGLANG_HCU_QSA_DECODE_IMPL` | str / `triton` | `native-paged` 在 gfx936、CP1、page64、BF16 Q、D256、GQA group12、官方连续 NHD 或 HCUMHA BHSD 缓存及 BF16/E5M2/E4M3FN KV 下直接调用 HCU FA sparse paged GQA，省去 compact 和 BF16 scratch；支持 decode / MTP 的 eager 与 Graph。按当前 row request 从真实 `req_to_token` 生成页表，不能使用 Graph 的占位 token table；按每行 sequence length 屏蔽未来索引，保留空选择的 NaN。FP8 使用原 `k_scale_float/v_scale_float`（None 为 1）的设备 FP32 scalar，scale 在 Graph 捕获前固定。其他布局/dtype/形状/CP 保留现有 compact + Triton 路径；CPU 交给传入的 original。缺少 FA API 或 provider 报错直接传播，不伪装回退成功。`triton` 可显式回退；匹配下文 Qwen4 W4A8 配方时缺省设为 `native-paged`，其他模型默认不变。需要与 Torch ABI 匹配的 FA 构建。 |
 | `SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU` | bool / `False` | 实验性 PLE 普通 EXTEND 临时激活复用：仅 HCU CUDA 张量、CP1、关闭 autograd 且非 decode fast path 时，对原 `_short_conv` 的独占 advanced-index 临时张量执行原生 inplace SiLU。卷积、状态和追踪写回保持社区方法；使用私有 functional facade，不改全局 Torch、社区文件或 D/MTP。首次启用验证固定目标方法的 AST 指纹，漂移直接拒绝并要求重新审查别名所有权；关闭或不满足条件保留传入的有效基线。验证边界见开发记录。 |
-| `SGLANG_HCU_QSA_FUSED_SELECT` | bool / `False` | QSA paged 选点，匹配下文的 HCU Qwen4 W4A8 启动配方时默认启用。要求 gfx936 和 HCU FA 的 `qsa_paged_select_tokens_func`，可显式设 `0` 回退。Decode 使用 BF16 压缩 K 和 `native-paged` reader，Prefill 在 paged 配方、attention TP1/CP1、BF16 ratio 4/Top-K 512 下复用请求级压缩页表。其他布局复用原 selector。FA 使用 FP32 logits workspace，同分成员和块顺序由 FA 决定。回退到要求紧凑索引的 reader 时，稳定压紧有效位置，保留重复。 |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER` | bool / true | 支持的 PLE 分片布局采用 reduce-scatter；其他布局保留 all-reduce + scatter |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS` | int / 2048 | 小于阈值时使用 all-reduce + scatter |
+
+QSA 自动选择 FA paged attention。Decode 和 MTP 支持 gfx936、CP1、
+page64、BF16 Q、D256、整数 GQA head 比例，以及 NHD 或 HCUMHA BHSD
+布局的 BF16、E4M3FN 和 E5M2 KV。Prefill 的分页读取使用 FP8 KV 和单位
+scale，并要求缓存前缀覆盖 top-k 槽位。形状、布局或 FA 导出不满足要求时
+使用现有 Triton 路径。BF16 压缩 K 选点在满足条件时使用 FA selector，
+Triton 回退会压紧选点结果，保留重复索引。已进入 FA 内核的执行错误直接传播。
 
 关闭相应性能开关或超出窄形状门控时调用当前有效基线，不绕过 adapter。显式启用 INT8 transport 而缺少必要量化/通信合同，或启用 native sort 却缺少 vendor API 时明确报错。`SGLANG_DP_USE_GATHERV`、Graph、并行与 MoE 后端属于官方配置，按其接口设置；adapter 的 `qsa_mqa` 快关参见 `adapter-das` 仓 `docs/env-vars.md`，不由插件重复定义。完整支持范围与已测组合见 [开发记录](hcu-sglang-development.md#2026-11-04-qwen4-exp-w4a8-与-int8-ple-适配)。
 
@@ -255,8 +259,7 @@ Python 进程，让默认值在运行时初始化前生效。
 恢复宿主 bootstrap 超时和原 rank 查询路径。
 
 显式环境变量优先于 `HCU_CONFIG` 中 Adapter 支持的配置项、`auto` 规则和
-`env` 默认值。设置 `SGLANG_HCU_PD_BALANCE=0` 或
-`SGLANG_HCU_QSA_FUSED_SELECT=0` 可以关闭对应优化。启动日志的
+`env` 默认值。设置 `SGLANG_HCU_PD_BALANCE=0` 可以关闭 PD balance。启动日志的
 `HCU recipe` 行记录本次注入的值和来源。Adapter 继续负责选择和读取
 自己的 `HCU_CONFIG=builtin:...`。网络、RDMA、NUMA、模型路径和缓存路径
 由现有部署脚本设置。

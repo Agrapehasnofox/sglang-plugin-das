@@ -16,12 +16,6 @@ class FusedSelectionReaderTests(unittest.TestCase):
         self.batch = SimpleNamespace(req_pool_indices=None)
         self.q = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device('cpu'), shape=(1, 12, 256))
         self.q.contiguous = lambda: self.q
-        context = patch.object(qsa_kv, 'envs', SimpleNamespace(
-            SGLANG_HCU_QSA_DECODE_IMPL=SimpleNamespace(get=lambda: 'native-paged'),
-            SGLANG_HCU_QSA_FUSED_SELECT=SimpleNamespace(get=lambda: True),
-        ))
-        self.addCleanup(context.stop)
-        context.start()
 
     def backend(self, shape):
         cache = torch.empty(shape, dtype=torch.bfloat16)

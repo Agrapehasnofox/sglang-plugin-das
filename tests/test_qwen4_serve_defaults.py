@@ -39,23 +39,23 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
 
     def test_config_identity_and_explicit_values(self):
         os.environ['SGLANG_QWEN4_ROUTED_INT8'] = '0'
-        os.environ['SGLANG_HCU_QSA_FUSED_SELECT'] = '0'
         os.environ['W8A8_SUPPORT_METHODS'] = '1'
         applied = self.apply()
         self.assertEqual(os.environ['SGLANG_QWEN4_COMPACT_PREFILL'], '1')
-        self.assertEqual(os.environ['SGLANG_HCU_QSA_DECODE_IMPL'], 'native-paged')
         self.assertEqual(os.environ['SGLANG_QWEN4_ROUTED_INT8'], '0')
-        self.assertEqual(os.environ['SGLANG_HCU_QSA_FUSED_SELECT'], '0')
         self.assertEqual(os.environ['W8A8_SUPPORT_METHODS'], '1')
         self.assertNotIn('SGLANG_QWEN4_ROUTED_INT8', applied)
-        self.assertNotIn('SGLANG_HCU_QSA_FUSED_SELECT', applied)
         self.assertEqual(self.apply(), {})
 
-    def test_decode_reader_override_preserves_baseline(self):
-        os.environ['SGLANG_HCU_QSA_DECODE_IMPL'] = 'triton'
+    def test_recipe_uses_automatic_qsa_dispatch(self):
         applied = self.apply('--disaggregation-mode', 'decode')
-        self.assertNotIn('SGLANG_HCU_QSA_DECODE_IMPL', applied)
-        self.assertEqual(os.environ['SGLANG_HCU_QSA_DECODE_IMPL'], 'triton')
+        for name in (
+            'SGLANG_HCU_QSA_DECODE_IMPL',
+            'SGLANG_QWEN4_PREFILL_QSA_IMPL',
+            'SGLANG_HCU_QSA_FUSED_SELECT',
+        ):
+            self.assertNotIn(name, applied)
+            self.assertNotIn(name, os.environ)
 
     def test_other_models_and_precision_remain_untouched(self):
         for model_type in ['qwen3_5', 'deepseek_v4', 'glm4_moe', 'qwen4_exp_future']:
@@ -76,7 +76,6 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
 
     def test_pairing_requires_compatible_prefill_delayer(self):
         self.apply('--disaggregation-mode=prefill', '--enable-prefill-delayer')
-        self.assertEqual(os.environ['SGLANG_HCU_QSA_FUSED_SELECT'], '1')
         self.assertEqual(os.environ['SGLANG_HCU_PD_PREFILL_DRAIN_MODE'], 'wait')
         self.assertEqual(os.environ['SGLANG_HCU_PD_BALANCE'], '1')
         self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '100')
@@ -87,7 +86,6 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
 
     def test_decode_does_not_set_prefill_policy(self):
         self.apply('--disaggregation-mode', 'decode')
-        self.assertEqual(os.environ['SGLANG_HCU_QSA_FUSED_SELECT'], '1')
         self.assertNotIn('SGLANG_HCU_PD_PREFILL_DRAIN_MODE', os.environ)
         self.assertEqual(os.environ['SGLANG_HCU_PD_BALANCE'], '1')
         self.assertEqual(os.environ['SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT'], '100')
