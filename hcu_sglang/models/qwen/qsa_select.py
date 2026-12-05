@@ -9,7 +9,7 @@ paged compressed keys, takes the top-k compressed groups, expands them to
 request-relative token positions and appends the visible unfinished group inside
 one API. The FA score stage uses FP32 logits workspace. The result has int32
 ``[rows, token_topk + compress_ratio - 1]``, request-relative positions, ``-1``
-in unused slots, ascending order inside a block.
+in unused slots. The default mode emits ascending positions inside a block.
 
 Two consequences shape this hook:
 
@@ -29,6 +29,8 @@ Two consequences shape this hook:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache, partial
+from inspect import Parameter, signature
 import logging
 
 logger = logging.getLogger(__name__)
@@ -153,7 +155,29 @@ def resolve_selector():
         from flash_attn import flash_attn_interface
     except ImportError:
         return None
-    return getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
+    from sglang.srt.environ import envs
+
+    selector = getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
+    if selector is None or not envs.SGLANG_HCU_QSA_DETERMINISTIC.get():
+        return selector
+    return _deterministic_selector(selector)
+
+
+@lru_cache(maxsize=4)
+def _deterministic_selector(selector):
+    try:
+        parameter = signature(selector).parameters.get('deterministic')
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is None or parameter.kind not in (
+        Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        logger.warning(
+            "HCU FA QSA selector lacks deterministic support, using the original QSA selector"
+        )
+        return None
+    logger.info("HCU FA QSA deterministic paged selection enabled")
+    return partial(selector, deterministic=True)
 
 
 @dataclass(frozen=True)

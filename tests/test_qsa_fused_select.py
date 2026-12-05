@@ -51,6 +51,13 @@ def fake_torch():
     )
 
 
+def fake_envs(deterministic=False):
+    return SimpleNamespace(envs=SimpleNamespace(
+        SGLANG_HCU_QSA_DETERMINISTIC=SimpleNamespace(get=lambda: deterministic),
+        SGLANG_HCU_QSA_PREFILL_LOGITS_MIB=SimpleNamespace(get=lambda: 0),
+    ))
+
+
 def fake_flash_attn(fn):
     """Module tree that satisfies ``from flash_attn.flash_attn_interface import``."""
     interface = SimpleNamespace(qsa_paged_select_tokens_func=fn)
@@ -159,13 +166,14 @@ class HookTests(unittest.TestCase):
         self.calls.append((args, kwargs))
         return self.sentinel
 
-    def run_hook(self, **kwargs):
+    def run_hook(self, *, deterministic=False, **kwargs):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         args = (idx, q, cache, table, lengths, 262144, positions, seqlens)
         with patch.dict(sys.modules, {
             "torch": fake_torch(),
             "hcu_sglang.utils.detection": fake_detection(),
+            "sglang.srt.environ": fake_envs(deterministic),
         }):
             return S.around_select_decode_tokens(self.original, *args, **kwargs)
 
@@ -188,6 +196,61 @@ class HookTests(unittest.TestCase):
             result = self.run_hook(defer_expansion=True)
         self.assertIs(result, self.sentinel)
         self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
+
+    def test_deterministic_flag_reaches_fa(self):
+        values = []
+
+        def selector(*args, deterministic=False):
+            values.append(deterministic)
+            return Tensor((2, 2051), INT32)
+
+        with patch.dict(sys.modules, fake_flash_attn(selector)):
+            self.run_hook()
+            self.run_hook(deterministic=True)
+        self.assertEqual(values, [False, True])
+        self.assertEqual(self.calls, [])
+
+    def test_old_fa_falls_back_only_with_opt_in(self):
+        with patch.dict(sys.modules, fake_flash_attn(lambda *args: Tensor((2, 2051), INT32))):
+            self.assertIsNot(self.run_hook(), self.sentinel)
+            with self.assertLogs(S.__name__, level="WARNING"):
+                result = self.run_hook(deterministic=True)
+            self.assertIs(result, self.sentinel)
+
+    def test_prefill_passes_deterministic_and_workspace(self):
+        values = []
+
+        def selector(*args, deterministic=False, max_seq_len=None, workspace_mib=None):
+            values.append((deterministic, max_seq_len, workspace_mib))
+            return Tensor((2, 2051), INT32)
+
+        q, cache, table, _, positions, lengths = decode_inputs()
+        q.ndim = 3
+        positions.to = lambda _: positions
+        cache.reshape = lambda *args: cache
+        pool = SimpleNamespace(
+            qsa_compressed_dtype=BF16, qsa_compressed_page_size=16,
+            qsa_index_kv_heads=1, qsa_index_head_dim=128,
+            get_qsa_compressed_k_buffer=lambda _: cache,
+        )
+        meta = SimpleNamespace(
+            token_to_kv_pool=pool, is_cuda_graph=False, compress_ratio=4, block_topk=512,
+            token_to_batch_idx=positions, get_seqlens_int32=lambda: lengths,
+        )
+        attention = SimpleNamespace(hcu_sparse_prefill=SimpleNamespace(page_table=table))
+        with patch.dict(sys.modules, {
+            **fake_flash_attn(selector), "torch": fake_torch(),
+            "sglang.srt.environ": fake_envs(deterministic=True),
+            "hcu_sglang.utils.detection": fake_detection(),
+            "sglang.srt.runtime_context": SimpleNamespace(
+                get_parallel=lambda: SimpleNamespace(attn_tp_size=1)),
+        }):
+            plan = S.prefill_plan(meta, attention, positions, [4096, 2048])
+            self.assertIsNotNone(plan)
+            inputs = S.PagedPrefillInputs(plan, meta, 0, positions, self.original)
+            S.select_prefill(self.original, indexer(), q, inputs, positions, lengths)
+        self.assertEqual(values, [(True, 4096, 128)])
+        self.assertEqual(self.calls, [])
 
     def test_unexpected_contract_is_rejected(self):
         idx = indexer()
