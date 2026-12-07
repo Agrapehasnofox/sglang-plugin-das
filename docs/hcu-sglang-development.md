@@ -6765,3 +6765,36 @@ DeepSeek-V4 Flash W8A8 INT8 的 Prefill 接入单节点 CP8/EP8 IntraNode，Deco
 - 2026-12-01 的 1P1D 精度测试关闭 DSpark，两组 MoriDAS 共用 EP16 低延迟 Decode。P 用 DeepGEMM 时，GSM8K、HumanEval、MATH-500 分别通过 196/200、142/164、197/200；P 换为 FuseMoE 后分别为 199/200、142/164、194/200。MATH-500 为五个难度各 40 题，输出上限 8,192 token。DeepEP 同题对照见[开发导读](moridas-plugin-v1-development.md)。
 - 当前交付覆盖 INT8 的 PD 分离。低延迟 FP8 试验已撤回；EP8/EP16 混合 IFB、TBO/SBO 不在本次支持范围。
 
+## 2026-12-06 Qwen4 正式 checkpoint 与 QSA 多行验证
+
+基于 release/sglang_v0.5.22 的 2859f07，使用 SGLang v0.5.22 官方
+baa9befa3815。插件从原始 Qwen4-35B-A3B 的 qwen4_moe 配置构建
+Qwen4ExpConfig，保留来源模型类型。Flash-Next BF16 配方识别其原有
+checkpoint，带 Qwen4 来源标识的配置沿用显式 TP 参数。
+
+主 attention 的 K、V 在投影与 RoPE 后、缓存写入前走 FP4 舍入。KV
+存储格式继续由启动参数选择。已有原生 FP4 实现的框架继续运行原实现。
+聚合部署在旧版 QSA 上按验证行数扩展 pending ring，并将同一槽距用于
+索引、eager metadata 和 Graph capture/replay。MTP 3/1/4 时槽数为 8。
+源码来源见 [QSA 来源清单](../tests/contracts/qwen4_qsa_mtp_sources.json)。
+
+nmz26 gfx938、DTK 26.10 实测使用 20261205-2238 镜像，加载原始 checkpoint。
+配置为 TP2 / EP1、BF16 权重、FP8 E5M2 KV、EAGLE 3/1/4、extra_buffer、
+PLE offload、73,728 上下文和 294,912 token KV 池。两个 rank 均报告
+torch.float8_e5m2 和八槽状态环，并完成 breakable Prefill Graph 与
+BS48 VERIFY Graph 捕获。原生和 OpenAI 文本请求均正确回答 391。
+3,898 token 的检索请求正确返回 48217，均正常停止。自然 MTP 在另一条
+40-token 输出中执行 10 轮 VERIFY，接受 29/30 个 draft token。
+48 条短请求均生成 64 token，17 步命中 BS48 Graph。
+
+原装镜像的 Adapter 在 gfx938 Prefill Graph 捕获中请求 67,584 B LDS，
+超过 65,536 B 上限。验证容器沿用既有的 Adapter 局部修复，将 QSA
+prefill 的 gfx936 LDS 保护扩展到 gfx938。Plugin 候选代码保持相同，
+SGLang 核心沿用镜像原装文件。启动使用 checkpoint 自带的
+tokenizer-compat/chat_template.jinja。源码哈希、启动参数、服务日志、
+原始请求和响应保存在验证目录。
+
+配置及 FP4 定向测试 31 项通过，容器内 QSA 状态环专项 5 项通过。
+Windows unittest 全量与固定基线的 2 项失败、62 项错误及 37 项跳过一致。
+本次验证覆盖单节点聚合部署及文本生成。跨节点 P/D、多模态、全量准确率
+及性能留待独立验证。

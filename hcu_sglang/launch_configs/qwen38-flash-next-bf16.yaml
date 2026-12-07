@@ -11,6 +11,7 @@ name: qwen38-flash-next-bf16
 
 match:
   model_type: qwen4_exp
+  source_model_type: null
   dtype: bfloat16
   family: null
   quantization: null

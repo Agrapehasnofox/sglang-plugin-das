@@ -157,6 +157,7 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "architecture": (config.get("architectures") or [None])[0],
         "model_type": config.get("model_type"),
         "text_model_type": text.get("model_type"),
+        "source_model_type": text.get("source_model_type"),
         "dtype": _norm_dtype(dtype),
         "family": family,
         "quantization": args.get("quantization", compression_method),

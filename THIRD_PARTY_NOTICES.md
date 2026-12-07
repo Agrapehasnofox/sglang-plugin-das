@@ -17,6 +17,17 @@
   `tools/build_migration_manifest.py` 生成的迁移清单）
 - HYGON 修改：hook 接线与 HCU 适配，见各文件与 docs/migration.md
 
+
+- Qwen4 QSA 多行投机状态环和 Graph 元数据兼容代码位于
+  hcu_sglang/models/qwen/qsa_mtp_ring.py 与
+  hcu_sglang/models/qwen/qsa_mtp_graph.py。上游来源为
+  [SGLang Qwen4 Day‑0](https://github.com/sgl-project/sglang/pull/55182)
+  的 b69214f35e86050e9e7663fefb0836c2b630b323，
+  通过 [HCU Plugin #194](https://github.com/HYGON-AI/sglang-plugin-das/pull/194)
+  的 bb72ff5872d6f591861460a1b2e36a6260df4a71 移植。
+  逐片段来源和校验值见
+  [QSA 来源清单](tests/contracts/qwen4_qsa_mtp_sources.json)。
+
 ### vLLM（Apache-2.0）
 
 - 项目：vLLM，Copyright contributors to the vLLM project

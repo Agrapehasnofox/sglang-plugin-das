@@ -6,6 +6,7 @@ from sglang.srt.layers.attention.qsa import qsa_indexer as N
 globals().update({name: value for name, value in vars(N).items() if not name.startswith("__")})
 
 from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.models.qwen import qsa_mtp_ring
 
 
 def around_pending_ring_slots(
@@ -17,6 +18,7 @@ def around_pending_ring_slots(
     logical_positions,
     compress_ratio,
     is_extend,
+    ring_size=None,
 ):
     if req_pool_indices is None and is_hcu():
         if logical_positions.numel() == 0:
@@ -25,7 +27,7 @@ def around_pending_ring_slots(
             "QSA req_pool_indices is None for a non-empty batch "
             f"(tokens={logical_positions.numel()})"
         )
-    return original(
+    params = dict(
         token_to_batch_idx=token_to_batch_idx,
         req_pool_indices=req_pool_indices,
         sequence_lengths=sequence_lengths,
@@ -33,6 +35,9 @@ def around_pending_ring_slots(
         compress_ratio=compress_ratio,
         is_extend=is_extend,
     )
+    if ring_size is not None:
+        return original(**params, ring_size=ring_size)
+    return qsa_mtp_ring.pending_slots_provider(original, **params)
 
 
 class PrefillPlan(msgspec.Struct, frozen=True):
