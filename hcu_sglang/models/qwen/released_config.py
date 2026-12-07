@@ -1,11 +1,102 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+"""Load the released Qwen4-MoE family on the SGLang 0.5.22 stack.
+
+Two checkpoint dialects differ from what this build registers natively:
+
+``model_type``
+    Released checkpoints ship ``qwen4_moe`` (``Qwen4MoeForConditionalGeneration``).
+    ``qwen4_exp`` stays reserved for the Qwen3.8-Flash-Next series, so the
+    release is aliased onto the same implementation classes while
+    ``text_config.source_model_type`` keeps the provenance visible to recipes
+    and model-side gates.
+
+``compression_config.quant_method``
+    The W8A8 export writes ``slimquant_w8a8``, a name this build has no config
+    class for. Its scheme is exactly compressed-tensors W8A8-INT8 (int8
+    static per-channel weights, int8 dynamic per-token activations), so the
+    section is rewritten into the ``quantization_config`` layout the stock
+    ``CompressedTensorsConfig`` already consumes. Weight tensors are untouched.
+"""
+
 from copy import deepcopy
 
 
 MODEL_TYPE = "qwen4_moe"
 ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
+
+SLIMQUANT_W8A8 = "slimquant_w8a8"
+
+
+def _int8_channel_args(dynamic: bool) -> dict:
+    """QuantizationArgs for int8 per-channel weights or per-token activations."""
+    return {
+        "actorder": None,
+        "block_structure": None,
+        "dynamic": dynamic,
+        "group_size": None,
+        "num_bits": 8,
+        "observer": None if dynamic else "memoryless_minmax",
+        "observer_kwargs": {},
+        "scale_dtype": None,
+        "strategy": "token" if dynamic else "channel",
+        "symmetric": True,
+        "type": "int",
+        "zp_dtype": None,
+    }
+
+
+def _compressed_tensors_w8a8(compression: dict) -> dict:
+    """Translate the ``slimquant_w8a8`` section into compressed-tensors form.
+
+    The quantized-module list is not restated here: ``slimquant_w8a8`` states
+    it negatively (an ``ignore`` list over everything that stays bf16) and the
+    stock ``Linear`` target plus that same ignore list reproduces it exactly.
+    """
+    ignore = list(compression.get("ignore") or ())
+    # PLE keeps key_proj / value_proj / conv1d / norms in bf16; only the
+    # ngram table shards are int8. The release's ignore list does not say so
+    # because its own loader treats PLE separately.
+    ignore.append(r"re:.*\.ple\.(?!ple_embedding\.ngram_embedding\.).*")
+    return {
+        "config_groups": {
+            "default": {
+                "format": "int-quantized",
+                "input_activations": _int8_channel_args(dynamic=True),
+                "output_activations": None,
+                "targets": ["Linear"],
+                "weights": _int8_channel_args(dynamic=False),
+            },
+            # The ngram table is an embedding rather than a Linear, so it
+            # needs its own group to be picked up.
+            "ngram_embedding": {
+                "format": "int-quantized",
+                "input_activations": _int8_channel_args(dynamic=True),
+                "output_activations": None,
+                "targets": ["re:.*ngram_embedding.*"],
+                "weights": _int8_channel_args(dynamic=False),
+            },
+        },
+        "format": "int-quantized",
+        "global_compression_ratio": None,
+        "ignore": ignore,
+        "kv_cache_scheme": None,
+        "quant_method": "compressed-tensors",
+        "quantization_status": "compressed",
+        "transform_config": {},
+    }
+
+
+def _normalize_quantization(container: dict) -> None:
+    """Replace a slimquant_w8a8 compression_config with quantization_config."""
+    compression = container.get("compression_config")
+    if not isinstance(compression, dict):
+        return
+    if compression.get("quant_method") != SLIMQUANT_W8A8:
+        return
+    del container["compression_config"]
+    container["quantization_config"] = _compressed_tensors_w8a8(compression)
 
 
 def normalize_released_config(raw):
@@ -24,6 +115,12 @@ def normalize_released_config(raw):
     vision = normalized.get("vision_config")
     if isinstance(vision, dict):
         vision["model_type"] = "qwen4_exp"
+
+    # The release writes the section twice (top level and text_config) with
+    # identical content; rewrite both so neither path keeps a name the
+    # quantization registry cannot resolve.
+    _normalize_quantization(normalized)
+    _normalize_quantization(text)
     return normalized
 
 
