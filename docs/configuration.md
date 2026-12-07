@@ -321,3 +321,52 @@ extend-and-commit kernel and takes precedence for eligible batches.
 gfx938 上，使用前一子层 pre 系数的 HC4、hidden 5120 CP 路径对连续 BF16 激活和 FP32 混合系数调用 AITER mHC post，与参考 fork 使用相同的 BF16 写回舍入。设置 `SGLANG_OPT_USE_AITER_MHC_POST=0`，或显式选择 `SGLANG_OPT_USE_TILELANG_MHC_POST=1`，可沿用既有分发。修改配置后重启 client。
 
 V4.1 的 gfx938 HC4 / hidden 5120 CP 路径在 mHC combine 后对 BF16 行使用 HCU RMSNorm。显式设置 `SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=0` 可恢复原有 RMSNorm 分发。此处仅处理无额外量化、普通方差和乘权重约定的输入。
+
+## Qwen3.8-27B TP2 Gluon 通信与量化融合
+
+`SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT` 缺省开启。启动服务前设置
+`SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT=0` 会恢复这些层边界原有的归约、归一化与量化路径。
+原有本地 RMSNorm 量化开关可独立配置。
+
+使用 `adapter-das` 的 `b508c4b` 做组合验证时，服务启动前设置 `HCU_SLIMQUANT=0`，
+由插件注册 `slimquant_w4a8`。该设置与上面的 TP2 Gluon 开关独立。
+
+| Checkpoint 目录名 | HCU 架构 | GateUp 输入 |
+|---|---|---|
+| `Qwen3.8-27B` | gfx936、gfx938 | 归一化 BF16 激活 |
+| `Qwen3.8-27B-Channel-INT8-w8a8` | gfx936、gfx938 | INT8 与逐 token FP32 scale |
+| `Qwen3.8-27B-Channel-FP8` | gfx938 | E4M3FN 与逐 token FP32 scale |
+
+插件核对模型配置和实际投影。BF16 要求无量化配置和未量化的 BF16 投影，
+Channel INT8 和 FP8 要求动态对称 W8A8 方案。两卡的待求和输出在这些边界上
+进行 AllReduce，与 residual 相加，再按 5120 维做 Gemma RMSNorm。
+
+| 边界 | BF16 的融合输出 | Channel INT8 / FP8 的融合输出 |
+|---|---|---|
+| 本层 attention 或 GDN 的输出到 `gate_up_proj` | 归一化 BF16 激活 | 量化激活与逐 token scale |
+| 上一层 MLP 的 `down_proj` 到 full attention 的 `qkv_proj` | 归一化 BF16 激活 | 量化激活与逐 token scale |
+| 上一层 MLP 的 `down_proj` 到 GDN | `in_proj_qkvz` 和 `in_proj_ba` 共用归一化 BF16 激活 | `in_proj_qkvz` 使用量化激活和 scale，`in_proj_ba` 使用归一化 BF16 激活 |
+| 最后一层 MLP 的 `down_proj` 到 LM head | BF16 的最终归一化结果 | BF16 的最终归一化结果 |
+
+同一 checkpoint 自带的一层 MTP 草稿模型也使用该开关。草稿的 `o_proj`
+到 `gate_up_proj` 按 checkpoint 交付 BF16 或逐 token 量化激活，`down_proj`
+到 BF16 LM head 走最终归一化。
+目标和草稿各有一组通信缓冲。外部草稿模型、其他 checkpoint、其他归一化层
+和不满足条件的 batch 使用已有执行路径。日志中的 `initialized` 表示通信
+缓冲已就绪，`dispatched before` 记录实际命中的投影。
+
+启动服务前可设置 `SGLANG_HCU_QWEN38_TP2_AR_NORM_BACKEND=aiter`，让 target
+和 MTP 的最终归一化尝试使用 AITER 的原生 Gemma 模式。缺省后端为 `gluon`。
+该选项仅选择 BF16 的 `AllReduce + Gemma RMSNorm` 后端。要求两卡均有 AITER
+IPC communicator，且当前 Gemma 数值后端使用 FP32 残差和作为归一化分子。
+统一设置 `SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT=0` 可关闭上述全部
+融合。
+
+插件按 `GemmaRMSNorm.forward_cuda` 实际选择的 fused-add 实现处理 residual。
+adapter 自动选择 Triton 时，归一化的分子使用已存储的 BF16 residual；
+自动选择 LightOp 时，使用加法得到的 FP32 值。两条路径均向模型交付 BF16
+residual。显式选择 LightOp、启用 AITER AllReduce + RMSNorm、遇到未知后端，
+或为 INT8 模型设置 `SGLANG_HCU_QWEN_RMS_INT8_FUSION=1` 时，保留已有路径。
+每个参与的 rank 在加载模型时分配一组双缓冲，
+默认最多处理 8192 行，暂存区合计占用 160 MiB，所有目标层共用。
+

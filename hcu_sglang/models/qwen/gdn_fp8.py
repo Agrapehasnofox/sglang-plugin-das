@@ -36,6 +36,10 @@ def _is_gfx938(device_index):
 
 
 def _supports_fusion(layer, hidden_states):
+    from hcu_sglang.models.qwen.ffn_allreduce_quant import GdnProjectionInput
+
+    if isinstance(hidden_states, GdnProjectionInput):
+        hidden_states = hidden_states.normalized
     proj = layer.out_proj
     scheme = getattr(proj, "scheme", None)
     weight = getattr(proj, "weight", None)

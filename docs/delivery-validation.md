@@ -5,6 +5,27 @@
 
 > **本文用途**：记录每次交付实际改变了什么、做了哪些检查、结果适用于什么环境。用于验收和交接，不代替 [CI 规则](ci.md) 或 [验证方法](validation.md)。历史结果保持原版本含义。
 
+## 2026-12-04 Qwen3.8-27B BF16 TP2 Gluon 融合
+
+PR #184 在 `6228bc66` 上补齐未量化的 Qwen3.8-27B，测试运行时代码树为
+`7e4db71260c095c67a9b02923894bee388786d4b`。在 SGLang 0.5.22 和
+DTK 2610 的同一镜像组合中，bw47（gfx936）和 nmz26（gfx938）均通过
+真实生成与逐 rank Graph trace 验收。范围、预热异常和逐次融合计数见
+[BF16 接入记录](hcu-sglang-development.md#2026-12-04-qwen38-27b-bf16-接入-tp2-gluon-融合)。
+
+## 2026-12-03 Qwen3.8-27B TP2 Gluon 融合
+
+评审基线为 `release/sglang_v0.5.22` 的 `5247451`，范围为 Qwen3.8-27B Channel
+INT8/FP8 的 target 与 MTP。对应官方
+SGLang v0.5.22 `baa9befa381511cd4d56f83980951e5a45fffc6d`，组合测试使用
+adapter-das `b508c4b` 的 HCU 包。插件自带算子和 IPC 运行时。适用边界、
+开关、有效回退以及各轮验证见[开发记录](hcu-sglang-development.md#2026-12-03-qwen38-27b-tp2-allreducegemma-rmsnorm-与逐-token-量化)。
+
+`7ffdd3a` 阶段的安装包验证了两种模型的生成请求和 target/MTP trace。
+`dcb6529` 在两种架构上单独验证了 262 个 M 的 eager 与变输入 Graph，并对量化
+模式做回归。相同算子源码的独立双卡对照覆盖 `M=1–8192`。该版本的完整模型
+复测和端到端吞吐仍待验证。
+
 ## 1. V2 文档与架构修订（2026-10-21）
 
 输入需求为 `agent-work/plugin-v2-1021.txt`；修改基线为本仓 `331f10c`。参考 adapter `dac7de1` 的治理/软件分层与 plugin-das `ce870e2` 的接入说明。

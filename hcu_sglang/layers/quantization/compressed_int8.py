@@ -27,6 +27,10 @@ class PrequantizedInt8Input(NamedTuple):
     scale: torch.Tensor
     dtype: torch.dtype
 
+    @property
+    def shape(self):
+        return self.activation.shape
+
 
 def _use_kme_hipblaslt(device: torch.device) -> bool:
     if device.type != "cuda":

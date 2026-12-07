@@ -6206,3 +6206,303 @@ MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
 
 参照原生 `glm5.3-w4a8@5a1de24ce2` 和独立库 `Sherlolo/DeepGEMM-megamoe-w8a8@91cdff7`。该库的 W4A8 接口支持 eager；GLM H6144/topk8 经 staging helper 走 LightOp 逐 token INT8 量化。支持 capacity_num_tokens 参数的运行库可以接收当前步容量。目标容器 wheel ABI、各 rank 调用、性能与真实请求精度待验。
 
+## 2026-12-03 Qwen3.8-27B TP2 AllReduce、Gemma RMSNorm 与逐 token 量化
+
+在 `e77c0865` 的 Qwen decoder FFN 输入边界注册完成 `ATTN_TP` 求和的候选。
+目标 runner 加载模型后按层核对实际 Gemma 后端、量化 scheme 和 GateUp 投影，
+两个 rank 就支持的层与数据类型达成一致后创建通信缓冲。在可处理的调用中，
+Gluon 直接读取本地 partial 和 peer 的 IPC 缓冲，写出新的 BF16 residual，
+并向 `gate_up_proj` 交付量化激活和 `[M,1]` 的 FP32 scale。两个 rank
+各持有一组双缓冲，跨层复用，捕图之前准备，释放时先关闭 peer 映射。
+开关及模型白名单见[配置说明](configuration.md#qwen38-27b-tp2-gluon-通信与量化融合)。
+
+调优内核来自 [gfx936 INT8](https://github.com/Zhuwenbopro/hcu_kernel/blob/d6852811c0504836e93e910b030abf5f73673dce/triton_allreduce_gemma_rmsnorm/gfx936/tp2_gluon_tuned.py)
+和 [gfx938 INT8/FP8](https://github.com/Zhuwenbopro/hcu_kernel/blob/d6852811c0504836e93e910b030abf5f73673dce/triton_allreduce_gemma_rmsnorm/gfx938/quant938_release.py)。
+移植后保留按行数选择的 grid、wave 和规约顺序，插件自行管理 HIP IPC，
+并在设备同步超时时报告错误。超出缓冲容量的 batch 交回原有 FFN 准备逻辑。
+独立的 GDN 输入、Q/K 按 head 归一化与 MTP 草稿模型继续沿用各自的路径。
+
+BW47 的 gfx936 INT8 和 nmz26 的 gfx938 FP8 都用两张卡做了 eager 和
+更换输入后的 Graph replay 对照。参考路径使用 RCCL、服务默认的
+`sgl_kernel.gemma_fused_add_rmsnorm` 和 GateUp 自己的逐 token 量化函数。
+结构化输入的 12 组逐位一致。真实 checkpoint 的第一层 norm 权重配随机
+BF16 输入，`M=1/16/81/161/2049` 各跑三次，每种精度每 rank 共比较
+35,450,880 个量化值，均有 2 个值相差一级，所有 scale、residual 和两
+rank 的输出均逐位一致。上述两机覆盖 gfx936 INT8、gfx938 FP8。
+
+BW47 的 Qwen3.8 INT8 验证中，两个 rank 都为 64 个 FFN 边界完成初始化并
+分派了融合算子。较小 Graph 的启用和关闭服务各通过三个确定性问题。
+按 48 个最大请求、240 个 Mamba slot、GDN SSM replay 及 NEXTN 3/1/4
+运行时，启用和关闭服务都通过这三个问题，输出 token 一致。关闭服务
+完成并发 1、4 的短负载。
+nmz26 已验证 FP8 关闭服务的小 Graph 冒烟。指定的完整 FP8 参数在关闭
+基线加载模型时因其他服务占用全部 GPU 而显存不足，未取得完整服务 A/B。
+两机使用的预装 adapter 与插件会同时注册 SlimQuant，服务验证设置
+`HCU_SLIMQUANT=0`。仓库 L0 通过，在同一 BW47 安装环境与原始基线相比，
+全量 unittest 没有新增失败用例。
+
+### 插件 wheel 的文件组织
+
+`hcu_sglang.kernels.communication.tp2_gemma_quant` 随插件分发，包含
+gfx936、gfx938 的 Gluon 内核、公共规约、HIP IPC 和通信缓冲管理。
+`hcu_sglang.models.qwen.ffn_allreduce_quant` 负责 checkpoint 准入、数值
+后端选择以及 attention 到 GateUp 的交接。插件通过包内相对导入加载内核，
+算子使用运行环境提供的 Torch、Triton 和 HIP。模型接线还使用 adapter 提供的
+`sgl_kernel.layernorm` 和 Gemma 后端配置，由 SGLang 当前有效的 Gemma 实现
+决定 norm 的输入精度。
+
+### 更新 adapter 后的双卡验证
+
+两台节点都安装了来自 `adapter-das` 提交 `b508c4b` 的 `hcu-adapter` 和
+`sgl-kernel`，以及同一份从插件提交 `7a1e965` 构建的 wheel。在干净工作目录中
+用安装包启动，两边都复现了 adapter 和插件同时注册 `slimquant_w4a8` 的冲突。
+设置 `HCU_SLIMQUANT=0` 后由插件注册该名称，目标模型可继续使用 TP2 Gluon。
+
+新版 adapter 在两台节点的 `auto` 模式均选中 LightOp。下表将融合输出与
+RCCL、实际 Gemma 后端和 GateUp 量化的分步输出对照。每行使用相应 checkpoint
+第一层的 FFN norm 权重和随机输入，在两张卡上执行 eager 和两次更换输入的
+Graph replay，每个 rank 比较 35,450,880 个量化码。
+
+| 架构和量化 | 与分步实现相差一级的量化码 / rank | scale 与 residual | 两个 rank 的输出 |
+|---|---:|---|---|
+| gfx936 INT8 | 19 | 逐位一致 | 逐位一致 |
+| gfx938 FP8 | 6 | 逐位一致 | 逐位一致 |
+| gfx938 INT8 | 23 | 逐位一致 | 逐位一致 |
+
+gfx936 INT8 和 gfx938 FP8 另各完成 12 个结构化输入用例，量化码、scale 和
+residual 都逐位一致。屏蔽 GPU 运行的全量 unittest 共 513 项，35 项跳过，
+6 项因导入时需要可见 GPU 报错。相同的 6 项错误可在同环境的原始基线复现。
+
+BW47 的 INT8 服务在物理卡 2、3 上按 NEXTN 3/1/4、GDN SSM replay、
+240 个 Mamba slot 和 48 个最大请求运行。关闭与开启融合时，健康检查均返回
+200，三次确定性问答分别答出 42、Paris 和 2, 4, 6，每个回答的 token 序列
+在两次运行中一致。开启时两个 rank 均为 64 个 FFN 边界完成初始化并记录实际
+分派，关闭时没有分派。两台机器的 TP worker 都映射了安装包的 `native_ops`。
+
+nmz26 的 FP8 服务按 EAGLE 3/1/4、`extra_buffer`、E4M3 KV 和
+`SGLANG_KV_LAYOUT_HCU_FA=1` 启动。关闭与开启融合时，健康检查均返回 200，
+两个确定性问答分别答出 42 和 Tokyo，一次生成的 10 个 token ID 完全相同。
+开启时每个 rank 为 64 个 FFN 边界完成初始化，实际请求的 trace 在两个 rank
+分别捕获 97 和 95 个 gfx938 融合 kernel 事件。关闭服务使用物理卡 6、7，
+开启服务使用物理卡 4、5。这次对照只验证功能与输出。
+
+### 融合扩展到 MLP 输出和最终归一化
+
+两种目标 checkpoint 继续共用 `SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT`。
+缺省值开启，设置为 `0` 后各处恢复同一安装环境下的原路径。适用范围见
+[配置说明](configuration.md#qwen38-27b-tp2-gluon-通信与量化融合)。
+
+同层 `gate_up_proj` 入口继续完成 attention TP 的待求和结果。跨层入口从
+上游的 `UnreducedOutput` 读取上一层 dense MLP 的 TP partial，仅在两个通信组
+的成员顺序一致、输入行没有重新分片且没有额外 residual add 时接受。Full attention
+直接把逐 token 量化的激活交给 `qkv_proj`。GDN 在同一次 kernel 调用中额外
+写出归一化后的 BF16，供 `in_proj_ba` 使用，`in_proj_qkvz` 接收量化结果。
+归一化前写回的 BF16 residual 和供 BA 使用的 BF16 激活是两份输出。
+
+末层 dense MLP 在普通 TP 输出布局下将归约交给最终 Gemma RMSNorm。此路径
+只产生 BF16 归一化结果和更新后的 residual，LM head 沿用现有输入格式。
+每个 rank 的同组通信缓冲用于三种输出模式。模式分别预编译并对齐两张卡的
+CTA 驻留上限。整层数学与原路径的对齐使用实际 Gemma fused-add 实现。
+
+两台架构的双卡算子验证均覆盖 `M=1/4/16/65/122/129/256/2049`、三种输出
+模式及更换两批输入后的 Graph replay。以真实 checkpoint 的 norm 权重和两组
+rank BF16 输入对照 RCCL、Gemma norm 和原逐 token 量化。每种输出模式每 rank
+比较 40,581,120 个激活值。gfx936 INT8 与 gfx938 FP8 的量化值分别有 19 和
+7 个相差一个相邻码。需要 BF16 激活的模式分别有 191 和 187 个值相差 1 ULP。
+所有 scale、更新后的 residual 和跨 rank 输出在这些样本中逐位一致。
+
+两机使用同一份 `0.3.2.dev77` wheel，SHA256 为
+`8ec91ce674067926f8f0058fda66a0899fccd56a55168ab008426b9f8a36ecd0`。
+SGLang 安装版本为 0.5.22，Qwen 模型和关键 layer boundary 文件与相应 tag
+逐字节一致。[SGLang v0.5.22 源码](https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d)
+
+nmz26 在物理卡 4、5 使用同一套 FP8 EAGLE 3/1/4、E4M3 KV 配方做启停对照。
+两个确定性问题输出一致，另一条 11-token 输入请求的 32 个输出 token ID
+逐项一致。两 rank 的 prefill 都执行 128 次融合，13 张 target VERIFY 图每张
+各执行 128 次，13 张 draft 图都没有执行该融合。每张 target VERIFY 图总共有
+1,096 个 GPU kernel。
+
+BW47 在物理卡 2、3 使用原 INT8 NEXTN 3/1/4、GDN SSM replay、E5M2 KV
+配方和同一组请求做对照。三个确定性问答在开关两侧的输出 token 一致。开放式
+11-token 提示的 32 个生成 token 中前 6 个一致，开启融合的 token 序列与仅
+融合 GateUp 的上一版逐项一致。两 rank 的 prefill 都执行 128 次融合，12 张
+target VERIFY 图每张各执行 128 次，12 张 draft 图均未执行该融合。
+每张 target VERIFY 图总共有 968 个 GPU kernel。这些生成请求用于验收功能
+和开关。
+
+### MTP 草稿融合与 AITER Gemma 终点实验
+
+对同一白名单 checkpoint 内的一层 dense MTP，复用 FFN 入口和终点归一化的
+接口。`o_proj` 后的 attention TP partial 归约后与 residual 相加，对 5120
+维进行 Gemma RMSNorm，再为 `gate_up_proj` 产生逐 token INT8/FP8。
+`down_proj` 后的 TP partial 与最终 Gemma RMSNorm 合并，给 BF16 LM head
+提供归一化后的激活。进入 MTP decoder 之前的 BF16 FC 有两个独立归一化输入，
+其 embedding 归约没有这两个边界的 residual 契约。草稿与目标的 IPC 数据槽和
+信号独立，草稿每 rank 另用约 160 MiB。支持原有 DECODE、EXTEND 及草稿专用
+DRAFT_EXTEND_V2 调度。
+
+`SGLANG_HCU_QWEN38_TP2_AR_NORM_BACKEND=aiter` 为两个模型的终点归一化选择
+AITER IPC 的原生 Gemma 接口，传入原始 BF16 权重，由内核在 FP32 中执行
+`1 + weight`。Graph 通过预注册缓冲 copy-in。小输入选一阶段，超过 128 KiB
+选两阶段，两卡和输入均须满足 AITER 的 fused AR 准入。其余情况由同一终点
+入口尝试 Gluon。量化入口使用现有 Gluon。统一关闭开关同时覆盖目标、草稿和
+终点后端。[AITER Gemma 接口](https://github.com/HYGON-AI/aiter-das/blob/719082ee3ab9641bd767e114e0554fe6544e914f/aiter/dist/device_communicators/custom_all_reduce.py#L1115-L1183)
+
+双卡算子对照使用实际 MTP 权重，将 AITER 原生 Gemma 与 RCCL、当前
+LightOp Gemma 的拆分执行比较，并在 Graph 捕获后更换两次输入。gfx936 的
+终点样本每 rank 比较 10,337,280 个 BF16 值，88 个相差 1 ULP。gfx938 的
+终点样本每 rank 比较 2,196,480 个值，14 个相差 1 ULP，`M=1/4/16`
+的结果逐位一致。两边的 residual 和跨 rank 输出均逐位一致。gfx938 的
+AITER 内联 FP8 量化以 FP32 归一化结果计算 scale，模型原路径使用舍入后的
+BF16。该实验的 429 行 scale 都出现差异，最大相对误差约 0.605%。
+
+两台节点使用同一份插件 wheel，SHA256 为
+`4dbde81b3f6c25c43532d7b0cfbcd71d509c8879f735e4a94f85dea5867e2075`。
+AITER 试跑的真实生成 trace 中，每张 DRAFT 图有两轮 MTP。每个 rank 的
+每张图均执行两次 Gluon 归约、归一化与量化，以及两次 AITER 一阶段 Gemma
+归约与归一化。BW47 捕获 12 张 DRAFT 图，每张 73 个 GPU kernel。nmz26
+捕获 13 张，每张 77 个。两机每张 VERIFY 图均执行 127 次 Gluon 和一次
+AITER Gemma。nmz26 的 eager DRAFT_EXTEND 在每个 rank 分别观察到 14 次
+Gluon 和 14 次 AITER。
+
+gfx936 另用实际 MTP `post_attention_layernorm.weight` 在 `M=1/4/16/122`
+核对 Gluon INT8 的 eager 与两次改输入 Graph，共 12 个用例。每 rank 比较
+2,196,480 个量化码，其中 2 个与分步实现相差一个相邻码。scale、residual
+和跨 rank 输出逐位一致。
+
+在 nmz26 的同一 11-token 输入、32-token 输出 trace 样本中，按终点 GPU
+活动时间之和取中位数。target VERIFY 的 AITER 终点在 TP0/TP1 分别为
+20.48/20.64 µs，包含 5.92/5.76 µs 的本地 D2D copy-in。上一轮 Gluon
+终点为 9.92/9.28 µs。两个样本来自同卡、同模型的不同轮次。当前默认后端为
+Gluon，AITER 通过上述选项显式试用。尚未完成锁频重复的吞吐对比。
+
+两台服务以常规启动环境和默认 Gluon 验收。BW47 的 INT8 常规运行与 AITER
+试跑生成相同的三个短回答及 32 个开放题 token ID。nmz26 按指定 FP8
+31650 配方恢复时，第一次在 `M=122` readiness 预热遇到 HSA VMFault。
+一份首错记录的 kernel 参数与 target GDN 双输出路径一致。没有 fault PC，
+根因待查。同卡同参数第二次启动完成并通过健康检查及三条生成探针。
+
+### BF16 终点归约与归一化的独立调优
+
+两机以原有 `quantize=False` 配置为基线，对 `[M,5120]` BF16 TP2
+AllReduce、residual add 和 Gemma RMSNorm 扫描 `M=1–256`。发现轮使用真实
+target norm 权重，复测换用真实 `mtp.norm.weight` 和独立随机输入。固定频率
+后在同卡交替执行基线和候选，每个 Graph 内连续执行同一算子，单次耗时为两 rank
+GPU 事件时间的较大值除以 Graph 中的调用次数。两边分别保留原始样本和逐 M 汇总。
+
+最终新增下列几何配置，仅用于实际 LightOp FP32 残差和模式下的 BF16 输出。
+
+| 架构与模型格式 | M | 独立复测配置 |
+|---|---:|---|
+| gfx936 INT8 | 81–128 | `ceil(M/2)` CTA，每 CTA 8 waves |
+| gfx936 INT8 | 161–192 | 128 CTA，每 CTA 8 waves |
+| gfx938 FP8 | 81–98 | 每行 1 个 CTA，每 CTA 8 waves |
+
+两种架构的 BF16 输出在 `M≤256` 将平方均值的常量除法换成乘倒数，并用
+`rsqrt` 求归一化系数。以相同 grid/waves 分别编译两种算法，设备 ISA 从
+除法、倒数和平方根序列变为一条 `v_rsq_f32`。独立测试同时覆盖 target 与
+MTP 权重。新的配置按实际 kernel 二进制检查两卡的驻留容量，容量不足时尝试
+原 launch。量化输出的 dispatch 表经逐整数比较。
+
+冻结版在真实 `try_forward` 入口通过两机各 262 个 M 的 eager 和两次改输入
+Graph 校验，覆盖 `1–256` 的每个整数，以及 `257/512/1024/2048/2049/8192`。
+residual 和 rank 间结果逐位一致，归一化结果相比分步参考最大相差 1 BF16 ULP。
+最终配对性能样本如下，比例取各 M 配对中位数的几何平均。
+
+| 实测设备与频率 | M=1–256 新/旧延迟 | M=1 旧到新（µs） | M=4 旧到新（µs） | 新几何区间的组合收益 |
+|---|---:|---:|---:|---|
+| BW47 gfx936，核心 1499 MHz、HBM 1800 MHz | 0.97724 | 8.067 → 7.780 | 8.387 → 8.113 | M=81–128 下降 2.77%，M=161–192 下降 6.13% |
+| nmz26 gfx938，核心 1200 MHz、HBM 875 MHz | 0.98094 | 9.353 → 9.100 | 9.820 → 9.533 | M=81–98 下降 6.40% |
+
+计时在独立预留的物理双卡上执行，包含通信、归一化和 BF16 写回。gfx938
+初次复测在 `M=227` 测到 0.193% 的回退，使用另一份真实 norm 权重与反向行序
+重新配对后，新/旧为 0.99968，区间覆盖 1。gfx936 INT8 和 gfx938 FP8 的三种
+输出模式分别通过 108 和 117 组回归。旧量化路径的 scale、两 rank 输出和
+residual 逐位一致，量化值误差最大为一个相邻码。
+
+### 全范围算子对照与评审范围
+
+发布对照使用与本仓 `dcb6529` 六个算子文件逐字节一致的源码，以各卡两 rank
+的较大 GPU 事件耗时计算每个 M 的中位数，再取逐点加速比的几何平均。原路径
+为 AITER IPC 或 RCCL AllReduce，接 LightOp Gemma RMSNorm。量化组再执行
+LightOp 逐 token 量化。AITER 融合组的输入工作区准入到 `M=6553`，量化组用
+同一个 LightOp 接口处理 BF16 norm。原路径和 Gluon 均逐整数覆盖 `M=1–8192`。
+
+| 架构与输出 | 相对 AITER | 相对原路径 |
+|---|---:|---:|
+| gfx936 BF16 | 1.295× | 1.376× |
+| gfx936 INT8 / INT8+BF16 | 1.420× / 1.412× | 1.501× / 1.493× |
+| gfx938 BF16 | 1.329× | 1.676× |
+| gfx938 INT8 / INT8+BF16 | 1.490× / 1.473× | 1.837× / 1.817× |
+| gfx938 FP8 / FP8+BF16 | 1.424× / 1.423× | 1.755× / 1.757× |
+
+两边各抽检 27 个形状和两个 rank。Gluon 的 residual 逐位一致，scale 的最大
+相对误差为 0，BF16 norm 最大相差 1 ULP，量化最多相差 1 个相邻码。独立
+复测分别覆盖 37 和 90 个形状。gfx938 表中采用重新预留双卡后的复扫。
+[逐点数据和复现方法](https://github.com/Zhuwenbopro/hcu_kernel/tree/ecb38c2ad913eb31d776a2023186ef8a230e3564/triton_allreduce_gemma_rmsnorm)
+
+模型接线的真实请求和 trace 来自上文两轮安装包验证。`dcb6529` 的新增 BF16
+选路已验证 eager 和变输入 Graph replay，待在完整模型中复测该版本及端到端吞吐。
+
+提交评审时将这一组改动移到 `release/sglang_v0.5.22` 的 `5247451`。Qwen
+注册保留 release 现有的 GDN LoRA 路由，启用 LoRA 的 runner 使用原路径。
+FP8 激活由 release 现有的 compressed-tensors scheme 交给 `apply_fp8_linear`。
+前述模型启动、算子实测及对应版本继续作为原实验记录。
+
+## 2026-12-04 Qwen3.8-27B BF16 接入 TP2 Gluon 融合
+
+在 PR #184 的 `6228bc66` 上将未量化的 `Qwen3.8-27B` 加入单机 TP2
+白名单，支持 gfx936 和 gfx938。沿用默认开启的
+`SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT` 和实际 Gemma 后端的数值规则。
+现有 Gluon 内核完成 AllReduce、residual add 和 Gemma RMSNorm，输出仅包含
+归一化 BF16 激活和更新后的 residual。
+
+目标模型覆盖 GateUp、下一层 full attention 的 QKV 或 GDN 输入、LM head 前
+的最终归一化。GDN 的两个投影共用普通 BF16 tensor，沿用原生投影调度。
+同一 checkpoint 自带的 MTP 草稿模型覆盖 GateUp 和最终归一化。gfx936 复用
+`_allreduce_gemma_int8` 与 `_allreduce_gemma_int8_atomic`，gfx938 复用
+`_allreduce_gemma_quant_gfx938`，BF16 调用使用只输出归一化结果的特化。
+
+在同一 SGLang 0.5.22、DTK 2610 镜像运行 19 项专项回归，均通过。
+Ubuntu 24.04 的全量测试与 `6228bc66` 同为 271 项，失败与错误的测试 ID 完全一致。
+
+服务验收按 Cookbook 的两套 BF16 配方选择 KV dtype，保持融合开关缺省。
+Trace 使用单请求 4096 输入、32 输出和 NEXTN 3/1/4，逐 rank 核对 kernel 和原始文件摘要。
+
+| 节点 | 真实生成 | 每次 VERIFY Graph 融合 | 每次 DRAFT Graph 融合 |
+|---|---|---:|---:|
+| bw47 / gfx936 | 三条确定性请求通过 | 128 | 4 |
+| nmz26 / gfx938 | 三条确定性请求通过 | 128 | 4 |
+
+nmz26 两个 rank 均建立 64 个 GateUp、63 个 attention 输入和 1 个末端边界。
+bw47 首次在内置预热遇到 HSA VMFault，第二次通过内置预热后在首条文本请求出错。
+保留故障记录后，用 `--skip-server-warmup` 和 8→4096 token 的分档文本预热取得
+服务验收与 trace。
+两机 trace 均观察到每 rank 148 次 eager 融合。本轮验证覆盖 SGLang 的实际
+分派、生成和 Graph 重放。前一节保留原有量化模型实验的版本和证据。
+
+## 2026-12-04 gfx936 TP2 Gluon 双卡握手修复
+
+在 PR #184 的 `8a7f238` 上，去掉轮询上限的 Gluon CAS 循环在
+`M > 2048` 的 gfx936 路径可稳定复现挂起。BF16 抽测覆盖 `M=2049、3072、4096、8192`，
+INT8 量化输出在 `M=2049、8192` 复现，INT8 和 BF16 双输出在 `M=3072` 复现。
+两卡已收到匹配轮次的对端信号，本地轮次停在上一轮。DTK 2610 生成的机器码改变了
+CAS 结果经 LDS 发布及 CTA 屏障的控制流。
+
+gfx936 由 CTA 的 lane 0 在汇编中等待对应轮次，再由整个 CTA 同步后更新本地轮次。
+小 `M` 沿用 IPC 信号写入与 coherent load，大 `M` 保留系统范围的 release 原子交换
+和 acquire CAS。两条路径都等待对端完成握手，失联时由服务 watchdog 或进程管理器处理。
+gfx938 继续使用带轮询上限的共享实现。现有 GPU 回归的默认行数增加 `2048` 和 `2049`，
+覆盖 gfx936 两条路径的切换点。
+
+在 bw47 以正式补丁复验 BF16、只输出 INT8 及同时输出 INT8 和 BF16 的模式。
+覆盖 `M=64、2048、2049、3072、4096、8192`，小、大 `M` 的单侧晚到 1 秒用例通过，
+大 `M` INT8 各输出与原版逐位一致。真实 checkpoint 权重下，`M=2048、2049、3072`
+的三个输出模式通过 eager 和两次变输入 Graph replay。与分步 oracle 比较，
+量化码最大相差一个相邻码，BF16 归一化结果最大相差 1 ULP，scale 和 residual 逐位一致。
+
+bw47 的 Qwen3.8-27B BF16 服务通过 Graph capture、内置预热、算术请求及原先挂起的
+4096 token 请求。该请求命中 1024 个前缀缓存 token，实际 prefill 为 `M=3072`。
+19 条固定生成的输出 token 与原版逐项一致。性能与 gfx936 对端失联的服务恢复时延未测。
+
+

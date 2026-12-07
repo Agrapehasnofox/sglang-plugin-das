@@ -21,6 +21,9 @@ def _is_gfx938(device_index):
 
 
 def _supports_fusion(layer, hidden_states):
+    from hcu_sglang.models.qwen.ffn_allreduce_quant import PrequantizedFp8Input
+
+    storage = hidden_states.activation if isinstance(hidden_states, PrequantizedFp8Input) else hidden_states
     proj = layer.o_proj
     scheme = getattr(proj, "scheme", None)
     return (
@@ -29,10 +32,10 @@ def _supports_fusion(layer, hidden_states):
         and getattr(scheme, "supports_fp8_prequantized_input", False)
         and getattr(getattr(proj, "weight", None), "dtype", None) == torch.float8_e4m3fn
         and proj.input_is_parallel
-        and hidden_states.numel() > 0
-        and hidden_states.is_cuda
+        and storage.numel() > 0
+        and storage.is_cuda
         and hidden_states.dtype == torch.bfloat16
-        and _is_gfx938(hidden_states.device.index)
+        and _is_gfx938(storage.device.index)
     )
 
 

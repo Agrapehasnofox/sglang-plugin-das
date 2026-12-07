@@ -36,6 +36,14 @@ V1 已建立方法、Skill、审计/回溯工具和 CPU 测试；V2 重整架构
 
 任务完成后把规则沉淀到相应设计/操作文档，把结果写入 [交付记录](delivery-validation.md)，更新 Skill 路由和兼容范围。看板保留可追踪入口，不把已经失效的日志摘要当成后续版本的通过结论。
 
+## Qwen3.8-27B TP2 Gluon 融合（2026-12-03）
+
+`qwen38-tp2-gluon-quant` 处于评审阶段。Qwen3.8-27B Channel INT8/FP8 在
+AllReduce 和 Gemma RMSNorm 后按消费端选择逐 token 量化。2026-12-04 新增
+BF16 checkpoint 接入，目标模型与 MTP 沿用同一默认开关，交付归一化 BF16 激活。
+评审基线为 `release/sglang_v0.5.22` 的 `5247451`。
+[原有交付记录](delivery-validation.md#2026-12-03-qwen38-27b-tp2-gluon-融合) · [BF16 接入记录](hcu-sglang-development.md#2026-12-04-qwen38-27b-bf16-接入-tp2-gluon-融合)
+
 
 ## 5. plugin-v3-1028 全量迁移执行
 
