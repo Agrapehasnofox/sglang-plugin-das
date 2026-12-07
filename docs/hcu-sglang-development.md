@@ -43,7 +43,9 @@
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
 - [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
+- [2026-12-05 Mooncake L4 合入 dev4.1](#2026-12-05-mooncake-l4-合入-dev41)
 - [2026-12-05 QSA 分页确定性选点](#2026-12-05-qsa-分页确定性选点)
+- [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6161,6 +6163,120 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - 用镜像内的原始初始化函数和 HookRegistry 执行六项合同，覆盖原错误、HCU 上启用 SBO、已导入调用点、其他 MoE 标志和非 HCU 的 SM90／SM80 分支。同镜像运行新增的定向单测通过。实际 gfx936 P、D 八 rank 就绪时，`/server_info` 均报告 SBO 已启用。
 - Decode 使用 128K 输入、1,024 输出、并发 64 和模拟接受长度 3.2。关闭与开启 SBO 两轮均完成 128 个请求。开启后输出吞吐从 2,521.30 提升至 2,802.83 token/s，平均 TPOT 从 21.43 降至 19.90 ms。IFB 沿用原有配置，在相同镜像中完成六个场景和 292 个请求。本轮精度验证覆盖生成冒烟。
 
+## 2026-12-03 · DAS !27 的 Mooncake load-back 与提前发送
+
+来源为 DAS MR !27 合入点 `00d6c63895`。目标基线为 official v0.5.22
+`baa9befa3815`、adapter `1573258`、plugin `e77c086`。
+`mooncake_load_back.py` 复用目标宿主的请求私有槽位与完成裁决。
+构造每个组件和提交队列后同步各 rank 的结论，失败时取消已入队任务并
+回滚分配。PD 提前发送检查 request-private 外部加载状态，保留 staging
+第一次记录的前缀边界。现有 P/D drain、ACK 和退队生命周期继续负责回收。
+
+Windows Python 3.13 上通过 4 项目标行为测试和 9 项现有 PD 退队契约检查。
+真实 Hook apply、HCU collective、Mooncake 原生传输与生成路径需在目标镜像验证。
+
+### DAS !27 的 DFS 健康门控
+
+从 `00d6c63895` 保留独立的读写探测、超时和有效策略状态机。接入现有
+Mooncake 构造与 warmup，并通过 UnifiedRadixCache 和 Decode offload 的现有
+轮询边界同步策略。仅在实际配置 distributed DFS 时启用探测。
+显式嵌套配置先于 CLI 和环境变量。SGLang 的原生 BatchGet/BatchPut 超时码可
+立即收紧策略。本步骤保留 !27 单次探测 5 秒的配置，以便 !39 独立迁移。
+来源的 15 个 CPU 状态机用例已适配导入并通过。
+
+### DAS !27 的设备读取和等待队列 DFS 预取
+
+支持可选的按页聚合与原生 ReadPlan，并沿用官方设备读取线程和 layer-ready
+counter。目标宿主的 range metadata 继续负责目标指针，部分会话启动失败会
+执行清理，最后一层完成标志延至普通读会话释放后。兼容协商和逐层 ReadLayout
+采用 DAS !45 的公开接口，留旧包的 range 回退。
+
+等待队列通过 `Scheduler._get_new_batch_prefill_raw` 接入。调度线程形成共同
+RID 顺序并裁决准入，后台线程提前读取 DFS。预取会话用引用计数和正式读共享，
+取消的任务在底层调用结束后才释放。此实现覆盖等待队列阶段，DAS 将模型
+forward 移到线程后并发接收请求的 ingress 优化未接入。
+
+4 项 CPU 回归验证整页 I/O 元数据、部分会话启动清理、预取的会话复用和取消
+时序。HCU/DFS、ReadPlan 原生执行、各 attention rank 消息序和 GPU 数据正确性
+需在部署镜像内验证。
+
+### DAS !39 的 DFS 单次探测预算
+
+来源 `6d68ce969a`。把 plugin 配置解析的单次探测默认值提高到 25 秒。
+轮间等待、读写状态阈值、显式配置优先级和实际数据 I/O 超时保持原语义。
+同一套 DFS 健康检查 15 项通过。
+
+### DAS !45 的 Mooncake 包协商
+
+来源 `6c193ad8ef`。统一使用已迁入的 `setup_store()` 协商旧包参数和
+原生预取开关。诊断 HTTP 使用系统分配端口，旧包可关闭可选端点；
+tenant 和 SSD 放置参数缺失时明确失败。历史抽取哈希保留，适配后的
+定义另记哈希。18 项纯 CPU 包协商用例通过，真实 wheel 与 Master RPC
+仍需在部署环境验证。
+
+### DAS !45 的预取、加载与客户端指标
+
+等待队列记录入队、提交、跳过、任务结果和 ready-to-claim 延迟。Direct
+Linker 记录逻辑恢复 token 与加载耗时。SGLang HTTP 和 gRPC sidecar 暴露
+内嵌 client 推送的累计快照。接收流程继承官方 API key，保留序列去重、原子
+写入、过期摘除与失败日志。Master 统计通过原生服务端点注册接入，真实
+物理读和消费指标依赖配套原生 RPC。
+
+7 项 CPU 测试覆盖序列、非法内容、过期、TLS 参数、日志、HTTP 和 gRPC
+sidecar 认证。HTTP/gRPC 用例使用官方 v0.5.22 的真实轻量 auth 模块。
+官方 v0.5.22 的健康请求使用单请求和响应时间戳，保留其现有 heartbeat 语义。
+当前没有 forward-ingress 路径，故无此来源的 `forward_received` 样本。
+
+### DAS !45 的独立 Router 源码补丁
+
+以官方 v0.5.22 的 `baa9befa381511cd4d56f83980951e5a45fffc6d` 为基线，
+重放 `6c193ad8ef` 相对第一父提交的 7 个 `sgl-model-gateway` 文件。
+PD 选择与结果收敛采用 !45 的一次双派发，保留官方派发阶段的
+WorkerLoadGuard。SSE outcome、worker 归因与日志限流随 Router 原生包交付。
+
+在官方 SGLang 源码仓按以下步骤应用并测试。补丁文件为
+[`sglang-v0.5.22-router-mr45.patch`](../patches/sglang-v0.5.22-router-mr45.patch)。
+
+```bash
+test "$(git rev-parse HEAD)" = baa9befa381511cd4d56f83980951e5a45fffc6d
+git apply --check "$ROUTER_PATCH"
+git apply "$ROUTER_PATCH"
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::http::pd_router
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::streaming_utils
+```
+
+本轮在原样官方文件上执行了 `git apply --check`，并解析了 6 个 Rust 文件。
+当前机器缺 Cargo，未执行编译、Rust 测试及 Router wheel 构建。实际交付时
+从同一源码构建和安装独立 Router wheel，再跑单侧失败及正常流。只更新
+Python Engine wheel 的部署继续使用当前 Router 的行为。
+
+## 2026-12-05 Mooncake L4 合入 dev4.1
+
+目标分支为 `sglang_v0.5.22_dev4.1`，合入前基线为 `fca5b3e`。
+按原顺序逐条迁入 `L4_hi_cache` 上的 `d839038`、`a712e5c`、`ff367b9`、
+`1fd5633`、`7a441dc`、`298abb7`、`fd2485c` 和 `4c9d834`。
+每笔目标提交保留来源 SHA。已有 DeepSeek V4.1 的 PD 退队、SWA 请求窗口和量化改动随目标基线保留。
+
+目标分支的运行入口未注册旧 CPU Cache Hook 组。迁入 Store 参数协商时，
+在现有 Mooncake DFS 集成入口注册官方 `MooncakeStore.__init__` 的 AROUND Hook。
+它复用缓存配置的装饰逻辑，接通初始化参数协商及诊断端口配置。
+其余 CPU Cache Hook 沿用目标分支的启用状态。
+
+在 Windows 上对本次整合执行了 49 项 Mooncake 测试、3 项 Store 源码及注册入口测试、
+10 项 PD 退队测试和 6 项离线导览测试，全部通过。L0 门禁通过。
+同一环境中的全量测试由基线的 271 项增至候选分支的 323 项，
+两次运行的 3 项失败、53 项错误和 37 项跳过均对应同一批测试。
+Router 补丁在官方 v0.5.22 文件上通过应用检查与实际应用，涉及的 6 个 Rust 文件通过语法解析。
+
+真实 HCU 多卡、Mooncake DFS 读写与缓存命中、Rust Cargo 编译和独立 Router wheel 的运行仍待验证。
+参数、回退与分层部署说明见 [Mooncake L4 与 PD Router 迁移说明](mooncake-l4-migration.md)。
+
+`sglang_v0.5.22_L4_hicache` 在 release 的 `7d11ad2` 上重放 `fca5b3e` 之后的八笔 L4 提交。
+release 已压缩合入旧分支的 DeepSeek V4.1 历史，同时带有 HCU SBO 启动修复和部署示例更新。
+重放时合并两份开发记录和时间索引，按 release 的文档和测试重新生成离线导览。
+本地 L0 和 68 项 L4、PD 与导览定向用例通过。相同 Windows 环境中，
+全量测试的失败、错误和跳过项与 release 基线逐项一致。SBO 专项运行测试需要 PyTorch，本次环境缺少该依赖。
+
 ## 2026-12-05 Qwen4 paged sparse GQA head 分组
 
 基于 `release/sglang_v0.5.22@20d8fc6`。QSA decode 和 paged prefill
@@ -6200,7 +6316,13 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
 
-<<<<<<< HEAD
+## 2026-12-06 Mooncake Store 本地缓冲区接线
+
+PR #198 的代码质量检查发现构造器对 `DEFAULT_LOCAL_BUFFER_SIZE` 的隐式引用。
+构造时从宿主 SGLang 的 Mooncake Store 模块显式读取该值，并传给常规和
+standalone 两种初始化入口。两条路径继续使用宿主解析的缓冲区大小。
+CPU 回归先复现缺少隐式全局变量时的错误，再确认两个入口均收到宿主设置的值。
+
 ## GLM-5.3 CT W4A8 独立 MegaMoE eager prefill
 
 在 gfx938 EP8、MoE TP1 上显式选择 `--moe-a2a-backend megamoe`、`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe`、`--quantization compressed-tensors` 并关闭 CUDA graph。CT 专家沿原 checkpoint loader 读取 INT4 权重，转换为 HIPC 布局，使用 checkpoint 的真实 per-channel scale。共享专家单独计算，路由按物理 EP rank 合并 BF16 部分和。空本地 rank 仍参与集合通信。
@@ -6505,19 +6627,6 @@ gfx938 继续使用带轮询上限的共享实现。现有 GPU 回归的默认�
 bw47 的 Qwen3.8-27B BF16 服务通过 Graph capture、内置预热、算术请求及原先挂起的
 4096 token 请求。该请求命中 1024 个前缀缓存 token，实际 prefill 为 `M=3072`。
 19 条固定生成的输出 token 与原版逐项一致。性能与 gfx936 对端失联的服务恢复时延未测。
-
-
-=======
-## 2026-12-04 GLM PP NextN 与草稿词表并行
-
-对照官方 SGLang v0.5.22 `baa9befa3815` 和原生提交 `c5c988a649`、`c783b42e4a`。PP Prefill 使用宿主的末段单层 NextN 和跨 stage 草稿元数据传递。末段按实际持有的参数加载词嵌入。DeepGEMM 按启动时的 PP 拓扑在本段统计可用显存。HCU 的 LayerSplit 在末段共享目标池的 scratch，并为只拥有草稿层的 CP rank 登记全局 KV 层号。
-
-GLM DSA、DeepSeek V3/V3.2 在 PP 大于 1、同一 checkpoint 和 revision、EAGLE top-1 下支持 eager IFB。目标模型每轮采样一个 token，末段用相同 KV 槽更新草稿缓存。宿主显式打开 `SGLANG_ENABLE_PP_SPEC=1` 时沿用其多 token verify 及原有限制。PP 单层 NextN 在 presharded draft 或显式要求 graph 时会报错。
-
-GLM-5.3 W4A8 Decode、Channel FP8 Decode 和 FP8 IFB DP8 配方默认设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=1`。省略 VP 组大小时，插件在符合 EAGLE top-1、DP LM-head 及节点内分组条件的拓扑上优先选择 VP8，其次 VP4。显式组大小优先。初始化时用 Gloo 交换 IPC 信息，组内确认支持后预热 AITER 固定缓冲区。运行时由 AITER 收集隐藏状态、RCCL 汇总候选分数与 token ID。对照两种通信后端时固定 `--speculative-draft-lm-head-vp-size`，把环境变量设为 0 即可使用 RCCL。
-
-本地检查覆盖启动脚本与 YAML 的参数传递、VP 分组选择、末段显存查询组以及 IFB 空闲 rank 的草稿批次。目标 HCU 上的逐 rank 调用、同址换输入的图重放、真实请求性能及端到端精度仍待验证。
->>>>>>> 086a33c (feat: port GLM PP NextN and AITER draft VP to v0.5.22)
 
 ## 2026-12-04 GLM PP NextN 与草稿词表并行
 

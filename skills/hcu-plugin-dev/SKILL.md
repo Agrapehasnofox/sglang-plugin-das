@@ -31,6 +31,8 @@ description: 设计或开发 SGLang 在 HCU 上的新增融合、后端、专项
 
 ## 按需参考
 
+Mooncake L4、DFS 与 PD Router 的组合基线、CLI 和验证范围见 [迁移说明](../../docs/mooncake-l4-migration.md)。
+
 | 任务 | 读取 |
 |---|---|
 | 查询已有接口/状态故障的排查经验 | [开发经验与故障案例索引](../../docs/development-methodology.md) |

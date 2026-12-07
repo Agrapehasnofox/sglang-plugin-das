@@ -177,6 +177,7 @@
       "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
       "source_definition_sha256": "8b9bbbb687fe8dfed9f5f8cd3aaaf23340b257c2a2aed337c4d1bdfc47e69d20",
       "owned_symbol": "MooncakeGlue._get_mooncake_client_http_port",
+      "adapted_definition_sha256": "0c0b9c8d65b886a5a1102a70f77769153311be0d94ad8ee9f279433c84be88fe",
       "helper": false
     },
     {
@@ -217,6 +218,7 @@
       "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
       "source_definition_sha256": "07cb8ff0f7a0174abdd35fa0733b80788339de5f430cff84c996d12379f7aa5c",
       "owned_symbol": "MooncakeStore.__init__",
+      "adapted_definition_sha256": "39a86f2638ba501e441702726f015dd43101d9495e4c42c3ad1843cf94a1653c",
       "helper": false
     },
     {

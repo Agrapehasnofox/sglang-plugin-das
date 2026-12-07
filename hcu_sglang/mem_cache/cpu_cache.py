@@ -143,6 +143,10 @@ def _make_hook(module_name, class_name, donor, method, helpers):
             return original(*args, **kwargs)
         if bound is None:
             bound = _bind(vars(donor)[method], namespace)
+        if donor is cpu_cache_methods.MooncakeStore and method == "__init__":
+            args[0]._hcu_storage_config = (
+                args[1] if len(args) > 1 else kwargs.get("storage_config")
+            )
         return bound(*args, **kwargs)
 
     return around

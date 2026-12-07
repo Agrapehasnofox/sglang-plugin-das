@@ -318,21 +318,21 @@ class CpuCacheTests(unittest.TestCase):
     def mooncake(self, name, **namespace):
         return self.method(M.MooncakeStore, name, **namespace)
 
-    def test_mooncake_client_http_port_follows_process_rank(self):
+    def test_mooncake_client_http_port_is_os_assigned(self):
         envs = S(MOONCAKE_CLIENT_METRICS_PORT_BASE=S(get=lambda: 12000))
         port = self.method(M.MooncakeGlue, "_get_mooncake_client_http_port", envs=envs)
         dist = S(is_available=lambda: True, is_initialized=lambda: False)
         with patch.object(torch, "distributed", dist):
-            self.assertEqual(port(), 12000)
+            self.assertEqual(port(), 0)
             dist.is_initialized = lambda: True
             dist.get_rank = lambda: 3
             dist.get_world_size = lambda: 2
-            self.assertEqual(port(), 12003)
-            self.assertEqual(port(1), 12005)
+            self.assertEqual(port(), 0)
+            self.assertEqual(port(1), 0)
         kwargs = self.method(M.MooncakeGlue, "_get_mooncake_client_http_setup_kwargs", envs=envs, _get_mooncake_client_http_port=port)
         with patch.object(torch, "distributed", dist):
             self.assertEqual(kwargs(False), {})
-            self.assertEqual(kwargs(True), {"enable_client_http_server": True, "client_http_port": 12003})
+            self.assertEqual(kwargs(True), {"enable_client_http_server": True, "client_http_port": 0})
 
     def test_mooncake_config_protocol_falls_back_to_environment(self):
         captured = {}
@@ -408,7 +408,7 @@ class CpuCacheTests(unittest.TestCase):
             self.assertEqual(setup_kwargs(False), {})
             self.assertEqual(
                 setup_kwargs(True),
-                {"enable_client_http_server": True, "client_http_port": 12000},
+                {"enable_client_http_server": True, "client_http_port": 0},
             )
         sentinel = object()
         namespace["_get_mooncake_client_http_port"] = sentinel

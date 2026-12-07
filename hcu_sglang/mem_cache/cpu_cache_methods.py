@@ -1051,14 +1051,8 @@ class UnifiedCacheLinkerWrapper:
 
 class MooncakeGlue:
     def _get_mooncake_client_http_port(dp_rank: Optional[int] = None) -> int:
-        """Return a metrics port unique to this physical scheduler process."""
-        base_port = envs.MOONCAKE_CLIENT_METRICS_PORT_BASE.get()
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            global_rank = torch.distributed.get_rank()
-            if dp_rank is not None:
-                global_rank += dp_rank * torch.distributed.get_world_size()
-            return base_port + global_rank
-        return base_port
+        """Return the OS-assigned client HTTP metrics port option."""
+        return 0
     def _get_mooncake_client_http_setup_kwargs(
         enable_client_http_server: bool, dp_rank: Optional[int] = None
     ) -> dict[str, Any]:
@@ -1208,6 +1202,10 @@ class MooncakeStore:
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
     ):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            DEFAULT_LOCAL_BUFFER_SIZE,
+        )
+
         MooncakeBaseStore.__init__(self)
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (
@@ -1358,41 +1356,29 @@ class MooncakeStore:
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                while True:
-                    try:
-                        ret_code = self.store.setup(
-                            client_hostname,
-                            self.config.metadata_server,
-                            per_rank_global_segment_size,
-                            DEFAULT_LOCAL_BUFFER_SIZE,  # Zero copy interface does not need local buffer
-                            self.config.protocol,
-                            device_name,
-                            self.config.master_server_address,
-                            transfer_engine,
-                            **setup_kwargs,
-                        )
-                        break
-                    except TypeError as e:
-                        unsupported_kwargs = [
-                            key for key in list(setup_kwargs) if key in str(e)
-                        ]
-                        if not unsupported_kwargs:
-                            raise
-                        if "tenant_id" in unsupported_kwargs:
-                            raise RuntimeError(
-                                "The installed Mooncake version does not support "
-                                "tenant_id in MooncakeDistributedStore.setup(). "
-                                "Please upgrade Mooncake to use non-default "
-                                "Mooncake tenants with SGLang."
-                            ) from e
-                        logger.warning(
-                            "The installed Mooncake version does not support the "
-                            f"{', '.join(unsupported_kwargs)} parameter(s) in setup(). "
-                            f"Retrying without {', '.join(unsupported_kwargs)}. "
-                            "Please upgrade Mooncake to enable SSD offload support."
-                        )
-                        for key in unsupported_kwargs:
-                            setup_kwargs.pop(key, None)
+                from sglang.srt.runtime_context import get_server_args
+                from hcu_sglang.mem_cache.mooncake_compat import setup_store
+
+                try:
+                    server_args = get_server_args()
+                except ValueError:
+                    server_args = None
+                if not getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False):
+                    setup_kwargs["enable_dfs_prefetch"] = False
+                ret_code = setup_store(
+                    self.store,
+                    (
+                        client_hostname,
+                        self.config.metadata_server,
+                        per_rank_global_segment_size,
+                        DEFAULT_LOCAL_BUFFER_SIZE,
+                        self.config.protocol,
+                        device_name,
+                        self.config.master_server_address,
+                        transfer_engine,
+                    ),
+                    setup_kwargs,
+                )
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"

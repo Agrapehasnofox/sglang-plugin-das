@@ -2915,6 +2915,10 @@ class SchedulerDisaggregationPrefillMixin:
         if req.pending_bootstrap:
             return
 
+        linker = getattr(getattr(self, "tree_cache", None), "linker", None)
+        if req.rid in getattr(linker, "private_load_indices", ()):
+            return
+
         # Device-resident prefix only; page-aligned so start_send_idx stays exact.
         cached_end = (
             req.early_send_prefix_end
