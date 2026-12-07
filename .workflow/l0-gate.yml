@@ -2,6 +2,7 @@
 name: hcu-plugin-tooling-l0
 commands:
   - python3 tools/build_migration_plan.py --check
-  - python3 tools/build_guide.py --check
+  # architecture.html 快照不再要求提交前重建（见 .gitattributes）：合并冲突时保留当前分支版本，
+  # 由维护者在基分支合并后统一运行 python3 tools/build_guide.py 重建，--check 用于事后核对。
   - python3 ci/l0_gate.py
   - python3 -m unittest discover -s tests -v

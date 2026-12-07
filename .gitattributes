@@ -1,0 +1,5 @@
+# 开发台账为尾部追加式：union 驱动让相邻追加自动合并，不再互相冲突
+docs/hcu-sglang-development.md merge=union
+# architecture.html 为生成快照：合并冲突时保留当前分支版本，由维护者在基分支合并后统一重建
+# 模式锚定仓库根目录，避免命中手工维护的 templates/architecture.html
+/architecture.html -merge

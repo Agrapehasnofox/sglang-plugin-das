@@ -73,9 +73,9 @@ nightly 在构建期把版本打成 `<pyproject 版本>+hcu.<YYMMDDHHMM>.g<commi
 
 ## 网页快照维护
 
-[离线导览](../architecture.html) 内嵌当前文档与 Skill 内容，不在浏览时读取外部网络。修改共享文件或 [网页模板](../templates/architecture.html) 后，运行 `python3 tools/build_guide.py` 重新生成，随后运行 `python3 tools/build_guide.py --check`；后者只读比较，快照过期时非零退出。完整原文仍在 docs/skills/tools 等目录维护，不直接手改生成页。
+[离线导览](../architecture.html) 内嵌当前文档与 Skill 内容，不在浏览时读取外部网络。快照不再要求在 PR 内重建：PR 合入基分支后由维护者统一运行 `python3 tools/build_guide.py` 重建并提交；`--check` 只读比较，用于事后核对快照与共享内容是否同步，过期时非零退出。`.gitattributes` 将 `architecture.html` 标记为 `-merge`，合并冲突时保留当前分支版本，避免生成物被逐块错误合并。完整原文仍在 docs/skills/tools 等目录维护，不直接手改生成页。
 
-浏览器或 DOM 验证覆盖页面内跳转、文档章节链接、搜索与无结果状态、请求复制反馈、移动导航和历史返回；实际视觉渲染与 DOM 测试分别记录，不以语法或链接检查代替渲染结论。当前 runner 配方包含快照检查，接入平台后才形成自动 CI。
+浏览器或 DOM 验证覆盖页面内跳转、文档章节链接、搜索与无结果状态、请求复制反馈、移动导航和历史返回；实际视觉渲染与 DOM 测试分别记录，不以语法或链接检查代替渲染结论。快照检查不在 L0 runner 配方内：过期快照由维护者在合入基分支后重建，并用 `--check` 事后核对；接入平台后才形成自动 CI。
 
 模块迁移规划页另由 `python3 tools/build_migration_plan.py --check` 检查计划定义、保存的源码盘点与 HTML 是否一致；该命令不重新访问输入仓库。三份来源版本变化后按 [规划维护指南](sglang-das-migration-plan.md#4-重新采集与维护) 显式重新采集，不能把缓存页面通过当作当前源码已审计。
 

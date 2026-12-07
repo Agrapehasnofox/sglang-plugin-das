@@ -5,7 +5,7 @@
 adapter 与 plugin 独立开发、运行时可组合；实现归属按 docs/governance.md 拆分，不能把两仓部署解释成二选一。跨仓目标、加载顺序、配置及有效基线回退必须单独验证。
 文档按 docs/README.md 的术语与编写规范统一标题、用途、范围、执行/检查和当前/规划状态，新增入口同步导航与 Skill；功能文档需说明对应 Skill 的输入、调用及交付边界。
 共享文件使用相对路径或显式路径变量；本机位置放 ignored .env，配置方式见 docs/configuration.md。历史来源位置使用脱敏占位符，保留原始版本、文件哈希与验证边界；不改写 ignored 原始日志。
-修改工具后运行 python3 ci/l0_gate.py 与 python3 -m unittest discover -s tests -v（Python 3.10+）。文档/skill 修改执行结构、链接/锚点和元信息检查；共享内容修改后用 python3 tools/build_guide.py 重建导览，再用 --check 检查快照；图文导览还需检查实际浏览器渲染、交互与窄屏布局；检查受阻时记录原因和未验证项，不以 DOM 检查代替截图验收。
+修改工具后运行 python3 ci/l0_gate.py 与 python3 -m unittest discover -s tests -v（Python 3.10+）。文档/skill 修改执行结构、链接/锚点和元信息检查；共享内容修改不再要求 PR 内重建导览快照（由维护者在合入基分支后统一重建，见 docs/ci.md「网页快照维护」）；图文导览还需检查实际浏览器渲染、交互与窄屏布局；检查受阻时记录原因和未验证项，不以 DOM 检查代替截图验收。
 审计可记录脏输入，回溯必须拒绝脏输入；不清理来源仓库来迎合工具。历史运行证据不能记作本次验证，V1 来源 JSON 保留快照语义。
 协作、提交与证据要求见 docs/contributing.md；当前门禁和后续规划见 docs/ci.md。
 
