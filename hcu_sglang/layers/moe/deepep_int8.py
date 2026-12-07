@@ -128,6 +128,8 @@ def _is_w8a8_int8_deepgemm_quant(
 def forward_groupgemm_w8a8_int8_contiguous(
     self,
     dispatch_output: DeepEPNormalDispatchOutput,
+    *,
+    contiguous_shuffle_unique: int | None = None,
 ):
     (
         hidden_states,
@@ -215,7 +217,15 @@ def forward_groupgemm_w8a8_int8_contiguous(
     if not counts_are_aligned:
         gateup_output.zero_()
 
-    if (
+    if contiguous_shuffle_unique is not None:
+        m_grouped_i8_gemm_nt_contiguous(
+            input_tensor,
+            w13_weight_int8,
+            gateup_output,
+            m_indices,
+            shuffle_unique=contiguous_shuffle_unique,
+        )
+    elif (
         self.deepep_mode.is_normal()
         or self.use_int8_w8a8_deepgemm_asm
         or self.use_pair32_w8a8_int8_deepgemm
@@ -253,7 +263,15 @@ def forward_groupgemm_w8a8_int8_contiguous(
         all_tokens, K
     )
 
-    if (
+    if contiguous_shuffle_unique is not None:
+        m_grouped_i8_gemm_nt_contiguous(
+            (q_a2_all, q_a2_scale),
+            w2_weight_int8,
+            down_output,
+            m_indices,
+            shuffle_unique=contiguous_shuffle_unique,
+        )
+    elif (
         self.deepep_mode.is_normal()
         or self.use_int8_w8a8_deepgemm_asm
         or self.use_pair32_w8a8_int8_deepgemm
@@ -411,21 +429,30 @@ def forward_groupgemm_w8a8_int8_masked(
     return down_output
 
 
-def configure_layer(layer, quant_config):
-    from hcu_sglang.utils.detection import is_hcu
-    from sglang.srt.utils import get_bool_env_var
-    layer.use_int8_w8a8_deepgemm = is_hcu() and get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE") and _is_w8a8_int8_deepgemm_quant(layer, quant_config)
+def configure_layer(layer, quant_config, *, enabled=None):
+    if enabled is None:
+        from hcu_sglang.utils.detection import is_hcu
+        from sglang.srt.utils import get_bool_env_var
+
+        enabled = (
+            is_hcu()
+            and get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+            and _is_w8a8_int8_deepgemm_quant(layer, quant_config)
+        )
+    layer.use_int8_w8a8_deepgemm = enabled
     if layer.use_int8_w8a8_deepgemm:
         layer.use_int8_w8a8_deepgemm_asm = use_int8_deepgemm_asm()
         layer.use_pair32_w8a8_int8_deepgemm = is_hcu_pair32_int8() and not layer.use_int8_w8a8_deepgemm_asm
         layer.use_w8a8_marlin = False
 
 
-def run_moe_core(layer, dispatch_output):
+def run_moe_core(layer, dispatch_output, *, contiguous_shuffle_unique=None):
     from sglang.srt.layers.moe.token_dispatcher import DispatchOutputChecker
     from hcu_sglang.layers.moe import deepep_current as D
     if DispatchOutputChecker.format_is_deepep_normal(dispatch_output):
-        output = forward_groupgemm_w8a8_int8_contiguous(layer, dispatch_output)
+        output = forward_groupgemm_w8a8_int8_contiguous(
+            layer, dispatch_output, contiguous_shuffle_unique=contiguous_shuffle_unique,
+        )
         wrapper = D.DeepEPNormalCombineInput
     elif DispatchOutputChecker.format_is_deepep_ll(dispatch_output):
         output = forward_groupgemm_w8a8_int8_masked(layer, dispatch_output)

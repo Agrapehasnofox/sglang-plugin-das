@@ -7,12 +7,62 @@ from compressed_tensors.quantization import QuantizationStrategy
 from torch.nn.parameter import Parameter
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from hcu_sglang.layers.moe.deepep_fp8 import get_deepgemm_marlin_weight_pack_fn
+from hcu_sglang.layers.moe.deepep_fp8 import (
+    _get_deepgemm_shuffle_unique,
+    get_deepgemm_marlin_weight_pack_fn,
+)
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.utils import set_weight_attrs
 from hcu_sglang.layers.quantization.lightop_int8_marlin import get_w8a8_int8_marlin_weights
 
 logger = logging.getLogger(__name__)
+
+def _prepare_moridas_auto_weights(layer, dispatcher):
+    from hcu_sglang.layers.moe import mori_das
+
+    #moridas HighThroughput fusmoe
+    if isinstance(dispatcher.normal, mori_das.MoriDasHighThroughputFuseMoEDispatcher):
+        if getattr(layer, "_mori_fusemoe_weights_prepared", False):
+            return
+        from hcu_sglang.layers.moe.mori_fusemoe import prepare_weights
+        prepare_weights(layer)
+        layer._moridas_auto_weights_prepared = True
+        return
+
+    if getattr(layer, "_moridas_auto_weights_prepared", False):
+        return
+    from deepgemm import marlin_i8_contiguous_weight, marlin_i8_masked_weight
+
+    need_normal = dispatcher.normal is not None
+    need_low_latency = dispatcher.low_latency is not None
+
+    # now just deal with HighThroughput
+    shuffle_unique = _get_deepgemm_shuffle_unique()[0] if need_low_latency else 0
+    
+    for name in ("w13_weight", "w2_weight"):
+        weight = getattr(layer, name).contiguous()
+        # only supprot low_latency now to w6 laoyut
+        if shuffle_unique == 1:
+            # IFB uses the same packed weights in both GEMM kernels.
+            normal_weight = ll_weight = marlin_i8_contiguous_weight(
+                weight, shuffle_unique=shuffle_unique
+            )
+        else:
+            # PD mode The distinct packers can reorder their input in place.
+            if need_low_latency:
+                ll_weight = marlin_i8_masked_weight(
+                    weight.clone() if need_normal else weight, shuffle_unique=0
+                )
+            if need_normal:
+                normal_weight = marlin_i8_contiguous_weight(weight, shuffle_unique=0)
+        if need_normal:
+            layer.register_buffer(
+                f"{name}_deepgemm", normal_weight.detach(), persistent=False
+            )
+        packed_weight = ll_weight if need_low_latency else normal_weight
+        setattr(layer, name, Parameter(packed_weight, requires_grad=False))
+    layer._moridas_auto_weights_prepared = True
+
 
 class CompressedTensorsMarlinMoEMethod(FusedMoEMethodBase):
     @staticmethod
@@ -127,18 +177,30 @@ class CompressedTensorsW8A8Int8MarlinMoEMethod(CompressedTensorsMarlinMoEMethod)
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from hcu_sglang.layers.moe import mori_das
 
-        # MoriDAS currently supports only its own packed layout, not the
-        # DeepEP-specific INT8 weight preparation path.
+        dispatcher = getattr(layer, "dispatcher", None)
+
+        # moridas auto include HighThroughput and lowlantcy
+        if isinstance(dispatcher, mori_das.MoriDasAutoDispatcher):
+            _prepare_moridas_auto_weights(layer, dispatcher)
+            return
+
+        # moridas HighThroughputFuseMoE contiguous weight
+        if isinstance(dispatcher, mori_das.MoriDasHighThroughputFuseMoEDispatcher):
+            from hcu_sglang.layers.moe.mori_fusemoe import prepare_weights
+            prepare_weights(layer)
+            return
+
+        # moridas HighThroughputDeepgemm contiguous weight reuse deepep method
         if getattr(layer, "use_int8_w8a8_deepgemm", False) and not isinstance(
-            getattr(layer, "dispatcher", None), mori_das.MoriDasDispatcher
+            dispatcher, mori_das.MoriDasLowLatencyDispatcher
         ):
             from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import (
                 prepare_w8a8_int8_deepgemm_weights,
             )
-
             prepare_w8a8_int8_deepgemm_weights(layer)
             return
-
+        
+        # The fixed low-latency MoriDAS dispatcher uses the original packed layout.
         if self.use_deepep:
             pack_fn = get_deepgemm_marlin_weight_pack_fn("int8")
 

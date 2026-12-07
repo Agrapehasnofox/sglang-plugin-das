@@ -631,12 +631,13 @@ def around_ep_init(original, layer, *args, **kwargs):
         import inspect
         from hcu_sglang.layers.moe import mori_das
         from hcu_sglang.layers.moe.deepep_int8 import configure_layer
+
         bound = inspect.signature(original).bind(layer, *args, **kwargs)
-        configure_layer(layer, bound.arguments.get("quant_config"))
-        if isinstance(
-            getattr(layer, "dispatcher", None), mori_das.MoriDasDispatcher
-        ):
+        quant_config = bound.arguments.get("quant_config")
+        if mori_das.configure_ep_layer(layer, quant_config):
             return result
+
+        configure_layer(layer, quant_config)
         if (
             getattr(layer, "use_int8_w8a8_deepgemm", False)
             and hasattr(layer.dispatcher, "set_quant_config")
@@ -674,9 +675,41 @@ def around_process_weights(original, scheme, layer):
 def around_run_moe_core(original, layer, dispatch_output, *args, **kwargs):
     from hcu_sglang.layers.moe import mori_das
 
-    # MoriDAS output uses its own masked INT8 ABI and matching GEMM/combine path.
-    if isinstance(getattr(layer, "dispatcher", None), mori_das.MoriDasDispatcher):
+    dispatcher = getattr(layer, "dispatcher", None)
+    is_auto = isinstance(dispatcher, mori_das.MoriDasAutoDispatcher)
+
+    #moridas_deepgemm
+    if isinstance(dispatcher, mori_das.MoriDasHighThroughputDeepGemmDispatcher) or (
+        is_auto and isinstance(dispatch_output, mori_das.DeepEPNormalDispatchOutput)
+    ):
+        from hcu_sglang.layers.moe.deepep_int8 import run_moe_core
+        if is_auto:
+            if not getattr(layer, "_moridas_auto_weights_prepared", False):
+                raise ValueError("MoriDAS auto requires SlimQuant Marlin W8A8 INT8 weights")
+            shuffle_unique = (
+                _get_deepgemm_shuffle_unique()[0]
+                if dispatcher.low_latency is not None else 0
+            )
+            return run_moe_core(
+                layer, dispatch_output, contiguous_shuffle_unique=shuffle_unique
+            )
+        return run_moe_core(layer, dispatch_output)
+
+    #moridas_lowlantcy
+    if isinstance(dispatcher, mori_das.MoriDasLowLatencyDispatcher) or (
+        is_auto and isinstance(dispatch_output, mori_das.DeepEPLLDispatchOutput)
+    ):
+        if is_auto and not getattr(layer, "_moridas_auto_weights_prepared", False):
+            raise ValueError("MoriDAS auto requires SlimQuant Marlin W8A8 INT8 weights")
         return mori_das.run_moe_core(layer, dispatch_output)
+
+    #moridas_fusemoe
+    if isinstance(dispatcher, mori_das.MoriDasHighThroughputFuseMoEDispatcher) or (
+        is_auto and isinstance(dispatch_output, mori_das.MoriFuseMoEDispatchOutput)
+    ):
+        from hcu_sglang.layers.moe.mori_fusemoe import run_moe_core
+        return run_moe_core(layer, dispatch_output)
+
     if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_ct_w4a8_hipc", False):
         from hcu_sglang.layers.moe.ct_w4a8 import run_moe_core
         return run_moe_core(layer, dispatch_output)

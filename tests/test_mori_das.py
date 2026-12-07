@@ -4,6 +4,8 @@
 import os
 import sys
 import unittest
+from contextlib import ExitStack, contextmanager
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -55,6 +57,920 @@ class MoriDasTest(unittest.TestCase):
         else:
             os.environ[mori_das._BACKEND_ENV] = self.previous
 
+
+    @contextmanager
+    def _prefill_runtime(self, chunk=16384, cp=8, dp=1, strategy="interleave"):
+        from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="unused-capacity-test", tp_size=8, attn_cp_size=cp,
+            attn_dp_size=dp, enable_prefill_cp=cp > 1,
+            cp_strategy=strategy if cp > 1 else None,
+            chunked_prefill_size=chunk, max_prefill_tokens=32768,
+        )
+        context = RuntimeContext(parallel=ParallelContext())
+        context.set_server_args(args)
+        with use_context(context), patch.dict(os.environ):
+            os.environ.pop("SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK", None)
+            yield context
+
+    @contextmanager
+    def _high_throughput_handles(self):
+        config = Mock()
+        handles = []
+
+        def make_op(cfg):
+            op = Mock(
+                return_local_routes=config.call_args.kwargs["return_local_routes"],
+                intranode_early_counts=False,
+            )
+            handles.append(op)
+            return op
+
+        mori = SimpleNamespace(ops=SimpleNamespace(
+            EpDispatchCombineConfig=config,
+            EpDispatchCombineOp=make_op,
+            EpDispatchCombineKernelType=SimpleNamespace(IntraNode="IntraNode"),
+        ))
+        with (
+            patch.dict(sys.modules, {"mori": mori}),
+            patch.dict(os.environ, {"MORI_EP_INTRANODE_EARLY_COUNTS": "0"}),
+            patch.object(mori_das, "_OPS", {}),
+            patch.object(mori_das, "_initialize_shmem", return_value="capacity_test"),
+            patch.object(torch.distributed, "barrier"),
+        ):
+            yield config, handles
+
+    def test_high_throughput_launch_mode_defaults_to_manual_and_respects_auto(self):
+        key = "MORI_EP_LAUNCH_CONFIG_MODE"
+        group = SimpleNamespace(world_size=8, rank_in_group=0)
+        for cls in (mori_das.MoriDasHighThroughputDeepGemmDispatcher,
+                    mori_das.MoriDasHighThroughputFuseMoEDispatcher):
+            for mode in (None, "AUTO"):
+                with self.subTest(backend=cls.gemm_backend, mode=mode):
+                    with self._prefill_runtime(), self._high_throughput_handles():
+                        if mode is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = mode
+                        cls(group, 2, 16, 2, 4, torch.bfloat16)
+                        self.assertEqual(os.environ[key], mode or "MANUAL")
+
+    def test_high_throughput_capacity_follows_prefill_budget(self):
+        classes = (
+            mori_das.MoriDasHighThroughputDeepGemmDispatcher,
+            mori_das.MoriDasHighThroughputFuseMoEDispatcher,
+        )
+        for cls in classes:
+            for chunk, expected in ((16384, 2048), (32768, 4096), (65536, 8192),
+                                    (16385, 2056), (7, 8)):
+                with self.subTest(backend=cls.gemm_backend, chunk=chunk):
+                    with self._prefill_runtime(chunk), self._high_throughput_handles() as (config, _):
+                        dispatcher = cls(SimpleNamespace(world_size=8, rank_in_group=0),
+                                         2, 16, 2, 4, torch.bfloat16)
+                        self.assertEqual(dispatcher.max_tokens, expected)
+                        self.assertEqual(config.call_args.kwargs["max_num_inp_token_per_rank"], expected)
+
+    def test_high_throughput_reads_resolved_dp_budget_and_rekeys_handles(self):
+        from sglang.srt.runtime_context import get_schedule, get_server_args
+
+        with self._prefill_runtime(32768, cp=1, dp=8) as context:
+            context.override("capacity-test: DP-resolved budget", chunked_prefill_size=4096)
+            self.assertEqual(get_server_args().chunked_prefill_size, 32768)
+            self.assertEqual(get_schedule().chunked_prefill_size, 4096)
+            with self._high_throughput_handles() as (config, handles):
+                group = SimpleNamespace(world_size=8, rank_in_group=0)
+                cls = mori_das.MoriDasHighThroughputDeepGemmDispatcher
+                first = cls(group, 2, 16, 2, 4, torch.bfloat16)
+                context.override("capacity-test: next deployment budget", chunked_prefill_size=8192)
+                second = cls(group, 2, 16, 2, 4, torch.bfloat16)
+                self.assertEqual((first.max_tokens, second.max_tokens), (4096, 8192))
+                self.assertEqual(len(handles), 2)
+                self.assertIsNot(first.mori_op, second.mori_op)
+
+    def test_high_throughput_dispatch_accepts_4096_but_checks_allocated_capacity(self):
+        with self._prefill_runtime(32768), self._high_throughput_handles() as (_, handles):
+            dispatcher = mori_das.MoriDasHighThroughputDeepGemmDispatcher(
+                SimpleNamespace(world_size=8, rank_in_group=0), 2, 16, 2, 4, torch.bfloat16,
+            )
+            op = handles[0]
+            op.dispatch.return_value = (
+                torch.empty(0, 4, dtype=torch.int8), torch.empty(0, 2),
+                torch.empty(0, 1), torch.empty(0, 2, dtype=torch.int32),
+                torch.tensor([0, 0, 0]),
+            )
+            op.combine.return_value = torch.ones(4096, 4, dtype=torch.bfloat16), None
+            ids = torch.zeros(4096, 2, dtype=torch.int64)
+            topk = SimpleNamespace(topk_ids=ids, topk_weights=torch.ones(4096, 2))
+            output = dispatcher.dispatch(torch.ones(4096, 4, dtype=torch.bfloat16), topk)
+            self.assertEqual(op.dispatch.call_args.args[0].shape[0], 4096)
+            result = dispatcher.combine(mori_das.DeepEPNormalCombineInput(
+                torch.empty(0, 4, dtype=torch.bfloat16), output.topk_ids, output.topk_weights,
+            ))
+            self.assertEqual(result.shape[0], 4096)
+            with self.assertRaisesRegex(ValueError, "at most 4096"):
+                dispatcher.dispatch(torch.ones(4097, 4, dtype=torch.bfloat16), topk)
+            self.assertEqual(op.dispatch.call_count, 1)
+
+    def test_high_throughput_capacity_override_and_unchunked_prefill(self):
+        with self._prefill_runtime(32768), self._high_throughput_handles() as (config, _):
+            with patch.dict(os.environ, {"SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "3072"}):
+                dispatcher = mori_das.MoriDasHighThroughputFuseMoEDispatcher(
+                    SimpleNamespace(world_size=8, rank_in_group=0), 2, 16, 2, 4, torch.bfloat16,
+                )
+                self.assertEqual(dispatcher.max_tokens, 3072)
+                self.assertEqual(config.call_args.kwargs["max_num_inp_token_per_rank"], 3072)
+        with self._prefill_runtime(-1), self._high_throughput_handles():
+            with patch("sglang.srt.runtime_context.process_model_config",
+                       return_value=SimpleNamespace(context_len=65536)):
+                dispatcher = mori_das.MoriDasHighThroughputDeepGemmDispatcher(
+                    SimpleNamespace(world_size=8, rank_in_group=0), 2, 16, 2, 4, torch.bfloat16,
+                )
+                self.assertEqual(dispatcher.max_tokens, 8192)
+
+    def test_intranode_normal_dispatch_and_unweighted_combine(self):
+        group = SimpleNamespace(world_size=8, rank_in_group=3)
+        op = Mock(return_local_routes=True)
+        config = Mock()
+        mori = SimpleNamespace(ops=SimpleNamespace(
+            EpDispatchCombineConfig=config,
+            EpDispatchCombineOp=Mock(return_value=op),
+            EpDispatchCombineKernelType=SimpleNamespace(IntraNode="IntraNode"),
+        ))
+        x = torch.ones(3, 4, dtype=torch.int8)
+        scale = torch.ones(3, 1)
+        local_ids = torch.tensor([[0, -1], [1, -1], [0, -1]], dtype=torch.int32)
+        route_weights = torch.ones(3, 2)
+        op.dispatch.return_value = x, route_weights, scale, local_ids, torch.tensor([1, 257, 2])
+        op.combine.return_value = torch.arange(8, dtype=torch.bfloat16).view(2, 4), None
+
+        with (
+            patch.dict(sys.modules, {"mori": mori}),
+            patch.dict(os.environ, {"SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "2048"}),
+            patch.object(mori_das, "_OPS", {}),
+            patch.object(mori_das, "_initialize_shmem", return_value="ep8_test"),
+            patch.object(torch.distributed, "barrier"),
+        ):
+            dispatcher = mori_das.MoriDasHighThroughputDeepGemmDispatcher(
+                group, 2, 16, 2, 4, torch.bfloat16,
+            )
+        self.assertEqual(config.call_args.kwargs["dispatch_quant_type"], "int8")
+        self.assertTrue(config.call_args.kwargs["return_local_routes"])
+        ids = torch.tensor([[6, 1]])
+        topk = SimpleNamespace(topk_ids=ids, topk_weights=torch.ones(1, 2))
+        hidden = torch.ones(1, 4, dtype=torch.bfloat16)
+        valid = op.dispatch.return_value
+        op.dispatch.side_effect = [(*valid[:-1], torch.tensor([2])), valid]
+        with self.assertRaisesRegex(RuntimeError, "requires per-expert counts"):
+            dispatcher.dispatch(hidden, topk)
+        dispatched = dispatcher.dispatch(hidden, topk)
+        self.assertEqual(dispatched.num_recv_tokens_per_expert, [256, 512])
+        self.assertTrue(torch.equal(dispatched.hidden_states, x[:2]))
+        self.assertEqual(dispatched.topk_ids.dtype, torch.int64)
+        self.assertTrue(dispatched.topk_ids.is_contiguous())
+        self.assertTrue(torch.equal(dispatched.topk_ids, local_ids[:2]))
+        source_ids = op.dispatch.call_args.args[3]
+        self.assertEqual(source_ids.dtype, torch.int32)
+        self.assertTrue(torch.equal(source_ids, ids))
+        self.assertEqual(op.dispatch.call_args.kwargs, {"block_num": 288, "warp_per_block": 14})
+
+        partial = torch.ones(2, 4, dtype=torch.bfloat16)
+        output = dispatcher.combine(mori_das.DeepEPNormalCombineInput(
+            partial, dispatched.topk_ids, dispatched.topk_weights,
+        ))
+        args = op.combine.call_args.args
+        self.assertIs(args[0], partial)
+        self.assertIsNone(args[1])
+        self.assertIs(args[2], source_ids)
+        self.assertTrue(torch.equal(output, op.combine.return_value[0][:1]))
+
+    def test_auto_uses_official_batch_mode_and_retains_dispatcher_until_combine(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for ep_size, extend in ((8, True), (8, False), (16, False), (32, False)):
+            with self.subTest(ep_size=ep_size, extend=extend):
+                selected = Mock()
+                dispatcher = mori_das.MoriDasAutoDispatcher(
+                    DeepEPMode.AUTO, selected if extend else None,
+                    None if extend else selected, ep_size=ep_size,
+                )
+                with patch(
+                    "sglang.srt.layers.dp_attention.get_is_extend_in_batch", return_value=extend
+                ) as is_extend:
+                    self.assertIs(dispatcher.dispatch(None, None), selected.dispatch.return_value)
+                    is_extend.return_value = not extend
+                    self.assertIs(dispatcher.combine(None), selected.combine.return_value)
+                    is_extend.assert_called_once_with()
+                selected.dispatch.assert_called_once_with(None, None)
+                selected.combine.assert_called_once_with(None)
+
+    def test_fusemoe_dispatch_preserves_global_routes_and_combines_once(self):
+        group = SimpleNamespace(world_size=8, rank_in_group=3)
+        op = Mock(return_local_routes=False, intranode_early_counts=False)
+        config = Mock()
+        mori = SimpleNamespace(ops=SimpleNamespace(
+            EpDispatchCombineConfig=config,
+            EpDispatchCombineOp=Mock(return_value=op),
+            EpDispatchCombineKernelType=SimpleNamespace(IntraNode="IntraNode"),
+        ))
+        ids = torch.tensor([[6, 1], [7, -1], [12, 6]], dtype=torch.int32)
+        x = torch.ones(3, 4, dtype=torch.int8)
+        scales, weights = torch.ones(3, 1), torch.rand(3, 2)
+        op.dispatch.return_value = x, weights, scales, ids, torch.tensor([3])
+        op.combine.return_value = torch.ones(1, 4, dtype=torch.bfloat16), None
+        with (
+            patch.dict(sys.modules, {"mori": mori}),
+            patch.dict(os.environ, {"MORI_GEMM_BACKEND": "fusemoe", "MORI_EP_INTRANODE_EARLY_COUNTS": "0",
+                                    "SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "2048"}),
+            patch.object(mori_das, "_OPS", {}),
+            patch.object(mori_das, "_initialize_shmem", return_value="fusemoe_test"),
+            patch.object(torch.distributed, "barrier"),
+        ):
+            dispatcher = mori_das.MoriDasHighThroughputFuseMoEDispatcher(group, 2, 16, 2, 4, torch.bfloat16)
+            self.assertEqual(os.environ["MORI_GEMM_BACKEND"], "fusemoe")
+        self.assertFalse(config.call_args.kwargs["return_local_routes"])
+        topk = SimpleNamespace(topk_ids=ids[:1], topk_weights=weights[:1])
+        output = dispatcher.dispatch(torch.ones(1, 4, dtype=torch.bfloat16), topk)
+        self.assertIsInstance(output, mori_das.MoriFuseMoEDispatchOutput)
+        self.assertTrue(torch.equal(output.topk_ids, ids))
+        self.assertEqual(output.topk_ids.dtype, torch.int32)
+        self.assertTrue(torch.equal(output.topk_weights, weights))
+        with self.assertRaisesRegex(RuntimeError, "Combine before"):
+            dispatcher.dispatch(torch.ones(1, 4, dtype=torch.bfloat16), topk)
+        partial = torch.ones(3, 4, dtype=torch.bfloat16)
+        with self.assertRaises(TypeError):
+            dispatcher.combine(mori_das.DeepEPNormalCombineInput(partial, ids, weights))
+        dispatcher.combine(mori_das.MoriFuseMoECombineInput(partial))
+        self.assertIs(op.combine.call_args.args[0], partial)
+        self.assertIsNone(op.combine.call_args.args[1])
+        self.assertIsNone(dispatcher._source_ids)
+        op.combine.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "Dispatch before"):
+            dispatcher.combine(mori_das.MoriFuseMoECombineInput(partial))
+        empty = SimpleNamespace(topk_ids=ids[:0], topk_weights=weights[:0])
+        hidden = torch.empty(0, 4, dtype=torch.bfloat16)
+        valid = op.dispatch.return_value
+        op.dispatch.side_effect = [(*valid[:-1], torch.tensor([0, 0, 0])), valid]
+        with self.assertRaisesRegex(RuntimeError, "requires global expert IDs"):
+            dispatcher.dispatch(hidden, empty)
+        self.assertEqual(dispatcher._num_tokens, 1)
+        with self.assertRaisesRegex(RuntimeError, "Dispatch before"):
+            dispatcher.combine(mori_das.MoriFuseMoECombineInput(partial))
+        dispatcher.dispatch(hidden, empty)
+        self.assertEqual(tuple(op.dispatch.call_args.args[0].shape), (1, 4))
+        self.assertTrue((op.dispatch.call_args.args[3] == -1).all())
+        self.assertEqual(dispatcher.combine(mori_das.MoriFuseMoECombineInput(partial)).shape[0], 0)
+
+
+    @contextmanager
+    def factory_case(self, mode, nnodes, ep_size, env=None, backend=MoeA2ABackend.CUSTOMIZED):
+        from sglang.srt.layers.moe import get_deepep_mode
+
+        flags = SimpleNamespace(moe=SimpleNamespace(deepep_mode=mode))
+        config = SimpleNamespace(
+            top_k=6, num_experts=256, num_local_experts=256 // ep_size,
+            hidden_size=4096, params_dtype=torch.bfloat16,
+        )
+        parallel = SimpleNamespace(
+            nnodes=nnodes, moe_ep_group=SimpleNamespace(world_size=ep_size, rank_in_group=0),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env or {}, clear=True))
+            mori_das._enable()
+            stack.enter_context(patch("sglang.srt.layers.moe.get_moe_a2a_backend", return_value=backend))
+            stack.enter_context(patch("sglang.srt.layers.moe.utils.get_flags", return_value=flags))
+            stack.enter_context(patch("sglang.srt.runtime_context.get_flags", return_value=flags))
+            get_parallel = stack.enter_context(patch("sglang.srt.runtime_context.get_parallel", return_value=parallel))
+            runner = stack.enter_context(patch("sglang.srt.layers.moe.utils.get_moe_runner_backend"))
+            runner.return_value.is_deep_gemm.return_value = False
+            runner.return_value.is_auto.return_value = True
+            constructors = [
+                stack.enter_context(patch.object(mori_das, name))
+                for name in (
+                    "MoriDasHighThroughputDeepGemmDispatcher",
+                    "MoriDasHighThroughputFuseMoEDispatcher",
+                    "MoriDasLowLatencyDispatcher",
+                    "MoriDasAutoDispatcher",
+                )
+            ]
+            observed_modes = []
+            for constructor in constructors:
+                result = constructor.return_value
+
+                def construct(*args, _result=result, **kwargs):
+                    observed_modes.append(get_deepep_mode())
+                    return _result
+
+                constructor.side_effect = construct
+            yield SimpleNamespace(
+                config=config, flags=flags, constructors=constructors,
+                observed_modes=observed_modes, get_parallel=get_parallel,
+                runner=runner, original=Mock(),
+            )
+
+    def test_factory_creates_only_the_explicit_selected_path(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        cases = (
+            (DeepEPMode.NORMAL, 1, 8, {}, 0),
+            (DeepEPMode.NORMAL, 1, 8, {"MORI_GEMM_BACKEND": "fusemoe"}, 1),
+            (DeepEPMode.NORMAL, 1, 8, {"mori_gemm_backend": "fusemoe"}, 1),
+            (DeepEPMode.LOW_LATENCY, 2, 8, {}, 2),
+            (DeepEPMode.LOW_LATENCY, 2, 16, {}, 2),
+            (DeepEPMode.LOW_LATENCY, 4, 32, {}, 2),
+            (DeepEPMode.LOW_LATENCY, 2, 16, {"MORI_GEMM_BACKEND": "invalid"}, 2),
+        )
+        for mode, nnodes, ep_size, env, selected in cases:
+            with self.subTest(mode=mode, nnodes=nnodes, env=env):
+                with self.factory_case(mode, nnodes, ep_size, env) as case:
+                    result = mori_das.around_create_dispatcher(case.original, case.config, None)
+                    self.assertIs(result, case.constructors[selected].return_value)
+                    self.assertIs(case.flags.moe.deepep_mode, mode)
+                    self.assertEqual(case.observed_modes, [mode])
+                    case.constructors[selected].assert_called_once()
+                    for index, constructor in enumerate(case.constructors):
+                        if index != selected:
+                            constructor.assert_not_called()
+                    if selected == 2:
+                        self.assertEqual(
+                            case.constructors[selected].call_args.kwargs["kernel_name"],
+                            "InterNodeV1LLChunkedSync",
+                        )
+                    case.original.assert_not_called()
+
+    def test_intranode_init_without_deepgemm_env_uses_selected_core(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8, mori_fusemoe
+        from hcu_sglang.layers.quantization.compressed_moe_marlin import (
+            CompressedTensorsW8A8Int8MarlinMoEMethod,
+        )
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        class CompressedTensorsW8A8Int8MoE:
+            pass
+
+        def original(layer, quant_config=None):
+            layer.deprecate_flag = upstream_flag
+            layer.deepep_mode = DeepEPMode.NORMAL
+
+        for fusemoe, upstream_flag in product((False, True), repeat=2):
+            for auto in (False, True):
+                with self.subTest(fusemoe=fusemoe, auto=auto, upstream_flag=upstream_flag):
+                    cls = (
+                        mori_das.MoriDasHighThroughputFuseMoEDispatcher
+                        if fusemoe else mori_das.MoriDasHighThroughputDeepGemmDispatcher
+                    )
+                    normal = object.__new__(cls)
+                    dispatcher = (
+                        mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, normal, None, ep_size=8)
+                        if auto else normal
+                    )
+                    layer = SimpleNamespace(
+                        dispatcher=dispatcher,
+                        scheme=CompressedTensorsW8A8Int8MoE(),
+                        quant_method=object.__new__(CompressedTensorsW8A8Int8MarlinMoEMethod),
+                        _moridas_auto_weights_prepared=True,
+                    )
+                    output = (
+                        mori_das.MoriFuseMoEDispatchOutput(None, None, None, None)
+                        if fusemoe else mori_das.DeepEPNormalDispatchOutput(None, None, None, None, [])
+                    )
+                    with (
+                        patch.dict(os.environ, {"SGLANG_USE_DEEPGEMM_MOE": "0"}),
+                        patch.object(deepep_fp8, "_is_hcu", True),
+                        patch.object(deepep_int8, "is_hcu_pair32_int8", return_value=True),
+                        patch.object(deepep_int8, "run_moe_core") as deepgemm,
+                        patch.object(mori_fusemoe, "run_moe_core") as aiter,
+                    ):
+                        deepep_fp8.around_ep_init(original, layer)
+                        self.assertIs(layer.deprecate_flag, upstream_flag)
+                        self.assertEqual(layer.use_int8_w8a8_deepgemm, not fusemoe)
+                        self.assertIs(layer.deepep_mode, DeepEPMode.AUTO if auto else DeepEPMode.NORMAL)
+                        selected = aiter if fusemoe else deepgemm
+                        self.assertIs(deepep_fp8.around_run_moe_core(None, layer, output), selected.return_value)
+                        selected.assert_called_once()
+                        (deepgemm if fusemoe else aiter).assert_not_called()
+                        layer.scheme = None
+                        with self.assertRaisesRegex(ValueError, "W8A8 INT8 quantization scheme"):
+                            deepep_fp8.around_ep_init(original, layer)
+
+
+    def test_ep16_auto_low_latency_init_without_deepgemm_env(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8
+        from hcu_sglang.layers.quantization.compressed_moe_marlin import (
+            CompressedTensorsW8A8Int8MarlinMoEMethod,
+        )
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        def original(layer, quant_config):
+            layer.deprecate_flag = True
+
+        low_latency = object.__new__(mori_das.MoriDasLowLatencyDispatcher)
+        dispatcher = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, None, low_latency, ep_size=16)
+        quant = object.__new__(deepep_int8.SlimQuantCompressedTensorsMarlinConfig)
+        for value in (None, "0", "1"):
+            with (
+                self.subTest(env=value),
+                patch.dict(os.environ),
+                patch.object(deepep_fp8, "_is_hcu", True),
+            ):
+                if value is None:
+                    os.environ.pop("SGLANG_USE_DEEPGEMM_MOE", None)
+                else:
+                    os.environ["SGLANG_USE_DEEPGEMM_MOE"] = value
+                layer = SimpleNamespace(
+                    dispatcher=dispatcher,
+                    quant_method=object.__new__(CompressedTensorsW8A8Int8MarlinMoEMethod),
+                )
+                deepep_fp8.around_ep_init(original, layer, quant)
+                self.assertTrue(layer.deprecate_flag)
+                self.assertIs(layer.deepep_mode, DeepEPMode.AUTO)
+                self.assertFalse(layer.use_int8_w8a8_deepgemm)
+                with self.assertRaisesRegex(ValueError, "W8A8 INT8"):
+                    deepep_fp8.around_ep_init(original, layer, None)
+
+    def test_fixed_low_latency_flags_and_deepep_wire_config_are_independent(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8
+        from hcu_sglang.layers.quantization.compressed_moe_marlin import (
+            CompressedTensorsW8A8Int8MarlinMoEMethod,
+        )
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        def original(layer, quant_config):
+            layer.deprecate_flag = True
+            if not isinstance(layer.dispatcher, mori_das.MoriDasLowLatencyDispatcher):
+                layer.deepep_mode = DeepEPMode.LOW_LATENCY
+
+        slimquant = object.__new__(deepep_int8.SlimQuantCompressedTensorsMarlinConfig)
+        low_latency = object.__new__(mori_das.MoriDasLowLatencyDispatcher)
+        for switch in ("0", "1"):
+            for dispatcher, quant, enabled, wire in (
+                (low_latency, slimquant, False, False),
+                (Mock(), slimquant, switch == "1", switch == "1"),
+            ):
+                layer = SimpleNamespace(
+                    dispatcher=dispatcher,
+                    quant_method=object.__new__(CompressedTensorsW8A8Int8MarlinMoEMethod),
+                )
+                dispatcher.quant_config = {"retained_option": 7}
+                with (
+                    self.subTest(dispatcher=type(dispatcher).__name__, quant=type(quant).__name__, env=switch),
+                    patch.dict(os.environ, {"SGLANG_USE_DEEPGEMM_MOE": switch}),
+                    patch.object(deepep_fp8, "_is_hcu", True),
+                    patch("hcu_sglang.utils.detection.is_hcu", return_value=True),
+                    patch.object(deepep_int8, "is_hcu_pair32_int8", return_value=False),
+                    patch.object(dispatcher, "set_quant_config") as setter,
+                ):
+                    deepep_fp8.around_ep_init(original, layer, quant)
+                    self.assertEqual(layer.use_int8_w8a8_deepgemm, enabled)
+                    self.assertIs(layer.deepep_mode, DeepEPMode.LOW_LATENCY)
+                    if wire:
+                        setter.assert_called_once()
+                        config = setter.call_args.args[0]
+                        self.assertTrue(config["hcu_w8a8_int8_dispatch"])
+                        self.assertEqual(config["retained_option"], 7)
+                    else:
+                        setter.assert_not_called()
+
+    def test_low_latency_rejects_unsupported_quantization(self):
+        from hcu_sglang.layers.moe import deepep_int8
+        from hcu_sglang.layers.quantization.compressed_moe_marlin import (
+            CompressedTensorsW8A8Int8MarlinMoEMethod,
+        )
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        slimquant = object.__new__(deepep_int8.SlimQuantCompressedTensorsMarlinConfig)
+        int8_method = object.__new__(CompressedTensorsW8A8Int8MarlinMoEMethod)
+        generic = object.__new__(deepep_int8.W8A8Int8Config)
+        fixed = object.__new__(mori_das.MoriDasLowLatencyDispatcher)
+        auto = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, None, fixed, ep_size=16)
+        for dispatcher in (fixed, auto):
+            for quant, method in ((None, None), (generic, int8_method), (slimquant, object())):
+                layer = SimpleNamespace(dispatcher=dispatcher, quant_method=method)
+                with (
+                    self.subTest(dispatcher=type(dispatcher).__name__, config=type(quant).__name__,
+                                 method=type(method).__name__),
+                    patch.object(deepep_int8, "configure_layer") as configure,
+                    self.assertRaisesRegex(ValueError, "only SlimQuant Marlin W8A8 INT8"),
+                ):
+                    mori_das.configure_ep_layer(layer, quant)
+                configure.assert_not_called()
+
+    def test_core_routes_fixed_and_auto_by_dispatch_output(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8, mori_fusemoe
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        cases = (
+            (mori_das.MoriDasHighThroughputDeepGemmDispatcher,
+             mori_das.DeepEPNormalDispatchOutput(None, None, None, None, []), 0),
+            (mori_das.MoriDasHighThroughputFuseMoEDispatcher,
+             mori_das.MoriFuseMoEDispatchOutput(None, None, None, None), 1),
+            (mori_das.MoriDasLowLatencyDispatcher,
+             mori_das.DeepEPLLDispatchOutput(None, None, None, None, None, 0), 2),
+        )
+        for cls, output, selected in cases:
+            for auto in (False, True):
+                with self.subTest(dispatcher=cls.__name__, auto=auto):
+                    child = object.__new__(cls)
+                    dispatcher = (
+                        mori_das.MoriDasAutoDispatcher(
+                            DeepEPMode.AUTO,
+                            None if selected == 2 else child,
+                            child if selected == 2 else None,
+                            ep_size=16 if selected == 2 else 8,
+                        ) if auto else child
+                    )
+                    layer = SimpleNamespace(
+                        dispatcher=dispatcher, _moridas_auto_weights_prepared=True,
+                        use_int8_w8a8_deepgemm=True,
+                    )
+                    original = Mock()
+                    with (
+                        patch.object(deepep_int8, "run_moe_core") as deepgemm,
+                        patch.object(mori_fusemoe, "run_moe_core") as aiter,
+                        patch.object(mori_das, "run_moe_core") as low_latency,
+                    ):
+                        cores = (deepgemm, aiter, low_latency)
+                        result = deepep_fp8.around_run_moe_core(original, layer, output)
+                        self.assertIs(result, cores[selected].return_value)
+                        call_kwargs = {"contiguous_shuffle_unique": 0} if auto and selected == 0 else {}
+                        cores[selected].assert_called_once_with(layer, output, **call_kwargs)
+                        for index, core in enumerate(cores):
+                            if index != selected:
+                                core.assert_not_called()
+                        original.assert_not_called()
+
+    def test_core_auto_preserves_weight_guard_and_layout_policy(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        normal = object.__new__(mori_das.MoriDasHighThroughputDeepGemmDispatcher)
+        low_latency = object.__new__(mori_das.MoriDasLowLatencyDispatcher)
+        dispatcher = mori_das.MoriDasAutoDispatcher(
+            DeepEPMode.AUTO, normal, low_latency, ep_size=16
+        )
+        layer = SimpleNamespace(dispatcher=dispatcher)
+        normal_output = mori_das.DeepEPNormalDispatchOutput(None, None, None, None, [])
+        ll_output = mori_das.DeepEPLLDispatchOutput(None, None, None, None, None, 0)
+        with (
+            patch.object(deepep_int8, "run_moe_core") as core,
+            patch.object(mori_das, "run_moe_core") as ll_core,
+        ):
+            for output in (normal_output, ll_output):
+                with self.subTest(output=type(output).__name__):
+                    with self.assertRaisesRegex(ValueError, "SlimQuant Marlin"):
+                        deepep_fp8.around_run_moe_core(Mock(), layer, output)
+            core.assert_not_called()
+            ll_core.assert_not_called()
+            layer._moridas_auto_weights_prepared = True
+            for policy in (0, 1):
+                with self.subTest(policy=policy):
+                    with patch.object(deepep_fp8, "_get_deepgemm_shuffle_unique", return_value=(policy, "test")):
+                        deepep_fp8.around_run_moe_core(Mock(), layer, normal_output)
+                    core.assert_called_with(layer, normal_output, contiguous_shuffle_unique=policy)
+
+
+    def test_core_keeps_deepep_and_original_fallback(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8
+        layer = SimpleNamespace(dispatcher=SimpleNamespace(), use_int8_w8a8_deepgemm=True)
+        outputs = (
+            mori_das.DeepEPNormalDispatchOutput(None, None, None, None, []),
+            mori_das.DeepEPLLDispatchOutput(None, None, None, None, None, 0),
+        )
+        original = Mock()
+        with (
+            patch.object(deepep_fp8, "_is_hcu", True),
+            patch.object(deepep_int8, "run_moe_core") as core,
+            patch.object(mori_das, "run_moe_core") as ll_core,
+            patch.object(deepep_fp8, "_use_hcu_legacy_channel_fp8_deepep", return_value=False),
+        ):
+            for output in outputs:
+                self.assertIs(
+                    deepep_fp8.around_run_moe_core(original, layer, output),
+                    core.return_value,
+                )
+                core.assert_called_with(layer, output)
+            ll_core.assert_not_called()
+            original.assert_not_called()
+            layer.use_int8_w8a8_deepgemm = False
+            output = object()
+            self.assertIs(
+                deepep_fp8.around_run_moe_core(original, layer, output),
+                original.return_value,
+            )
+            original.assert_called_once_with(layer, output)
+
+    def test_factory_auto_prepares_only_the_supported_path(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for mode in (DeepEPMode.AUTO, None):
+            for nnodes, ep_size, env, selected in (
+                (1, 8, {}, 0),
+                (1, 8, {"MORI_GEMM_BACKEND": "fusemoe"}, 1),
+                (2, 8, {}, 2),
+                (2, 16, {}, 2),
+                (4, 32, {}, 2),
+            ):
+                with self.subTest(mode=mode, ep_size=ep_size, env=env):
+                    with self.factory_case(mode, nnodes, ep_size, env) as case:
+                        result = mori_das.around_create_dispatcher(case.original, case.config, None)
+                        self.assertIs(result, case.constructors[3].return_value)
+                        self.assertIs(case.flags.moe.deepep_mode, DeepEPMode.AUTO)
+                        self.assertEqual(case.observed_modes, [DeepEPMode.AUTO] * 2)
+                        case.constructors[selected].assert_called_once()
+                        for index in range(3):
+                            if index != selected:
+                                case.constructors[index].assert_not_called()
+                        child = case.constructors[selected].return_value
+                        case.constructors[3].assert_called_once_with(
+                            DeepEPMode.AUTO, child if selected != 2 else None,
+                            child if selected == 2 else None, ep_size=ep_size,
+                        )
+                        self.assertNotIn("MORI_EP_INTRANODE_EARLY_COUNTS", os.environ)
+                        if selected == 2:
+                            self.assertEqual(case.constructors[2].call_args.kwargs["kernel_name"],
+                                             "InterNodeV1LLChunkedSync")
+                            self.assertEqual(case.constructors[2].call_args.kwargs["max_tokens"], 128)
+                        case.original.assert_not_called()
+            with self.factory_case(mode, 1, 4) as case:
+                with self.assertRaisesRegex(ValueError, "single-node EP8"):
+                    mori_das.around_create_dispatcher(case.original, case.config, None)
+                for constructor in case.constructors:
+                    constructor.assert_not_called()
+
+    def test_auto_rejects_incompatible_batch_before_communication(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, None, None, ep_size=8)
+        for ep_size, valid_extend, error in (
+            (8, True, "unavailable"),
+            (8, False, "unavailable"),
+            (16, False, "EP > 8"),
+            (32, False, "EP > 8"),
+        ):
+            selected = Mock()
+            dispatcher = mori_das.MoriDasAutoDispatcher(
+                DeepEPMode.AUTO, selected if valid_extend else None,
+                None if valid_extend else selected, ep_size=ep_size,
+            )
+            with self.assertRaisesRegex(RuntimeError, "Dispatch before"):
+                dispatcher.combine(None)
+            with patch(
+                "sglang.srt.layers.dp_attention.get_is_extend_in_batch", return_value=not valid_extend
+            ) as is_extend:
+                with self.assertRaisesRegex(ValueError, error):
+                    dispatcher.dispatch(None, None)
+                selected.dispatch.assert_not_called()
+                self.assertIsNone(dispatcher._active)
+                is_extend.return_value = valid_extend
+                dispatcher.dispatch(None, None)
+                with self.assertRaisesRegex(RuntimeError, "Combine before"):
+                    dispatcher.dispatch(None, None)
+                is_extend.return_value = not valid_extend
+                dispatcher.combine(None)
+                selected.combine.assert_called_once_with(None)
+                self.assertIsNone(dispatcher._active)
+
+    def test_factory_rejects_unsupported_modes_before_constructing_handles(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        cases = (
+            (DeepEPMode.LOW_LATENCY, 1, 8, {}, "single-node"),
+            (DeepEPMode.LOW_LATENCY, 1, 8, {"SGLANG_MORI_DAS_KERNEL_TYPE": "InterNodeV1LLNative"}, "single-node"),
+            (DeepEPMode.NORMAL, 2, 16, {}, "single-node EP8"),
+            (DeepEPMode.NORMAL, 1, 4, {}, "single-node EP8"),
+            (DeepEPMode.NORMAL, 1, 8, {"SGLANG_MORI_DAS_KERNEL_TYPE": "InterNodeV1LLChunkedSync"}, "IntraNode"),
+            (DeepEPMode.LOW_LATENCY, 2, 16, {"SGLANG_MORI_DAS_KERNEL_TYPE": "IntraNode"}, "low_latency"),
+            (DeepEPMode.LOW_LATENCY, 2, 16, {"SGLANG_MORI_DAS_KERNEL_TYPE": "invalid"}, "kernel"),
+            (
+                DeepEPMode.LOW_LATENCY, 2, 16,
+                {"SGLANG_MORI_DAS_KERNEL_TYPE": "InterNodeV1LLChunked"},
+                "got 'InterNodeV1LLChunked'",
+            ),
+            (
+                DeepEPMode.AUTO, 2, 16,
+                {"SGLANG_MORI_DAS_KERNEL_TYPE": "InterNodeV1LLChunked"},
+                "got 'InterNodeV1LLChunked'",
+            ),
+            (DeepEPMode.NORMAL, 1, 8, {"MORI_GEMM_BACKEND": "invalid"}, "deepgemm or fusemoe"),
+        )
+        for mode, nnodes, ep_size, env, error in cases:
+            with self.subTest(mode=mode, nnodes=nnodes, env=env):
+                with self.factory_case(mode, nnodes, ep_size, env) as case:
+                    with self.assertRaisesRegex(ValueError, error):
+                        mori_das.around_create_dispatcher(case.original, case.config, None)
+                    self.assertIs(case.flags.moe.deepep_mode, mode)
+                    for constructor in case.constructors:
+                        constructor.assert_not_called()
+                    case.original.assert_not_called()
+
+    def test_factory_preserves_explicit_compatible_kernels(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for name in ("InterNodeV1LLNative", "InterNodeV1LLChunkedSync"):
+            with self.subTest(kernel=name):
+                with self.factory_case(
+                    DeepEPMode.LOW_LATENCY, 2, 16, {"SGLANG_MORI_DAS_KERNEL_TYPE": name}
+                ) as case:
+                    mori_das.around_create_dispatcher(case.original, case.config, None)
+                    self.assertEqual(case.constructors[2].call_args.kwargs["kernel_name"], name)
+        with self.factory_case(
+            DeepEPMode.NORMAL, 1, 8, {"SGLANG_MORI_DAS_KERNEL_TYPE": "IntraNode"}
+        ) as case:
+            mori_das.around_create_dispatcher(case.original, case.config, None)
+            case.constructors[0].assert_called_once()
+
+    def test_factory_delegates_deepep_and_disabled_plugin_without_mode_changes(self):
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for backend in (MoeA2ABackend.DEEPEP, MoeA2ABackend.CUSTOMIZED):
+            for mode in (DeepEPMode.AUTO, DeepEPMode.NORMAL, DeepEPMode.LOW_LATENCY):
+                with self.subTest(backend=backend, mode=mode):
+                    with self.factory_case(mode, 1, 8, {
+                        "MORI_GEMM_BACKEND": "invalid",
+                        "SGLANG_MORI_DAS_KERNEL_TYPE": "invalid",
+                    }, backend) as case:
+                        if backend == MoeA2ABackend.CUSTOMIZED:
+                            os.environ.pop(mori_das._BACKEND_ENV)
+                        quant_method = object()
+                        result = mori_das.around_create_dispatcher(
+                            case.original, case.config, quant_method
+                        )
+                        self.assertIs(result, case.original.return_value)
+                        case.original.assert_called_once_with(case.config, quant_method)
+                        self.assertIs(case.flags.moe.deepep_mode, mode)
+                        case.get_parallel.assert_not_called()
+                        case.runner.assert_not_called()
+                        for constructor in case.constructors:
+                            constructor.assert_not_called()
+
+    def test_fusemoe_core_hook_is_selected_before_deepgemm(self):
+        from hcu_sglang.layers.moe import deepep_fp8, mori_fusemoe
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        dispatcher = object.__new__(mori_das.MoriDasHighThroughputFuseMoEDispatcher)
+        output = mori_das.MoriFuseMoEDispatchOutput(None, None, None, None)
+        auto = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, dispatcher, None, ep_size=8)
+        for selected in (dispatcher, auto):
+            layer = SimpleNamespace(dispatcher=selected, use_int8_w8a8_deepgemm=True)
+            with patch.object(mori_fusemoe, "run_moe_core") as run:
+                self.assertIs(deepep_fp8.around_run_moe_core(None, layer, output), run.return_value)
+                run.assert_called_once_with(layer, output)
+
+
+    def test_fusemoe_rejects_expert_remapping_before_weight_preparation(self):
+        from hcu_sglang.layers.moe import mori_fusemoe
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        normal = object.__new__(mori_das.MoriDasHighThroughputFuseMoEDispatcher)
+        auto = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, normal, None, ep_size=8)
+        for settings in (
+            {"enable_eplb": True},
+            {"init_expert_location": "placement.json"},
+            {"ep_num_redundant_experts": 8},
+        ):
+            with self._prefill_runtime() as ctx:
+                ctx.override("FuseMoE expert placement test", **settings)
+                for dispatcher in (normal, auto):
+                    with self.subTest(settings=settings, dispatcher=type(dispatcher).__name__):
+                        layer = torch.nn.Module()
+                        layer.dispatcher = dispatcher
+                        with self.assertRaisesRegex(ValueError, "requires contiguous expert placement"):
+                            mori_fusemoe.prepare_weights(layer)
+                        self.assertFalse(hasattr(layer, "_mori_fusemoe_expert_map"))
+
+    def test_fusemoe_preserves_dispatch_rows_and_model_topk(self):
+        from aiter.moe import AiterMoeConfig, MoeQuantType
+        from hcu_sglang.layers.moe import mori_fusemoe
+
+        dispatcher = object.__new__(mori_das.MoriDasHighThroughputFuseMoEDispatcher)
+        dispatcher.rank, dispatcher.num_experts, dispatcher.num_local_experts, dispatcher.topk = 1, 4, 2, 2
+        layer = torch.nn.Module()
+        layer.dispatcher = dispatcher
+        layer.moe_runner_config = SimpleNamespace(activation="silu", swiglu_limit=10.0)
+        for name, shape, dtype in (
+            ("w13_weight", (2, 16, 16), torch.int8), ("w2_weight", (2, 16, 8), torch.int8),
+            ("w13_weight_scale", (2, 16, 1), torch.float32), ("w2_weight_scale", (2, 16, 1), torch.float32),
+        ):
+            layer.register_parameter(name, torch.nn.Parameter(torch.ones(shape, dtype=dtype), requires_grad=False))
+        x = torch.zeros(3, 16, dtype=torch.int8)
+        scale = torch.ones(3, 1)
+        ids = torch.tensor([[2, 3], [0, 1], [3, -1]], dtype=torch.int32)
+        weights = torch.rand(3, 2)
+        down = torch.zeros(3, 16, dtype=torch.bfloat16)
+        cfg = AiterMoeConfig(MoeQuantType.W8A8, "moe_c", {"MODE": 10204101}, True, dtype=torch.bfloat16)
+        with (
+            patch("aiter.moe.get_aiter_moe_config", return_value=(True, cfg)) as select,
+            patch("aiter.moe.aiter_moe_shfl_weight", side_effect=lambda a, b, c: (a, b)),
+            patch("aiter.moe.aiter_moe", return_value=down) as compute,
+        ):
+            mori_fusemoe.prepare_weights(layer)
+            output = mori_fusemoe.run_moe_core(layer, mori_das.MoriFuseMoEDispatchOutput(x, scale, ids, weights))
+        self.assertEqual(select.call_args.kwargs["M"], 3)
+        self.assertEqual(select.call_args.kwargs["top_k"], 2)
+        args = compute.call_args.kwargs
+        self.assertIs(args["hidden_states"], x)
+        self.assertIs(args["topk_ids"], ids)
+        self.assertIs(args["topk_weights"], weights)
+        self.assertIs(args["a1_scale"], scale)
+        self.assertEqual(args["gemm1_limit"], 10.0)
+        self.assertIs(output.hidden_states, down)
+
+    def test_fusemoe_weight_preparation_for_supported_dispatchers(self):
+        from aiter.moe import AiterMoeConfig, MoeQuantType
+        from hcu_sglang.layers.quantization.compressed_moe_marlin import CompressedTensorsW8A8Int8MarlinMoEMethod
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for use_auto in (False, "high_only", "both"):
+            normal = object.__new__(mori_das.MoriDasHighThroughputFuseMoEDispatcher)
+            normal.rank, normal.num_experts, normal.num_local_experts, normal.topk = 3, 16, 2, 2
+            layer = torch.nn.Module()
+            layer.dispatcher = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, normal, Mock() if use_auto == "both" else None, ep_size=8) if use_auto else normal
+            layer.moe_runner_config = SimpleNamespace(activation="silu", swiglu_limit=10.0)
+            layer.w13_weight = torch.nn.Parameter(torch.zeros(2, 16, 16, dtype=torch.int8), requires_grad=False)
+            layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 16, 8, dtype=torch.int8), requires_grad=False)
+            layer.w13_weight_scale = torch.nn.Parameter(torch.ones(2, 16, 1), requires_grad=False)
+            layer.w2_weight_scale = torch.nn.Parameter(torch.ones(2, 16, 1), requires_grad=False)
+            config = AiterMoeConfig(MoeQuantType.W8A8, "moe_c", {"MODE": 10204101}, True, dtype=torch.bfloat16)
+            import weakref
+            initial = weakref.ref(layer.w13_weight)
+            with (
+                patch("aiter.moe.get_aiter_moe_config", return_value=(True, config)) as select,
+                patch("aiter.moe.aiter_moe_shfl_weight", side_effect=lambda a, b, c: (
+                    None if a is None else a.clone(), None if b is None else b.clone(),
+                )) as shuffle,
+                patch("hcu_sglang.layers.quantization.compressed_moe_marlin.get_deepgemm_marlin_weight_pack_fn",
+                      return_value=lambda weight: weight - 1) as pack,
+            ):
+                if use_auto == "both":
+                    with self.assertRaisesRegex(ValueError, "distinct weight layouts"):
+                        CompressedTensorsW8A8Int8MarlinMoEMethod.process_weights_after_loading(None, layer)
+                    continue
+                CompressedTensorsW8A8Int8MarlinMoEMethod.process_weights_after_loading(None, layer)
+                CompressedTensorsW8A8Int8MarlinMoEMethod.process_weights_after_loading(None, layer)
+                pack.assert_not_called()
+                select.assert_called_once()
+                self.assertIsNone(initial())
+                self.assertEqual(shuffle.call_count, 2)
+                self.assertEqual(set(dict(layer.named_buffers())), {"_mori_fusemoe_expert_map"})
+                self.assertEqual(layer._mori_fusemoe_expert_map.tolist(), [-1] * 6 + [0, 1] + [-1] * 8)
+
+
+    def test_auto_deepgemm_prepares_only_required_weight_layouts(self):
+        from hcu_sglang.layers.quantization import compressed_moe_marlin as module
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        for has_normal, has_ll in ((True, False), (False, True), (True, True)):
+            for shuffle in (0, 1):
+                with self.subTest(normal=has_normal, low_latency=has_ll, shuffle=shuffle):
+                    layer = torch.nn.Module()
+                    layer.dispatcher = mori_das.MoriDasAutoDispatcher(
+                        DeepEPMode.AUTO, Mock() if has_normal else None,
+                        Mock() if has_ll else None, ep_size=8 if has_normal else 16,
+                    )
+                    for name in ("w13_weight", "w2_weight"):
+                        layer.register_parameter(name, torch.nn.Parameter(
+                            torch.zeros(2, 8, 8, dtype=torch.int8), requires_grad=False))
+                    def contiguous(weight, *, shuffle_unique):
+                        return weight.add_(2)
+                    def masked(weight, *, shuffle_unique):
+                        return weight.add_(1)
+                    with (
+                        patch.object(module, "_get_deepgemm_shuffle_unique", return_value=(shuffle, 0)),
+                        patch("deepgemm.marlin_i8_contiguous_weight", side_effect=contiguous) as normal_pack,
+                        patch("deepgemm.marlin_i8_masked_weight", side_effect=masked) as ll_pack,
+                    ):
+                        module.CompressedTensorsW8A8Int8MarlinMoEMethod.process_weights_after_loading(None, layer)
+                        module.CompressedTensorsW8A8Int8MarlinMoEMethod.process_weights_after_loading(None, layer)
+                    use_shared = has_ll and shuffle == 1
+                    self.assertEqual(normal_pack.call_count, 2 if has_normal or use_shared else 0)
+                    self.assertEqual(ll_pack.call_count, 2 if has_ll and not use_shared else 0)
+                    for name in ("w13_weight", "w2_weight"):
+                        value = getattr(layer, name)
+                        self.assertTrue((value == (1 if has_ll and not use_shared else 2)).all())
+                        self.assertEqual(hasattr(layer, name + "_deepgemm"), has_normal)
+                        if has_normal:
+                            normal_value = getattr(layer, name + "_deepgemm")
+                            self.assertTrue((normal_value == 2).all())
+                            self.assertEqual(value.data_ptr() == normal_value.data_ptr(), not has_ll or use_shared)
+                    self.assertTrue(layer._moridas_auto_weights_prepared)
+
+    def test_auto_high_throughput_core_matches_contiguous_weight_layout(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_int8
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        dispatcher = mori_das.MoriDasAutoDispatcher(DeepEPMode.AUTO, Mock(), None, ep_size=8)
+        layer = SimpleNamespace(dispatcher=dispatcher, _moridas_auto_weights_prepared=True)
+        output = mori_das.DeepEPNormalDispatchOutput(None, None, None, None, [])
+        with (
+            patch.object(deepep_fp8, "_get_deepgemm_shuffle_unique", return_value=(1, 0)) as shuffle,
+            patch.object(deepep_int8, "run_moe_core") as run,
+        ):
+            self.assertIs(deepep_fp8.around_run_moe_core(None, layer, output), run.return_value)
+            run.assert_called_once_with(layer, output, contiguous_shuffle_unique=0)
+            shuffle.assert_not_called()
+
     def test_masked_gemm_declares_output_buffer_write(self):
         schema = torch.ops.sglang.mori_grouped_i8_gemm_nt_masked.default._schema
         written_args = [
@@ -69,7 +985,7 @@ class MoriDasTest(unittest.TestCase):
         from hcu_sglang.layers.moe import ct_w4a8, deepep_fp8
 
         mori_das._enable()
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -100,7 +1016,7 @@ class MoriDasTest(unittest.TestCase):
         original.assert_not_called()
 
     def test_dispatch_uses_native_deepep_ll_protocol(self):
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -127,7 +1043,7 @@ class MoriDasTest(unittest.TestCase):
 
     def test_split_phase_keeps_mori_ops_in_b_phases(self):
         op = FakeOp()
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -177,7 +1093,7 @@ class MoriDasTest(unittest.TestCase):
                 )
 
         op = CompileProbeOp()
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -211,7 +1127,7 @@ class MoriDasTest(unittest.TestCase):
         self.assertEqual(dispatcher._stage, mori_das._Stage.INITIAL)
 
     def test_split_phase_rejects_invalid_order(self):
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -223,7 +1139,7 @@ class MoriDasTest(unittest.TestCase):
             dispatcher.dispatch_b()
 
     def test_empty_input_uses_one_negative_sentinel(self):
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -247,7 +1163,7 @@ class MoriDasTest(unittest.TestCase):
         self.assertEqual(tuple(combined.shape), (0, 4))
 
     def test_registered_combine_buffer_is_exposed(self):
-        dispatcher = mori_das.MoriDasDispatcher(
+        dispatcher = mori_das.MoriDasLowLatencyDispatcher(
             group=FakeGroup(),
             router_topk=2,
             num_experts=32,
@@ -268,7 +1184,6 @@ class MoriDasTest(unittest.TestCase):
     def test_default_chunked_sync_matches_explicit_selection(self):
         kernels = SimpleNamespace(
             InterNodeV1LLChunkedSync=object(),
-            InterNodeV1LLChunked=object(),
             InterNodeV1LLNative=object(),
         )
         mori = SimpleNamespace(
@@ -296,11 +1211,17 @@ class MoriDasTest(unittest.TestCase):
             explicit_op = mori_das._build_op(FakeGroup(), 2, 2, 4, torch.bfloat16)
             self.assertIs(default_op, explicit_op)
 
-            for name in ("InterNodeV1LLChunked", "InterNodeV1LLNative"):
-                with self.subTest(kernel=name):
-                    os.environ["SGLANG_MORI_DAS_KERNEL_TYPE"] = name
-                    other_op = mori_das._build_op(FakeGroup(), 2, 2, 4, torch.bfloat16)
-                    self.assertIs(other_op.config.kernel_type, getattr(kernels, name))
+            os.environ["SGLANG_MORI_DAS_KERNEL_TYPE"] = "InterNodeV1LLNative"
+            native_op = mori_das._build_op(FakeGroup(), 2, 2, 4, torch.bfloat16)
+            self.assertIs(native_op.config.kernel_type, kernels.InterNodeV1LLNative)
+
+    def test_build_op_rejects_retired_chunked_before_shmem_init(self):
+        with patch.object(mori_das, "_initialize_shmem") as init_shmem:
+            with self.assertRaisesRegex(ValueError, "got 'InterNodeV1LLChunked'"):
+                mori_das._build_op(
+                    FakeGroup(), 2, 2, 4, torch.bfloat16, kernel_name="InterNodeV1LLChunked"
+                )
+            init_shmem.assert_not_called()
 
     def test_gemm2_output_is_passed_directly_to_combine(self):
         layer = SimpleNamespace(
@@ -316,13 +1237,12 @@ class MoriDasTest(unittest.TestCase):
         )
         for name, registered in (
             ("InterNodeV1LLChunkedSync", True),
-            ("InterNodeV1LLChunked", True),
             ("InterNodeV1LLNative", False),
         ):
             with self.subTest(kernel=name):
                 op = FakeOp()
                 op.config.kernel_type.name = name
-                layer.dispatcher = mori_das.MoriDasDispatcher(
+                layer.dispatcher = mori_das.MoriDasLowLatencyDispatcher(
                     group=FakeGroup(),
                     router_topk=2,
                     num_experts=32,
