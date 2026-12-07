@@ -53,6 +53,28 @@ REEXEC_MARKER = "_HCU_SGLANG_RECIPE_PID"
 SOURCES = ("explicit", "config", "auto", "default")
 
 
+_QWEN35_SERVE_DEFAULTS = (
+    "SGLANG_ENABLE_SPEC_V2",
+    "SGLANG_USE_FUSED_TOPK_SOFTMAX",
+    "SGLANG_USE_LIGHTOP",
+    "SGLANG_USE_CAUSAL_CONV1D",
+    "SGLANG_USE_AITER_LINEAR_ATTN",
+)
+
+_QWEN35_AITER_MOE = ("SGLANG_ROCM_USE_AITER_MOE",)
+_QWEN35_MODELSCOPE = ("SGLANG_USE_MODELSCOPE",)
+_QWEN35_MODEL_DEFAULTS = {
+    "qwen3.5-35b-a3b": _QWEN35_AITER_MOE,
+    "qwen3.5-35b-a3b-channel-fp8": _QWEN35_AITER_MOE + _QWEN35_MODELSCOPE,
+    "qwen3.5-35b-a3b-channel-fp8-w8a8": _QWEN35_AITER_MOE + _QWEN35_MODELSCOPE,
+    "qwen3.5-35b-a3b-w8a8": _QWEN35_MODELSCOPE,
+    "qwen3.5-122b-a10b": _QWEN35_AITER_MOE + _QWEN35_MODELSCOPE,
+    "qwen3.5-122b-a10b-channel-fp8": _QWEN35_MODELSCOPE,
+    "qwen3.5-122b-a10b-channel-fp8-w8a8": _QWEN35_MODELSCOPE,
+    "qwen3.5-122b-a10b-w8a8": _QWEN35_MODELSCOPE,
+}
+
+
 class RecipeError(RuntimeError):
     """A recipe was selected but cannot be honoured."""
 
@@ -345,7 +367,18 @@ def select_recipe(model_path: str | None, args: dict) -> tuple[str, dict] | None
         elif not _match_rule(rule, facts, args):
             continue
         return name, recipe
-    return None
+
+    checkpoint = Path(model_path)
+    model_name = checkpoint.name.lower()
+    flags = _QWEN35_MODEL_DEFAULTS.get(model_name)
+    if flags is None:
+        return None
+    if "_remote_id" in facts:
+        if len(checkpoint.parts) != 2 or checkpoint.parts[0].lower() not in {"qwen", "hygon"}:
+            return None
+    elif facts.get("model_type") != "qwen3_5_moe":
+        return None
+    return model_name, {"env": dict.fromkeys(_QWEN35_SERVE_DEFAULTS + flags, "1")}
 
 
 def apply(recipe_name: str | None = None, argv: list[str] | None = None) -> dict:

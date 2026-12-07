@@ -82,6 +82,13 @@ def test_unknown_checkpoint_matches_nothing(tmp_path):
     assert recipes.select_recipe(str(d), {}) is None
 
 
+@pytest.mark.parametrize("model_path", [None, ""])
+def test_missing_model_path_skips_checkpoint_matching(model_path, tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(json.dumps(_bf16_config()))
+    monkeypatch.chdir(tmp_path)
+    assert recipes.select_recipe(model_path, {}) is None
+
+
 # --- precedence -----------------------------------------------------------
 
 def test_precedence_order():

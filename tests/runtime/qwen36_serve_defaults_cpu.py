@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from hcu_sglang import environ
+from hcu_sglang import environ, recipes
 
 
 FLAGS = (
@@ -63,3 +63,52 @@ def test_defaults_leave_other_launches_alone(argv, is_hcu, monkeypatch):
     monkeypatch.setattr(environ, "is_hcu", lambda: is_hcu)
     environ.apply_qwen36_serve_defaults()
     assert all(flag not in os.environ for flag in (*FLAGS, MODELSCOPE))
+
+
+@pytest.mark.parametrize(
+    ("model", "aiter_moe", "modelscope"),
+    [
+        ("Qwen/Qwen3.5-35B-A3B", "1", None),
+        ("hygon/Qwen3.5-35B-A3B-Channel-FP8-w8a8", "1", "1"),
+        ("hygon/Qwen3.5-35B-A3B-W8A8", None, "1"),
+        ("Qwen/Qwen3.5-122B-A10B", "1", "1"),
+        ("hygon/Qwen3.5-122B-A10B-Channel-FP8-w8a8", None, "1"),
+        ("hygon/Qwen3.5-122B-A10B-w8a8", None, "1"),
+    ],
+)
+def test_qwen35_recipe_publishes_defaults_before_runtime(model, aiter_moe, modelscope, monkeypatch):
+    monkeypatch.setenv("SGLANG_USE_LIGHTOP", "0")
+    published = []
+    monkeypatch.setattr("hcu_sglang.utils.detection.is_hcu", lambda: True)
+    monkeypatch.setattr(recipes, "_reexec", lambda env, argv: published.append(env))
+    recipes.apply(argv=["serve", "--model-path", model])
+    (env,) = published
+    assert [env.get(flag) for flag in FLAGS] == ["1", "1", "0", "1", "1", aiter_moe]
+    assert env.get(MODELSCOPE) == modelscope
+
+
+@pytest.mark.parametrize(
+    ("model", "matches"),
+    [
+        ("Qwen3.5-35B-A3B", True),
+        ("Qwen3.5-35B-A3B-CHANNEL-FP8", True),
+        ("Qwen3.5-35B-A3B-W8A8", True),
+        ("Qwen3.5-35B-A3B-FP8", False),
+        ("Qwen3.5-35B-A3B-MXFP4", False),
+        ("Qwen3.5-122B-A10B", True),
+        ("Qwen3.5-122B-A10B-Channel-FP8", True),
+        ("Qwen3.5-122B-A10B-W8A8", True),
+    ],
+)
+def test_qwen35_recipe_local_checkpoint_identity(model, matches, tmp_path):
+    checkpoint = tmp_path / model
+    checkpoint.mkdir()
+    config = checkpoint / "config.json"
+    config.write_text('{"model_type": "qwen3_5_moe"}')
+    assert bool(recipes.select_recipe(str(checkpoint), {})) is matches
+    config.write_text('{"model_type": "other"}')
+    assert recipes.select_recipe(str(checkpoint), {}) is None
+
+
+def test_qwen35_recipe_does_not_override_other_publishers():
+    assert recipes.select_recipe("custom/Qwen3.5-35B-A3B", {}) is None
