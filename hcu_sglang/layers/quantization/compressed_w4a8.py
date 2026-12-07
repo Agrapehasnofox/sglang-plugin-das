@@ -140,6 +140,24 @@ class HCUW4A8Int8TPMoEMethod(_HCUW4A8Int8MoEMethod):
         )
 
 
+class HCUW4A8MegaMoEMethod(_HCUW4A8Int8MoEMethod):
+    def create_moe_runner(self, layer, moe_runner_config):
+        if (
+            moe_runner_config.activation != "silu"
+            or not moe_runner_config.is_gated
+            or moe_runner_config.apply_router_weight_on_input
+        ):
+            raise ValueError("W4A8 MegaMoE requires gated SiLU and output routing weights")
+
+    def process_weights_after_loading(self, layer):
+        from hcu_sglang.layers.moe.mega_moe import build_hcu_w4a8_mega_moe_experts_weights
+
+        build_hcu_w4a8_mega_moe_experts_weights(layer, ct_method=self)
+
+    def apply(self, layer, dispatch_output):
+        raise RuntimeError("W4A8 MegaMoE requires forward_mega_moe with physical routing IDs")
+
+
 class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
     hcu_w4a8_hipc = True
     hcu_ct_w4a8_hipc = True
@@ -374,13 +392,30 @@ def _uses_glm_tp8_lightop(hf_config):
     )
 
 
+def _uses_glm_w4a8_megamoe(hf_config):
+    from sglang.srt.configs.model_config import is_glm_moe_dsa
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.environ import envs
+    from hcu_sglang.utils.detection import get_gcn_arch
+
+    return (
+        get_moe_a2a_backend().is_megamoe()
+        and is_glm_moe_dsa(hf_config)
+        and get_parallel().moe_ep_size == 8
+        and get_parallel().moe_tp_size == 1
+        and get_gcn_arch().split(":", 1)[0] == "gfx938"
+        and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe"
+    )
+
+
 def shared_experts_fusion_disable_reason(original, cls, hf_config, quant_config):
 
     if (
         quant_config is not None
         and quant_config.get_name() == "compressed_tensors"
         and is_hcu()
-        and _uses_glm_tp8_lightop(hf_config)
+        and (_uses_glm_tp8_lightop(hf_config) or _uses_glm_w4a8_megamoe(hf_config))
     ):
         schemes = quant_config.target_scheme_map
         linear = schemes.get("Linear", {}).get("weights")
@@ -389,7 +424,7 @@ def shared_experts_fusion_disable_reason(original, cls, hf_config, quant_config)
             and linear.num_bits == 8
             and any(_is_host_channel_w4a8(quant_config, scheme) for scheme in schemes.values())
         ):
-            return "GLM CT TP8 loads W8A8 shared experts separately from W4A8 routed experts."
+            return "GLM CT loads W8A8 shared experts separately from W4A8 routed experts."
     return original(cls, hf_config, quant_config)
 
 
@@ -417,6 +452,12 @@ def around_get_quant_method(original, config, layer, prefix):
                 return Dsv41DeepEPMoEMethod(config, use_mega_moe=use_mega_moe)
             return original(config, layer, prefix)
         method = HCUW4A8Int8DeepEPMoEMethod
+    elif backend.is_megamoe():
+        from sglang.srt.runtime_context import process_model_config
+
+        if not _uses_glm_w4a8_megamoe(process_model_config().hf_config):
+            return original(config, layer, prefix)
+        method = HCUW4A8MegaMoEMethod
     elif backend.is_none() and layer.moe_tp_size == 8 and layer.moe_ep_size == 1:
         from sglang.srt.runtime_context import process_model_config
 

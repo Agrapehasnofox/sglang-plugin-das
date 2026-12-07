@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import os
 from contextlib import contextmanager, nullcontext
@@ -826,6 +827,7 @@ def run_mega_routed_experts(
                 topk_weights,
                 experts,
                 buf,
+                dispatch_num_tokens=dispatch_num_tokens,
                 activation_clamp=activation_clamp,
             )
             if routed_scaling_factor != 1.0:
@@ -1074,7 +1076,8 @@ def _run_standalone_hcu_w8a8_mega_moe(
 
 
 def _run_deep_gemm_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
+    hidden_states, topk_ids, topk_weights, experts, buf, *,
+    dispatch_num_tokens=None, activation_clamp=None
 ):
     import deepgemm.mega
 
@@ -1104,33 +1107,51 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
     return y
 
 
-def _run_standalone_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
-):
-    from lightop.quant import per_token_quant_int8
-    from megamoe.w4a8 import w4a8_mega_moe
+@functools.lru_cache(maxsize=1)
+def _w4a8_accepts_capacity(function):
+    return "capacity_num_tokens" in inspect.signature(function).parameters
 
+
+
+def _run_standalone_hcu_w4a8_mega_moe(
+    hidden_states, topk_ids, topk_weights, experts, buf, *,
+    dispatch_num_tokens, activation_clamp=None
+):
+    from megamoe import w4a8
+
+    glm_w4a8 = getattr(experts, "_mega_moe_glm_w4a8", False)
     tokens, hidden = hidden_states.shape
     if tokens:
-        qx, scale = per_token_quant_int8(hidden_states)
-        buf.x[:tokens].copy_(qx)
-        buf.x_sf[:tokens].copy_(scale.reshape(-1))
-        buf.topk_idx[:tokens].copy_(topk_ids)
-        buf.topk_weights[:tokens].copy_(topk_weights)
+        stage = getattr(w4a8, "_stage_w4a8_inputs", None)
+        if glm_w4a8 and stage is not None:
+            stage(hidden_states, topk_ids, topk_weights, buf)
+        else:
+            from lightop.quant import per_token_quant_int8
+
+            qx, scale = per_token_quant_int8(hidden_states)
+            buf.x[:tokens].copy_(qx)
+            buf.x_sf[:tokens].copy_(scale.reshape(-1))
+            buf.topk_idx[:tokens].copy_(topk_ids)
+            buf.topk_weights[:tokens].copy_(topk_weights)
+    kwargs = {}
+    capacity = max(tokens, dispatch_num_tokens)
+    if glm_w4a8 and capacity and _w4a8_accepts_capacity(w4a8.w4a8_mega_moe):
+        kwargs["capacity_num_tokens"] = capacity
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
     # Empty ranks still participate in routing and both peer-memory barriers.
-    w4a8_mega_moe(
+    w4a8.w4a8_mega_moe(
         y,
         experts.mega_l1_weights,
         experts.mega_l2_weights,
         buf,
         activation_clamp=activation_clamp,
         combine_group_map=getattr(experts, "mega_w4a8_combine_groups", None),
+        **kwargs,
     )
     return y
 
 
-def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
+def build_hcu_w4a8_mega_moe_experts_weights(experts, *, ct_method=None) -> None:
     from deepgemm import pack_w4a8_moe_hipc_weight
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
     from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
@@ -1161,25 +1182,29 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         )
     # The loader has already placed logical experts into the static physical
     # slots. Repack each slot independently without changing expert order.
-    for name in ("w13_weight", "w2_weight"):
-        weight = getattr(experts, name)
-        setattr(
-            experts,
-            name,
-            torch.nn.Parameter(
-                pack_w4a8_moe_hipc_weight(weight.data),
-                requires_grad=False,
-            ),
-        )
-    for name in ("w13_weight_scale", "w2_weight_scale"):
-        scale = getattr(experts, name)
-        setattr(
-            experts, name, torch.nn.Parameter(scale.data * 16.0, requires_grad=False)
-        )
+    for prefix in ("w13", "w2"):
+        name = prefix + "_weight"
+        scale_name = name + "_scale"
+        scale = getattr(experts, scale_name).data
+        if ct_method is None:
+            weight = getattr(experts, name).data
+            scale = scale * 16.0
+        else:
+            weight = ct_method._convert_packed_weight(getattr(experts, name + "_packed").data)
+            scale = scale.transpose(1, 2).contiguous().float()
+        packed = pack_w4a8_moe_hipc_weight(weight)
+        setattr(experts, name, torch.nn.Parameter(packed, requires_grad=False))
+        setattr(experts, scale_name, torch.nn.Parameter(scale, requires_grad=False))
+        if ct_method is not None:
+            delattr(experts, name + "_packed")
     experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
     metadata = get_global_expert_location_metadata()
-    if metadata is not None:
+    from sglang.srt.configs.model_config import is_glm_moe_dsa
+    from sglang.srt.runtime_context import process_model_config
+
+    experts._mega_moe_glm_w4a8 = ct_method is not None or is_glm_moe_dsa(process_model_config().hf_config)
+    if metadata is not None and not experts._mega_moe_glm_w4a8:
         logical_experts = metadata.num_logical_experts
         if logical_experts % 8:
             raise ValueError(

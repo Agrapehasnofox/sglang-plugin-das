@@ -6199,3 +6199,10 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
+
+## GLM-5.3 CT W4A8 独立 MegaMoE eager prefill
+
+在 gfx938 EP8、MoE TP1 上显式选择 `--moe-a2a-backend megamoe`、`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe`、`--quantization compressed-tensors` 并关闭 CUDA graph。CT 专家沿原 checkpoint loader 读取 INT4 权重，转换为 HIPC 布局，使用 checkpoint 的真实 per-channel scale。共享专家单独计算，路由按物理 EP rank 合并 BF16 部分和。空本地 rank 仍参与集合通信。
+
+参照原生 `glm5.3-w4a8@5a1de24ce2` 和独立库 `Sherlolo/DeepGEMM-megamoe-w8a8@91cdff7`。该库的 W4A8 接口支持 eager；GLM H6144/topk8 经 staging helper 走 LightOp 逐 token INT8 量化。支持 capacity_num_tokens 参数的运行库可以接收当前步容量。目标容器 wheel ABI、各 rank 调用、性能与真实请求精度待验。
+
