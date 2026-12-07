@@ -42,7 +42,7 @@ def __init__(
 
     log_replay = speculative_num_draft_tokens is not None and gdn_ssm_replay.enabled()
     if log_replay:
-        gdn_ssm_replay.check_geometry(cache_params)
+        v_heads = gdn_ssm_replay.check_geometry(cache_params)
         assert speculative_num_draft_tokens == gdn_ssm_replay.VERIFY_TOKENS
         assert speculative_eagle_topk == 1 and not envelope_layout
         assert not enable_linear_replayssm and not enable_linear_replayssm_spec
@@ -329,7 +329,7 @@ def __init__(
             )
             self._intermediate_conv_window_phys = []
             if log_replay:
-                window = gdn_ssm_replay.allocate(self, num_mamba_layers, spec_state_size, device)
+                window = gdn_ssm_replay.allocate(self, num_mamba_layers, spec_state_size, device, v_heads)
                 intermediate_conv_window_cache = [window]
                 self._intermediate_conv_window_phys = [self.log4_conv]
                 self.conv_window_axis = self._detect_conv_window_axis(conv_state_shape, 3)

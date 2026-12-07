@@ -1789,6 +1789,13 @@ class _HybridMethods:
                 mamba_track_indices, mamba_steps_to_track,
                 disable_radix_cache=get_memory().disable_radix_cache,
             )
+            self._update_ple_state_after_mtp_verify(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
             return
         if getattr(mamba_pool, "replayssm_is_kda", False):
             from hcu_sglang.layers.attention.linear.kda_replayssm import (

@@ -23,9 +23,11 @@ def around_forward(original, self, hidden_states, forward_batch):
     assert attn.bias is None and attn.activation in ("silu", "swish")
     qkvz, ba = self._forward_input_proj(hidden_states)
     count = qkvz.shape[0]
+    v_heads = attn.A_log.numel()
+    v_width = v_heads * 128
     assert count % 4 == 0
     if count == 0:
-        return self.out_proj(qkvz.new_empty((0, 24 * 128)))[0]
+        return self.out_proj(qkvz.new_empty((0, v_width)))[0]
 
     index = req.mamba2_layer_index(attn.layer_id)
     cache = req.mamba2_layer_cache(attn.layer_id)
@@ -44,8 +46,8 @@ def around_forward(original, self, hidden_states, forward_batch):
     if native._fp8_tuple_input(self.out_proj, count):
         out, _, _ = native._layer_norm_fwd(
             y, self.norm.weight, None, self.norm.eps, z=z,
-            is_rms_norm=True, activation=self.norm.activation, quant_heads=24,
+            is_rms_norm=True, activation=self.norm.activation, quant_heads=v_heads,
         )
     else:
-        out = self.norm(y, z).reshape(count, 24 * 128)
+        out = self.norm(y, z).reshape(count, v_width)
     return self.out_proj(out)[0]
