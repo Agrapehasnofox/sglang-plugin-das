@@ -41,8 +41,8 @@ class GraphSetupCpuTests(unittest.TestCase):
 
     def budget(self,pp=2,tp=2,only=False,initialized=False,join=None,device='cuda',backend='deep_gemm',draft=False):
         from sglang.srt.layers.moe.moe_runner import deep_gemm as G
-        parallel=S(pp_size=pp,tp_group=S(world_size=tp,cpu_group='tp-cpu'),world_group=S(cpu_group='world-cpu'),launch_world_size=pp*tp)
-        runner=S(device=device,gpu_id=0,is_draft_worker=draft,model_config=S(quantization='fp8'))
+        parallel=S(pp_size=1 if draft else pp,tp_group=S(world_size=tp,cpu_group='tp-cpu'),world_group=S(cpu_group='world-cpu'),launch_world_size=pp*tp)
+        runner=S(device=device,gpu_id=0,is_draft_worker=draft,model_config=S(quantization='fp8'),server_args=S(pp_size=pp))
         with patch.dict(os.environ,{'SGLANG_DEEPGEMM_STANDARD_LAYOUT':'auto','SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION':'0.25'}),patch.object(N,'get_parallel',return_value=parallel),patch.object(N,'get_exec',return_value=S(moe=S(ep_join_mode=join,moe_runner_backend=backend,moe_a2a_backend='none'))),patch.object(N,'get_spec',return_value=S(speculative_moe_runner_backend='deep_gemm',speculative_moe_a2a_backend=None)),patch.object(N,'_deep_gemm_layout_memory_budget_initialized',initialized),patch.object(N,'get_available_gpu_memory',return_value=12.0) as mem,patch.object(G,'_masked_standard_layout_memory_budget_bytes',None):
             N.refresh_deep_gemm_layout_memory_budget(runner,only_if_initialized=only)
             return mem.call_args,N._deep_gemm_layout_memory_budget_initialized,G._masked_standard_layout_memory_budget_bytes
@@ -58,7 +58,7 @@ class GraphSetupCpuTests(unittest.TestCase):
         for kwargs in [{'only':True},{'only':True,'initialized':True,'join':'scale'},{'device':'cpu'},{'backend':'triton'}]:
             self.assertIsNone(self.budget(**kwargs)[0])
         self.assertIsNotNone(self.budget(only=True,initialized=True)[0])
-        self.assertIsNotNone(self.budget(backend='triton',draft=True)[0])
+        self.assertEqual(self.budget(backend='triton',draft=True)[0].kwargs,{'distributed':True,'cpu_group':'tp-cpu'})
 
     def test_h16_cache_release_requires_both_feature_and_backend_and_sync_order(self):
         from hcu_sglang import graph_setup as O

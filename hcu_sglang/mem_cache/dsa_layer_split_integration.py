@@ -23,7 +23,7 @@ def before_draft_alloc(self, *args, **kwargs):
     self.draft_runner.dsa_layer_split_scratch_source = None
     if (
         self.server_args.disaggregation_mode == DisaggregationMode.PREFILL.value
-        and get_parallel().pp_size == 1
+        and get_parallel().pp_group.is_last_rank
         and self.speculative_algorithm.is_eagle()
         and not self.speculative_algorithm.is_eagle3()
         and self.draft_runner.layer_info.num_effective_layers == 1
@@ -54,7 +54,7 @@ def after_default_pool_init(result, configurator, kvc):
         kvc.is_draft_worker
         or not model_matches(hf_config)
         or get_disagg().disaggregation_mode != "prefill"
-        or parallel.pp_size != 1
+        or not parallel.pp_group.is_last_rank
         or parallel.attn_dcp_size != 1
         or not kvc.spec_algorithm.is_eagle()
         or kvc.spec_algorithm.is_eagle3()

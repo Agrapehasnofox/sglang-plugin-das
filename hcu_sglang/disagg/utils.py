@@ -1515,8 +1515,7 @@ def build_kv_layer_ids(
     if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
-    if not layer_ids:
-        return []
+    # A short PP stage can leave the final CP rank with only the draft layer.
     num_target_entries = len(token_to_kv_pool.get_contiguous_buf_infos()[0])
     if len(layer_ids) == num_target_entries:
         target_layer_ids = layer_ids

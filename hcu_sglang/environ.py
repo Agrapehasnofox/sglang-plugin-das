@@ -99,6 +99,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_LIGHTOP_NORM_QUANT": (EnvBool, True),
     "SGLANG_LIGHTOP_MLA_KV_FUSED": (EnvBool, True),
     "SGLANG_HCU_DRAFT_CONCAT": (EnvBool, False),
+    "SGLANG_HCU_DRAFT_VP_AITER_GATHER": (EnvBool, False),
     "SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE": (EnvBool, None),
     "SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS": (EnvBool, False),
     "SGLANG_HCU_GLM53_FP8_MTP_SEED_FROM_EXTEND": (EnvBool, False),

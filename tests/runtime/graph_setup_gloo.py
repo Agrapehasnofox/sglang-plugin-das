@@ -31,8 +31,8 @@ def main():
             stack.enter_context(patch.object(N,'get_spec',return_value=S(speculative_moe_runner_backend='deep_gemm',speculative_moe_a2a_backend=None)))
             for key,val in [('device_count',lambda:4),('current_device',lambda:rank),('get_device_properties',lambda i:S(is_integrated=False))]:stack.enter_context(patch.object(torch.cuda,key,val))
             stack.enter_context(patch.object(C,'empty_device_cache',lambda *a:None))
-            runner=S(device='cuda',gpu_id=rank,is_draft_worker=True,model_config=S(quantization='fp8'))
-            parallel=S(pp_size=2,tp_group=S(world_size=2,cpu_group=groups[rank//2]),world_group=S(cpu_group=dist.group.WORLD),launch_world_size=4)
+            runner=S(device='cuda',gpu_id=rank,is_draft_worker=True,model_config=S(quantization='fp8'),server_args=S(pp_size=2))
+            parallel=S(pp_size=1,tp_group=S(world_size=2,cpu_group=groups[rank//2]),world_group=S(cpu_group=dist.group.WORLD),launch_world_size=4)
             with patch.object(N,'get_parallel',return_value=parallel),patch.object(torch.cuda,'mem_get_info',return_value=((16-rank*2)*(1<<30),32*(1<<30))):
                 if rank>=2:
                     N.refresh_deep_gemm_layout_memory_budget(runner)
@@ -43,7 +43,7 @@ def main():
                     value=torch.tensor(rank+1,dtype=torch.int64);dist.all_reduce(value,group=groups[0]);assert value.item()==3
                     records.append({'case':'pp2_earlier_stage_other_collective','sum':value.item(),'participants':[0,1]})
             dist.barrier()
-            parallel.pp_size=1
+            runner.server_args.pp_size=1
             with patch.object(N,'get_parallel',return_value=parallel),patch.object(torch.cuda,'mem_get_info',return_value=((16-rank)*(1<<30),32*(1<<30))):
                 N.refresh_deep_gemm_layout_memory_budget(runner)
                 assert G._masked_standard_layout_memory_budget_bytes==int(13*(1<<30)*.25)

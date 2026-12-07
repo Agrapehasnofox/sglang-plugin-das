@@ -129,8 +129,9 @@ def draft_forward(self, forward_batch):
             )
             vp_top1_token_ids = getattr(logits_output, "draft_top1_token_ids", None)
             if vp_top1_token_ids is not None:
-                topk_p = logits_output.draft_top1_probs
-                topk_index = vp_top1_token_ids
+                num_rows = logits_output.next_token_logits.shape[0]
+                topk_p = logits_output.draft_top1_probs[:num_rows]
+                topk_index = vp_top1_token_ids[:num_rows]
                 forward_batch.positions.add_(1)
             elif needs_draft_probs:
                 probs, topk_p, topk_index = sample_draft_proposal(

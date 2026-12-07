@@ -5,8 +5,12 @@ from hcu_sglang.utils.detection import is_hcu
 def around_init_lm_head(original, self):
     result = original(self)
     self.draft_lm_head_vp = None
-    size = vp_size()
-    if not is_hcu() or size == 1:
+    if not is_hcu():
+        return result
+    from sglang.srt.arg_groups.model_override_base import resolved_view
+
+    size = vp_size(resolved_view(self.server_args))
+    if size == 1:
         return result
     from sglang.srt.runtime_context import get_parallel
     from hcu_sglang.speculative_vp.core import DraftLMHeadVocabParallelTop1

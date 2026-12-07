@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 from typing import Any, Optional
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup as N
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
@@ -121,9 +122,6 @@ def refresh_deep_gemm_layout_memory_budget(
         # Scale joiners refresh with all expanded ranks during recapture.
         if N.get_exec().moe.ep_join_mode == "scale":
             return
-        # Target and draft share the budget. Its pre-capture initialization
-        # already used a world-wide collective, so this guard is rank-uniform
-        # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
         if model_runner.is_draft_worker:
             moe_runner_backend = (
@@ -159,7 +157,7 @@ def refresh_deep_gemm_layout_memory_budget(
     )
 
     parallel = N.get_parallel()
-    if parallel.pp_size > 1:
+    if resolved_view(model_runner.server_args).pp_size > 1:
         # The speculative draft runner exists only on the last PP stage, so a
         # world-group all-reduce here would deadlock against the collectives
         # the other stages enter. Every rank of this TP group runs this branch.

@@ -1046,6 +1046,8 @@ def prepare_mlp_sync_batch_raw(
     dwdp: bool = False,
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
 ):
+    if draft_require_mlp_tp_gather is None:
+        draft_require_mlp_tp_gather = getattr(model_runner, "hcu_pp_nextn_draft_gather", None)
     parallel = N.get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
     attn_tp_size = parallel.attn_tp_size

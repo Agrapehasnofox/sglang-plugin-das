@@ -7,6 +7,8 @@ from typing import List, Sequence, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 
@@ -182,6 +184,36 @@ class DraftLMHeadVocabParallelTop1:
             device=self.device,
         )
 
+        self.hidden_gather = None
+        if envs.SGLANG_HCU_DRAFT_VP_AITER_GATHER.get():
+            from aiter.dist.device_communicators.custom_all_reduce import (
+                CustomAllreduce,
+            )
+
+            # AITER exchanges IPC handles over a CPU group. Its copy-in path
+            # uses preallocated buffers in both eager execution and graph replay.
+            cpu_group = create_custom_parallel_group(group_ranks, backend="gloo")
+            self.hidden_gather = CustomAllreduce(
+                cpu_group,
+                self.device,
+                max_size=2 * vp_size * self.local_hidden.nbytes,
+                enable_register_for_capturing=False,
+            )
+            supported = torch.tensor(
+                int(self.hidden_gather.should_custom_ag(self.local_hidden)),
+                device="cpu",
+            )
+            torch.distributed.all_reduce(
+                supported, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+            )
+            if not supported.item():
+                raise RuntimeError(
+                    f"AITER cannot gather draft hidden states for ranks {group_ranks}."
+                )
+            self.hidden_gather.all_gather_unreg(
+                self.local_hidden.zero_(), out=self.gathered_hidden
+            )
+
         # Initialize the RCCL communicator before CUDA graph capture.
         warmup = torch.zeros(1, dtype=torch.float32, device=self.device)
         torch.distributed.all_reduce(warmup, group=self.process_group)
@@ -190,10 +222,11 @@ class DraftLMHeadVocabParallelTop1:
         if self.vp_rank == 0:
             logger.info(
                 "Enabled node-local draft LM-head VP top-1: ranks=%s, "
-                "vocab_range_per_rank=%d, max_rows_per_rank=%d",
+                "vocab_range_per_rank=%d, max_rows_per_rank=%d, hidden_gather=%s",
                 self.group_ranks,
                 self.shard_size,
                 self.max_rows_per_rank,
+                "aiter" if self.hidden_gather is not None else "torch.distributed",
             )
 
     @torch.no_grad()
@@ -247,11 +280,14 @@ class DraftLMHeadVocabParallelTop1:
             self.local_hidden[:local_rows].copy_(hidden_states)
         if local_rows < self.max_rows_per_rank:
             self.local_hidden[local_rows:].zero_()
-        torch.distributed.all_gather_into_tensor(
-            self.gathered_hidden,
-            self.local_hidden,
-            group=self.process_group,
-        )
+        if self.hidden_gather is None:
+            torch.distributed.all_gather_into_tensor(
+                self.gathered_hidden, self.local_hidden, group=self.process_group
+            )
+        else:
+            self.hidden_gather.all_gather_unreg(
+                self.local_hidden, out=self.gathered_hidden
+            )
 
         torch.mm(
             self.gathered_hidden,

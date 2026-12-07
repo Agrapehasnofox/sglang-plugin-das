@@ -3,11 +3,35 @@ import os
 VP_SIZE_ENV = "HCU_PLUGIN_DRAFT_LM_HEAD_VP_SIZE"
 
 
-def vp_size():
-    value = int(os.environ.get(VP_SIZE_ENV, "1"))
-    if value not in (1, 4, 8, 16):
-        raise ValueError("Draft LM-head VP size must be one of 1, 4, 8, 16")
-    return value
+def vp_size(view=None):
+    explicit = os.environ.get(VP_SIZE_ENV)
+    if explicit is not None:
+        size = int(explicit)
+        if size not in (1, 4, 8, 16):
+            raise ValueError("Draft LM-head VP size must be one of 1, 4, 8, 16")
+    else:
+        if view is None:
+            return 1
+        from sglang.srt.environ import envs
+
+        if (
+            not envs.SGLANG_HCU_DRAFT_VP_AITER_GATHER.get()
+            or view.disaggregation_mode == "prefill"
+            or view.nnodes <= 0
+            or view.tp_size <= 0
+        ):
+            return 1
+        size = next(
+            (width for width in (8, 4) if view.tp_size % (view.nnodes * width) == 0),
+            1,
+        )
+    if size > 1 and view is not None:
+        reason = _unsupported_reason(view, size)
+        if reason:
+            if explicit is None:
+                return 1
+            raise ValueError(reason)
+    return size
 
 
 def after_add_cli_args(result, parser):
@@ -28,28 +52,35 @@ def before_from_cli_args(cls, args):
         os.environ[VP_SIZE_ENV] = str(value)
 
 
-def validate(view):
-    size = vp_size()
-    if size == 1:
-        return {}
+def _unsupported_reason(view, size):
     from hcu_sglang.utils.detection import is_hcu
 
     if not is_hcu() or not view.device.startswith("cuda"):
-        raise ValueError("Draft LM-head VP requires the HCU plugin on a HIP device")
+        return "Draft LM-head VP requires the HCU plugin on a HIP device"
     if view.speculative_algorithm != "EAGLE" or view.speculative_eagle_topk != 1:
-        raise ValueError("Draft LM-head VP requires EAGLE with topk=1")
+        return "Draft LM-head VP requires EAGLE with topk=1"
     if view.attn_dp_size <= 1 or not view.enable_dp_lm_head:
-        raise ValueError("Draft LM-head VP requires attention DP and DP LM-head")
-    if view.tp_size != view.attn_dp_size or view.attn_cp_size != 1 or view.pp_size != 1:
-        raise ValueError("Draft LM-head VP requires TP=attention DP, CP=1 and PP=1")
+        return "Draft LM-head VP requires attention DP and DP LM-head"
+    if (
+        view.tp_size != view.attn_dp_size
+        or view.attn_cp_size != 1
+        or view.pp_size != 1
+        or view.dcp_size != 1
+    ):
+        return "Draft LM-head VP requires TP=attention DP, CP=1, DCP=1 and PP=1"
     if view.tp_size % (view.nnodes * size):
-        raise ValueError("Draft LM-head VP groups must fit within each node")
+        return "Draft LM-head VP groups must fit within each node"
     if view.speculative_token_map is not None:
-        raise ValueError("Draft LM-head VP does not support token maps")
+        return "Draft LM-head VP does not support token maps"
     if view.enable_fp32_lm_head or view.enable_lora:
-        raise ValueError("Draft LM-head VP does not support FP32 LM-head or LoRA")
+        return "Draft LM-head VP does not support FP32 LM-head or LoRA"
     if view.speculative_use_rejection_sampling:
-        raise ValueError("Draft LM-head VP returns top-1, not a rejection-sampling distribution")
+        return "Draft LM-head VP returns top-1, not a rejection-sampling distribution"
     if view.speculative_adaptive or view.enable_multi_layer_eagle:
-        raise ValueError("Draft LM-head VP requires fixed-step, single-layer EAGLE")
+        return "Draft LM-head VP requires fixed-step, single-layer EAGLE"
+    return None
+
+
+def validate(view):
+    vp_size(view)
     return {}
