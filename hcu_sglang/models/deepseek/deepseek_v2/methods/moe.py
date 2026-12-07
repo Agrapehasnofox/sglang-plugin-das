@@ -526,12 +526,11 @@ def forward(
                 leave_output_sum=leave_output_sum,
             )
     else:
+        from hcu_sglang.environ import glm_prefill_k1_indirect_enabled
+
         glm_opt_prefill = N0.envs.SGLANG_GLM_OPT_PREFILL.get()
-        indirect_enabled = (
-            glm_opt_prefill
-            or N0.envs.SGLANG_HCU_GLM53_FP8_K1_INDIRECT.get()
-            or N0.envs.SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD.get()
-        )
+
+        indirect_enabled = glm_prefill_k1_indirect_enabled()
         prefill_ops_enabled = (
             glm_opt_prefill
             or N0.envs.SGLANG_HCU_GLM53_FP8_EXPERT_INVERSE.get()
@@ -737,7 +736,7 @@ def _glm_prefill_shared_expert_stream(device):
     return N0.torch.cuda.Stream(device=device)
 
 
-def _try_glm_prefill_shared_stream(moe, batch, hidden_states):
+def _try_glm_prefill_shared_stream(moe, batch, hidden_states, w4a8):
     shared_experts = getattr(moe, "shared_experts", None)
     if (
         not getattr(shared_experts, "_glm_prefill_shared_overlap", False)
@@ -760,7 +759,10 @@ def _try_glm_prefill_shared_stream(moe, batch, hidden_states):
 
     if (
         get_deepep_mode().resolve(get_is_extend_in_batch()) != DeepEPMode.NORMAL
-        or not _use_hcu_legacy_channel_fp8_deepep(moe.experts)
+        or not (
+            w4a8
+            or _use_hcu_legacy_channel_fp8_deepep(moe.experts)
+        )
         or is_batch_invariant_mode_enabled()
         or N0.get_exec().deterministic.enable_deterministic_inference
         or N0.torch.compiler.is_compiling()
@@ -811,16 +813,27 @@ def forward_deepep(
         # router_logits: (num_tokens, n_experts)
         router_logits = self.gate(hidden_states, forward_batch=forward_batch)
         if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-            if N0.envs.SGLANG_GLM_PREFILL_SHARED_OVERLAP.get():
+            w4a8 = (
+                getattr(getattr(self.experts, "quant_method", None), "hcu_w4a8_hipc", False)
+                or getattr(self.experts, "_hcu_slimquant_w4a8_contiguous_hipc", False)
+            )
+            if N0.envs.SGLANG_GLM_PREFILL_SHARED_OVERLAP.get() or (
+                w4a8 and N0.envs.SGLANG_GLM_OPT_PREFILL.get()
+            ):
                 prefill_stream = _try_glm_prefill_shared_stream(
-                    self, forward_batch, hidden_states
+                    self, forward_batch, hidden_states, w4a8
                 )
-            if prefill_stream is None and self.alt_stream is not None:
-                self.alt_stream.wait_stream(N0.torch.cuda.current_stream())
-                with N0.torch.cuda.stream(self.alt_stream):
+            launch_stream = self.alt_stream if prefill_stream is None else None
+            if w4a8 and prefill_stream is not None:
+                launch_stream = prefill_stream
+            if launch_stream is not None:
+                launch_stream.wait_stream(N0.torch.cuda.current_stream())
+                with N0.torch.cuda.stream(launch_stream):
                     shared_output = self._forward_shared_experts(hidden_states)
-                    shared_output.record_stream(self.alt_stream)
-                    shared_event = self.alt_stream.record_event()
+                    if prefill_stream is not None:
+                        hidden_states.record_stream(launch_stream)
+                    shared_output.record_stream(launch_stream)
+                    shared_event = launch_stream.record_event()
                 if N0.is_in_breakable_cuda_graph():
                     # The MoE call below is an eager break, so record
                     # and wait must share one capture; joining here means
@@ -1006,7 +1019,7 @@ def forward_deepep(
             self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
         )
 
-    if prefill_stream is not None:
+    if prefill_stream is not None and shared_event is None:
 
         def _launch_prefill_shared(_dispatcher):
             nonlocal shared_output, shared_event

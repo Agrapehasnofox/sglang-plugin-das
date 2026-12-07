@@ -417,11 +417,9 @@ def forward_groupgemm_w8a8_fp8_contiguous(
     hidden_states_shape = hidden_states.shape
     hidden_states_device = hidden_states.device
     from sglang.srt.environ import envs
-    indirect_enabled = (
-        envs.SGLANG_GLM_OPT_PREFILL.get()
-        or envs.SGLANG_HCU_GLM53_FP8_K1_INDIRECT.get()
-        or envs.SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD.get()
-    )
+    from hcu_sglang.environ import glm_prefill_k1_indirect_enabled
+
+    indirect_enabled = glm_prefill_k1_indirect_enabled()
     input_tensor = None
     if not indirect_enabled:
         input_tensor = [

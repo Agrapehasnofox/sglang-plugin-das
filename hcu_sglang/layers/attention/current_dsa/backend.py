@@ -260,11 +260,19 @@ class DeepseekSparseAttnBackend(
         self._physical_kv_compact_eligible = False
 
     def _ordinary_glm53_cp_prefill(self, forward_batch):
-        if not self._physical_kv_compact_model:
-            return False
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+        return (
+            self._physical_kv_compact_model
+            and type(self.token_to_kv_pool) is DSATokenToKVPool
+            and not get_parallel().enable_dsa_cache_layer_split
+            and get_parallel().pp_size == 1
+            and self._glm_cp_prefix_prefill(forward_batch)
+        )
+
+    def _glm_cp_prefix_prefill(self, forward_batch):
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
-        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
         from sglang.srt.model_executor.runner import get_is_capture_mode
         from hcu_sglang.models.deepseek.current_v4.execution.cp_helpers import is_cp_v2_active
 
@@ -274,9 +282,8 @@ class DeepseekSparseAttnBackend(
         return (
             forward_batch.forward_mode == ForwardMode.EXTEND
             and effective_forward_mode(forward_batch) == ForwardMode.EXTEND
-            and (parallel.tp_size, parallel.attn_cp_size, parallel.moe_ep_size, parallel.pp_size) == (8, 8, 8, 1)
+            and (parallel.tp_size, parallel.attn_cp_size, parallel.moe_ep_size) == (8, 8, 8)
             and parallel.attn_tp_size == 1
-            and not parallel.enable_dsa_cache_layer_split
             and not parallel.dcp_enabled
             and parallel.attn_dcp_size == 1
             and self.dcp_size == 1
@@ -297,7 +304,6 @@ class DeepseekSparseAttnBackend(
             and not self._is_in_breakable_cuda_graph()
             and not self._is_in_tc_piecewise_cuda_graph()
             and not torch.cuda.is_current_stream_capturing()
-            and type(pool) is DSATokenToKVPool
             and hasattr(pool, "layer_transfer_counter")
             and pool.layer_transfer_counter is None
             and pool.dsa_kv_cache_store_fp8

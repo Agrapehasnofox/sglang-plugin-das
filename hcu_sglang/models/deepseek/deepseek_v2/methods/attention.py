@@ -83,6 +83,7 @@ def __init__(
     self.is_nextn = is_nextn
     from hcu_sglang.layers.glm53_decode import model_matches
 
+    self._hcu_glm_prefill = use_native_glm and not is_nextn
     self._lightop_glm_fusions = (
         C._is_hcu
         and model_matches(config)
@@ -438,10 +439,12 @@ def forward_absorb_prepare(
         if (
             (
                 N0.envs.SGLANG_GLM_OPT_PREFILL.get()
+                or N0.envs.SGLANG_GLM_PREFILL_KV_ROPE_STORE.get()
                 or N0.envs.SGLANG_HCU_GLM53_FP8_KV_ROPE_STORE.get()
             )
             and not fuse_bmm_attention
             and not q_replicate_active
+            and not N1.is_kv_b_lora_active(self)
             and not N1._ENABLE_DSA_Q8KV8_BORN_FP8_Q
             and llama_4_scaling is None
         ):

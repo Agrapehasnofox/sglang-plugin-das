@@ -1097,26 +1097,31 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ):
+        self._set_main_kv_rows(layer.layer_id, loc_info, self._write_mla_kv_buffer, cache_k_nope, cache_k_rope)
+
+    def set_packed_mla_kv_buffer(self, layer, loc_info, packed_kv):
+        self._set_main_kv_rows(layer.layer_id, loc_info, self._write_packed_mla_kv_buffer, packed_kv)
+
+    def _write_packed_mla_kv_buffer(self, buffer, loc, packed_kv):
+        from hcu_sglang.layers.attention.current_dsa.packed_kv_store import store_interleaved_packed_kv
+
+        assert self.dsa_kv_cache_store_fp8 and packed_kv.shape[0] == loc.numel()
+        cache = buffer.view(torch.uint8).view(-1, self.kv_cache_dim)
+        store_interleaved_packed_kv(packed_kv, loc, cache, 1, packed_kv.shape[0])
+
+    def _set_main_kv_rows(self, layer_id, loc_info, write, *values):
         self._acquire_main_kv_scratch()
         loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_mla_kv_buffer (MLA)")
-        layer_id = layer.layer_id
         if self.pending_remote_kv_layer_id == layer_id:
             self._finalize_pending_kv_broadcast(set_remote_layer_id=True)
         remote_kv_updatable = self.remote_kv_layer_id == layer_id
         if remote_kv_updatable:
             remote_loc = self.translate_main_kv_loc_to_compact(loc)
-            self._write_mla_kv_buffer(
-                self.remote_kv_buffer, remote_loc, cache_k_nope, cache_k_rope
-            )
+            write(self.remote_kv_buffer, remote_loc, *values)
         if not self._is_layer_owned(layer_id):
             return
-        self._write_mla_kv_buffer(
-            self.kv_buffer[layer_id - self.start_layer],
-            loc,
-            cache_k_nope,
-            cache_k_rope,
-        )
+        write(self.kv_buffer[layer_id - self.start_layer], loc, *values)
         if not remote_kv_updatable and self.remote_kv_layer_id == layer_id:
             self.remote_kv_layer_id = None
 

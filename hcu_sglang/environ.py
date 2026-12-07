@@ -85,6 +85,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP": (EnvBool, False),
     "SGLANG_ENABLE_CP_V2": (EnvBool, False),
     "SGLANG_GLM_PREFILL_GATE_K1_VECTOR": (EnvBool, False),
+    "SGLANG_GLM_PREFILL_K1_INDIRECT_A": (EnvBool, False),
+    "SGLANG_GLM_PREFILL_KV_ROPE_STORE": (EnvBool, False),
     "SGLANG_GLM_OPT_PREFILL": (EnvBool, False),
     "SGLANG_GLM_PREFILL_SHARED_OVERLAP": (EnvBool, False),
     "SGLANG_GLM_OPT_DECODE": (EnvBool, False),
@@ -289,6 +291,18 @@ def _install_field(name: str, field_type: type, default: Any, *, replace: bool) 
     field = field_type(default)
     field.name = name
     setattr(Envs, name, field)
+
+
+def glm_prefill_k1_indirect_enabled():
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_GLM_PREFILL_K1_INDIRECT_A.is_set():
+        return envs.SGLANG_GLM_PREFILL_K1_INDIRECT_A.get()
+    return (
+        envs.SGLANG_GLM_OPT_PREFILL.get()
+        or envs.SGLANG_HCU_GLM53_FP8_K1_INDIRECT.get()
+        or envs.SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD.get()
+    )
 
 
 def register_envs() -> None:

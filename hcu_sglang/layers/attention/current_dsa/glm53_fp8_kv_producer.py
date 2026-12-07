@@ -14,9 +14,9 @@ class PrefillQWithStoredKV(NamedTuple):
     query: torch.Tensor
 
 
-def _canonical_metadata(strategy, batch, latent):
+def _supported_metadata(strategy, batch, latent, direct_store):
     metadata = batch.attn_cp_metadata
-    if metadata is None or getattr(metadata, "gather_index", None) is not None:
+    if metadata is None or (direct_store and getattr(metadata, "gather_index", None) is not None):
         return False
     actual = metadata.per_rank_actual_token
     logical = metadata.per_rank_logical_token
@@ -37,7 +37,8 @@ def _canonical_metadata(strategy, batch, latent):
         or any(not isinstance(n, int) or n <= 0 for n in logical)
         or any(not isinstance(n, int) or n <= 0 for n in actual)
         or any(p < n for p, n in zip(actual, logical))
-        or list(logical) != [len(range(rank, total, cp_size)) for rank in range(cp_size)]
+        or sum(logical) != total
+        or (direct_store and list(logical) != [len(range(rank, total, cp_size)) for rank in range(cp_size)])
         or latent.shape[0] != actual[cp_rank]
     ):
         return False
@@ -66,22 +67,29 @@ def _vendor_function():
 def use_fused_kv_producer(attn, batch, positions, latent):
     if not (
         envs.SGLANG_GLM_OPT_PREFILL.get()
+        or envs.SGLANG_GLM_PREFILL_KV_ROPE_STORE.get()
         or envs.SGLANG_HCU_GLM53_FP8_KV_ROPE_STORE.get()
     ):
         return False
     from sglang.srt.layers.cp.utils import get_cp_strategy
-    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.layers.layernorm import RMSNorm, _use_aiter
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.layers.rotary_embedding.rope_variant import DeepseekScalingRotaryEmbedding
+    from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
     from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
     from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool, has_forward_context
 
     if not has_forward_context():
         return False
     backend, pool = get_attn_backend(), get_token_to_kv_pool()
-    ordinary = getattr(backend, "_ordinary_glm53_cp_prefill", None)
+    ordinary = getattr(backend, "_glm_cp_prefix_prefill", None)
     if not callable(ordinary) or not ordinary(batch):
         return False
     if (
-        attn.is_nextn
+        _use_aiter
+        or not attn._hcu_glm_prefill
+        or type(pool) not in (DSATokenToKVPool, LayerSplitDSATokenToKVPool)
+        or attn.is_nextn
         or not attn.use_dsa
         or attn.dcp_size != 1
         or attn.use_deep_gemm_bmm
@@ -105,11 +113,11 @@ def use_fused_kv_producer(attn, batch, positions, latent):
         or positions.numel() != latent.shape[0]
         or not positions.is_contiguous()
         or positions.device != latent.device
-        or not _canonical_metadata(get_cp_strategy(), batch, latent)
+        or not _supported_metadata(get_cp_strategy(), batch, latent, type(pool) is DSATokenToKVPool)
     ):
         return False
     norm, rope = attn.kv_a_layernorm, attn.rotary_emb
-    if type(norm) is not RMSNorm or type(rope) is not RotaryEmbedding:
+    if type(norm) is not RMSNorm or type(rope) not in (RotaryEmbedding, DeepseekScalingRotaryEmbedding):
         return False
     weight, cache = norm.weight, rope.cos_sin_cache
     if (
@@ -139,16 +147,19 @@ def use_fused_kv_producer(attn, batch, positions, latent):
         or attn._fuse_rope_for_trtllm_mla(batch)
     ):
         return False
-    stored = pool.get_key_buffer(attn.attn_mqa.layer_id)
-    if (
-        not stored.is_contiguous()
-        or stored.numel() == 0
-        or stored.device != latent.device
-        or stored.numel() * stored.element_size() % 656
-        or stored.data_ptr() % 16
-        or torch.cuda.get_device_properties(latent.device).gcnArchName.split(":", 1)[0] != "gfx938"
-    ):
+    arch = torch.cuda.get_device_properties(latent.device).gcnArchName.split(":", 1)[0]
+    if arch not in ("gfx936", "gfx938"):
         return False
+    if type(pool) is DSATokenToKVPool:
+        stored = pool.get_key_buffer(attn.attn_mqa.layer_id)
+        if (
+            not stored.is_contiguous()
+            or stored.numel() == 0
+            or stored.device != latent.device
+            or stored.numel() * stored.element_size() % 656
+            or stored.data_ptr() % 16
+        ):
+            return False
     _vendor_function()
     return True
 
@@ -157,6 +168,7 @@ def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
     from sglang.srt.layers.cp.utils import get_cp_strategy
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
+    from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
     from hcu_sglang.layers.attention.current_dsa.packed_kv_exchange import (
         gather_packed_kv_cache_and_store,
     )
@@ -190,8 +202,14 @@ def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
             flashmla_fp8_layout=True, kv_quant_epsilon=1e-6,
         )
     with torch.profiler.record_function("glm_prefill_packed_kv_cp_gather_store"):
-        cache = get_token_to_kv_pool().get_key_buffer(attn.attn_mqa.layer_id)
-        gather_packed_kv_cache_and_store(
-            get_cp_strategy(), packed_kv, batch, cache.view(torch.uint8).view(-1, 656),
-        )
+        pool = get_token_to_kv_pool()
+        strategy = get_cp_strategy()
+        if type(pool) is LayerSplitDSATokenToKVPool:
+            full_kv = strategy.gather_kv_cache(packed_kv, batch)
+            pool.set_packed_mla_kv_buffer(attn.attn_mqa, batch.out_cache_loc, full_kv)
+        else:
+            cache = pool.get_key_buffer(attn.attn_mqa.layer_id)
+            gather_packed_kv_cache_and_store(
+                strategy, packed_kv, batch, cache.view(torch.uint8).view(-1, 656),
+            )
     return PrefillQWithStoredKV(query)

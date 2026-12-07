@@ -6095,6 +6095,11 @@ modified.
 - gfx936 单卡对照各 11 个算例，检查的 BF16 输出切片与数学参考逐元素一致。原路径触发 6 次来自 LightOp Plan 构造的 handle 创建，修复路径为 0。该结果覆盖所测形状和调用入口。
 - 隔离 P/D 复测在有效 full KV 1522688、静态比例 0.80 下完成 Weiguan 的 20 个单请求档和 20 个并发档。并发档均为 128/128，包含 98304 和 112540 token 的 93% 前缀命中档。未重现原 OOM。与历史 DAS JSON 相比，32K 并发吞吐差 −1.55%（无前缀命中）和 −4.55%（93% 命中）。GSM8K 1278/1319，HumanEval 159/164，均为本次全量实测。
 
+## 2026-12-02 GLM W4A8 DeepEP prefill 与 LayerSplit KV
+
+按原生 glm5.3-w4a8 提交 `5a1de24ce2` 迁入 eager CP 前缀的 packed KV pool writer。LayerSplit 在 gather 后更新所属层以及已预取的远端 scratch，跳过没有 compact 映射的行。普通池沿用现有 packed store。CT W4A8 DeepEP normal 在 top-k 前启动 shared expert，使用原有量化和权重布局。显式 `SGLANG_GLM_PREFILL_K1_INDIRECT_A=0` 优先于 prefill 总开关。Decode 复用已有 `SGLANG_LIGHTOP_FUSION_PHASES=verify,draft_decode` 分发。
+
+原生 GLM-5.2 W4A8 在 gfx936 上的全量记录为 HumanEval 161/164、GSM8K 1289/1319、GPQA Diamond 179/198。本次 Plugin 移植的 GLM-5.2/5.3 W4A8 与 GLM-5.3 Channel FP8 实机调用、性能、精度待验。
 ## 2026-12-03 DeepSeek V4.1 P/D 部署配置迁移
 
 - DAS 对照范围为 `3a5a23806f..7bc57984ac`，Plugin 基线为 `e1ecb3e`。两项迁移落在 Plugin，分别为 `3fc886dc9b` 的 HCU D-Spark RoPE 两块余量和 `32c8f5702c` 的 gfx936 masked HIPC 调度。
