@@ -159,15 +159,35 @@ def around_window_layout(
     floor=None,
     num_groups=None,
     padded_rows=None,
+    history_free=False,
 ):
-    layout = original(
-        req,
-        pos,
-        window=window,
-        capacity=capacity,
-        floor=floor,
-        num_groups=num_groups,
-    )
+    if _IS_HCU and history_free and pos.numel():
+        from sglang.srt.mem_cache.dsv41_request_window import WindowLayout, _first_row_offsets
+
+        req, pos = req.long(), pos.long()
+        n = pos.numel()
+        _, first, last = _first_row_offsets(req)
+        rows = torch.arange(n, device=pos.device)
+        back = torch.arange(window, device=pos.device)
+        locations = rows[:, None] - back
+        valid = locations >= first[:, None]
+        if floor is not None:
+            valid &= pos[:, None] - back >= floor[:, None]
+        empty = pos[:0]
+        layout = WindowLayout(
+            req, pos, rows.int(), locations.masked_fill(~valid, -1).int(),
+            valid.sum(-1, dtype=torch.int32), empty, empty, empty,
+            empty.bool(), last - rows < capacity, n,
+        )
+    else:
+        layout = original(
+            req,
+            pos,
+            window=window,
+            capacity=capacity,
+            floor=floor,
+            num_groups=num_groups,
+        )
     if not _IS_HCU:
         return layout
     n = pos.numel()

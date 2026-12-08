@@ -6875,3 +6875,5 @@ event，按 16 次回放、每次 79 个调用折算单次耗时。7 档中位�
 CP LayerSplit 的 eager sparse prefill 使用本 rank 的 Q 行和全局窗口的 KV 行号。显式索引保留 replay floor 和 padding 长度。
 
 各 rank 复用已聚集的当前 K；持久环和 tag 仍由 owner 提交。只广播历史行覆盖的页；缺少复制条件时广播完整窗口。
+
+全冷请求和可证明不读取历史的尾段直接按本轮行号建窗口。跨 chunk 或部分可见历史保留 tag 校验。对应回归见 tests/runtime/test_dsv41_request_window_cache.py。

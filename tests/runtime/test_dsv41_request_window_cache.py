@@ -139,6 +139,44 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
                     pool._broadcast_slots.start.assert_not_called()
             self.assertEqual(pool.get_swa_raw_buffer.call_count, 4 if rank == 0 else 0)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a device")
+    def test_dense_window_matches_floored_layout_with_padding(self):
+        from sglang.srt.mem_cache import dsv41_request_window as R
+        fn = getattr(R.window_layout, "__wrapped__", R.window_layout)
+        req = torch.tensor([1, 1, 1, 7, 7], device="cuda")
+        pos = torch.tensor([0, 1, 2, 32, 33], device="cuda")
+        floor = torch.tensor([0, 0, 0, 32, 32], device="cuda")
+        kwargs = dict(num_groups=2, padded_rows=8, floor=floor)
+        ref = hook_mod.around_window_layout(fn, req, pos, **kwargs)
+        out = hook_mod.around_window_layout(fn, req, pos, history_free=True, **kwargs)
+        offset = ref.history_loc.numel()
+        self.assertFalse(ref.history_valid.any().item())
+        self.assertEqual(out.history_loc.numel(), 0)
+        self.assertEqual(out.size, ref.size - offset)
+        torch.testing.assert_close(out.write_loc, ref.write_loc - offset)
+        torch.testing.assert_close(out.indices, (ref.indices - offset).clamp_min(-1))
+        torch.testing.assert_close(out.lengths, ref.lengths)
+        torch.testing.assert_close(out.commit_mask, ref.commit_mask)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a device")
+    def test_cold_interleaved_rows_use_per_request_workspace_offsets(self):
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend.sparse_prefill_utils import SparsePrefillChunkCache
+        device = torch.device("cuda")
+        lengths = torch.tensor([9, 11], dtype=torch.int32, device=device)
+        local_pos = torch.tensor([2, 1, 9], dtype=torch.int32, device=device)
+        local_lens = torch.tensor([1, 2], dtype=torch.int32, device=device)
+        cache = SparsePrefillChunkCache.build(
+            seq_lens=lengths, extend_seq_lens=lengths, query_lens=local_lens,
+            query_pos=local_pos, req_pool_indices=torch.arange(2, device=device),
+            req_to_token=None, full_to_swa=None, swa_window_size=128, swa_page_size=256,
+            num_qo_tokens=3, max_seq_len=11, total_swa=20, seq_lens_cpu=[9, 11],
+            compact_seq_lens_cpu=(9, 11), request_window_layout=SimpleNamespace(size=20),
+            real_query_seq_lens=local_lens, implicit_window=True,
+        )
+        self.assertEqual(cache.c0_combined_lens.tolist(), [3, 2, 10])
+        for row, expected in enumerate(([0, 1, 2], [9, 10], list(range(9, 19)))):
+            self.assertEqual(cache.c0_combined_indices[row, :len(expected)].tolist(), expected)
+
     def test_window_layout_padded_rows_and_leading_rows(self):
         if not torch.cuda.is_available():
             self.skipTest("requires HCU/CUDA device")
