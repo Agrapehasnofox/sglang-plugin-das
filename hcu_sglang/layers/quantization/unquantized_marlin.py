@@ -55,8 +55,12 @@ def _copy_parameter_attrs(source: torch.nn.Parameter, target: torch.nn.Parameter
 def around_process_weights(
     original: Callable[..., Any], method: Any, layer: Any
 ) -> Any:
+    from hcu_sglang.layers.quantization import unquantized_aiter
+
+    if not _enabled():
+        return unquantized_aiter.around_process_weights(original, method, layer)
     result = original(method, layer)
-    if not _enabled() or getattr(layer, "_marlin_w16a16_moe_packed", False):
+    if getattr(layer, "_marlin_w16a16_moe_packed", False):
         return result
     if getattr(layer, "use_nn_moe", False):
         return result
