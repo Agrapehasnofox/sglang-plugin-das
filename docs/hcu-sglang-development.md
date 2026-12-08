@@ -6873,3 +6873,5 @@ event，按 16 次回放、每次 79 个调用折算单次耗时。7 档中位�
 ## DeepSeek V4.1 CP request window 的 sparse prefill
 
 CP LayerSplit 的 eager sparse prefill 使用本 rank 的 Q 行和全局窗口的 KV 行号。显式索引保留 replay floor 和 padding 长度。
+
+各 rank 复用已聚集的当前 K；持久环和 tag 仍由 owner 提交。只广播历史行覆盖的页；缺少复制条件时广播完整窗口。

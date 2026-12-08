@@ -80,6 +80,65 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
             R._capturing = saved_capturing
             R.get_is_capture_mode = saved_cap_mode
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a device")
+    def test_only_live_history_is_copied_and_checked(self):
+        from unittest.mock import patch
+        from sglang.srt.mem_cache import dsv41_request_window as R
+
+        positions = torch.arange(4, device="cuda")
+        layout = SimpleNamespace(history_loc=positions, history_pos=positions,
+                                 history_valid=positions.remainder(2) == 1)
+        tags = positions.repeat(3, 1)
+        win = SimpleNamespace(layout=layout, prepared=None, tags=tags,
+                              state=SimpleNamespace(kv_buffer=[None] * 3, kv_layout=None),
+                              workspace=SimpleNamespace(kv_buffer=[None]), page_size=1,
+                              _history_src=lambda _: positions)
+        hook_mod._clear_history_src_cache(win)
+        with patch.object(R, "_capturing", return_value=False), patch.object(
+            R, "get_is_capture_mode", return_value=False
+        ), patch.object(R, "copy_packed_tokens") as copy_rows:
+            tags[:, 0] = -1
+            hook_mod.around_buffer(None, win, 0)
+            self.assertEqual(copy_rows.call_args.args[2].tolist(), [1, 3])
+            self.assertEqual(copy_rows.call_args.args[3].tolist(), [1, 3])
+            tags[1, 3] = -1
+            with self.assertRaisesRegex(RuntimeError, "SWA history is missing"):
+                hook_mod.around_buffer(None, win, 1)
+            hook_mod._clear_history_src_cache(win)
+            layout.history_valid.zero_()
+            copy_rows.reset_mock()
+            hook_mod.around_buffer(None, win, 2)
+            copy_rows.assert_not_called()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a device")
+    def test_window_prefetch_uses_global_rows_and_history_extent(self):
+        from unittest.mock import Mock, patch
+        from hcu_sglang.mem_cache.cp_cache_layer_split import deepseek_v4_pool as P
+
+        cls = P.CpCacheLayerSplitDeepSeekV4TokenToKVPool
+        raw = torch.zeros((8, 3), device="cuda", dtype=torch.uint8)
+        ids = torch.tensor([7, 17], device="cuda", dtype=torch.int32)
+        win = SimpleNamespace(workspace=SimpleNamespace(kv_buffer=[raw]),
+                              layout=SimpleNamespace(size=18), page_size=4)
+        for rank in (0, 1):
+            pool = SimpleNamespace(request_window=win, cp_rank=rank, wait_layer_transfer=Mock(),
+                                   _clear_extra_read_state=Mock(), _get_layer_owner_rank=lambda _: 0,
+                                   get_swa_raw_buffer=Mock(return_value=raw), _broadcast_slots=Mock())
+            for ready, pages in ((None, 5), ((2, 0), 0), ((2, 5), 2), ((1, 0), 5)):
+                pool._replicated_window_rows = ready
+                pool._broadcast_slots.reset_mock()
+                with patch.object(P, "get_pynccl_broadcast_comm", return_value=None):
+                    cls.prefetch_swa_layer(pool, 2, ids)
+                self.assertIs(cls.get_swa_key_buffer_radix(pool, 2), raw)
+                self.assertIs(cls.remap_flat_token_ids_for_read(pool, 2, ids, family="swa"), ids)
+                self.assertIsNone(pool._replicated_window_rows)
+                if pages:
+                    args = pool._broadcast_slots.start.call_args.args
+                    self.assertEqual((args[0], args[1], args[2].shape[0], args[3]), ("swa", 2, pages, 0))
+                else:
+                    pool._broadcast_slots.start.assert_not_called()
+            self.assertEqual(pool.get_swa_raw_buffer.call_count, 4 if rank == 0 else 0)
+
     def test_window_layout_padded_rows_and_leading_rows(self):
         if not torch.cuda.is_available():
             self.skipTest("requires HCU/CUDA device")

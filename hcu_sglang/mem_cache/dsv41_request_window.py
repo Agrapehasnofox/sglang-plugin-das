@@ -217,6 +217,7 @@ def around_copy_packed_tokens(original, src, dst, src_loc, dst_loc, *, page_size
 
 def _clear_history_src_cache(self) -> None:
     self._history_src_cache = None
+    self._valid_history_rows = None
     self._history_src_last_layer = None
     self._history_src_capturing = None
 
@@ -262,6 +263,9 @@ def around_buffer(original, self, layer):
         layout = self.layout
         if layout is None:
             raise RuntimeError("request-window metadata was not activated")
+        if layout.history_loc.numel() == 0:
+            self.prepared = prepared_key
+            return self.workspace.kv_buffer[0]
         src = getattr(self, "_history_src_cache", None)
         last_layer = getattr(self, "_history_src_last_layer", None)
         cache_capturing = getattr(self, "_history_src_capturing", None)
@@ -273,24 +277,31 @@ def around_buffer(original, self, layer):
         ):
             src = self._history_src(layout)
             self._history_src_cache = src
+            self._valid_history_rows = None
             self._history_src_capturing = capturing
         self._history_src_last_layer = layer
+        dst = layout.history_loc
         if not in_capture:
-            valid = layout.history_valid
-            if not torch.equal(
-                self.tags[layer, src][valid], layout.history_pos[valid]
-            ):
+            rows = self._valid_history_rows
+            if rows is None:
+                valid = layout.history_valid.nonzero().flatten()
+                rows = (src.index_select(0, valid), dst.index_select(0, valid),
+                        layout.history_pos.index_select(0, valid))
+                self._valid_history_rows = rows
+            src, dst, expected = rows
+            if src.numel() and not torch.equal(self.tags[layer].index_select(0, src), expected):
                 raise RuntimeError(
                     "SWA history is missing: replay or window ownership is invalid"
                 )
-        R.copy_packed_tokens(
-            self.state.kv_buffer[layer],
-            self.workspace.kv_buffer[0],
-            src,
-            layout.history_loc,
-            page_size=self.page_size,
-            layout=self.state.kv_layout,
-        )
+        if src.numel():
+            R.copy_packed_tokens(
+                self.state.kv_buffer[layer],
+                self.workspace.kv_buffer[0],
+                src,
+                dst,
+                page_size=self.page_size,
+                layout=self.state.kv_layout,
+            )
         self.prepared = prepared_key
     return self.workspace.kv_buffer[0]
 

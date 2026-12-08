@@ -9,6 +9,7 @@ from typing import Optional
 
 import torch
 from sglang.srt.utils import get_bool_env_var
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 
 from hcu_sglang.mem_cache.cp_cache_layer_split.broadcast import (
@@ -535,6 +536,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             cache.static_selected_pages = False
 
     def _clear_swa_read_state(self) -> None:
+        self._window_read_layer = None
+        self._replicated_window_rows = None
         self._swa_remapped_indices: Optional[torch.Tensor] = None
         self._swa_remapped_layer_id: Optional[int] = None
 
@@ -608,6 +611,29 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         """Start current-layer SWA page broadcast; caller waits before attention."""
         self.wait_layer_transfer(layer_id)
         self._clear_extra_read_state()
+        window = self.request_window
+        if (window is not None and window.layout is not None
+                and not get_is_capture_mode() and not torch.cuda.is_current_stream_capturing()):
+            owner = self._get_layer_owner_rank(layer_id)
+            buffer = (self.get_swa_raw_buffer(layer_id) if self.cp_rank == owner
+                      else window.workspace.kv_buffer[0])
+            rows = window.layout.size
+            replicated = self._replicated_window_rows
+            self._replicated_window_rows = None
+            if replicated is not None and replicated[0] == layer_id:
+                rows = replicated[1]
+            pages = (rows + window.page_size - 1) // window.page_size
+            if pages > buffer.shape[0]:
+                raise RuntimeError(f"Invalid request window broadcast size: {pages} pages")
+            if pages:
+                self._broadcast_slots.start(
+                    "swa", layer_id, buffer[:pages], owner, get_pynccl_broadcast_comm()
+                )
+            self._window_read_layer = layer_id
+            self._swa_remapped_layer_id = layer_id
+            self._swa_remapped_indices = indices
+            return
+        self._window_read_layer = None
         swa_pool = self._swa_read_pool()
         max_pages = self._pool_num_pages(swa_pool)
         page_size = swa_pool.page_size
@@ -841,7 +867,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             _USE_STATIC_CP_LAYER_SPLIT_PAGES
             and (read_indices is not None or read_token_capacity is not None)
             and num_reqs is not None
-            and getattr(self, "request_window", None) is None
+            and (getattr(self, "request_window", None) is None or cache_full_read
+                 or (read_indices is None and read_token_capacity is not None))
         ):
             static_size = contiguous_request_page_capacity(
                 read_indices.numel() if read_indices is not None else read_token_capacity,
@@ -994,6 +1021,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             )
 
     def get_swa_key_buffer(self, layer_id: int) -> torch.Tensor:
+        if self._window_read_layer == layer_id:
+            return self.request_window.workspace.kv_buffer[0]
         if self._swa_remapped_layer_id == layer_id:
             return self._get_staging_buffer("swa")
         if self._owns_swa_layer_id(layer_id):
@@ -1002,6 +1031,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         return self._get_staging_buffer("swa")
 
     def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
+        if self._window_read_layer == layer_id:
+            return self.request_window.workspace.kv_buffer[0]
         if self._swa_remapped_layer_id == layer_id:
             return self._get_staging_buffer("swa")
         if self._owns_swa_layer_id(layer_id):
@@ -1024,6 +1055,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         above, so they must be remapped independently without replacing them.
         """
         if family == "swa":
+            if self._window_read_layer == layer_id:
+                return indices
             assert self._swa_remapped_layer_id == layer_id
             pool = self._swa_read_pool()
             selected_cache = self._batch_active_pages["swa"]
@@ -1099,7 +1132,25 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        replicated_cold: Optional[bool] = None,
     ) -> None:
+        if replicated_cold is not None:
+            from sglang.kernels.ops.attention.dsv4 import fused_k_norm_rope_flashmla
+            window = self.request_window
+            buffer = window.workspace.kv_buffer[0]
+            if self._owns_swa_layer_id(layer_id):
+                if replicated_cold:
+                    window.prepared = (self._swa_local_layer_id(layer_id), False)
+                else:
+                    buffer = self.get_swa_raw_buffer(layer_id)
+            fused_k_norm_rope_flashmla(
+                kv=kv, kv_weight=kv_weight, eps=eps, freqs_cis=freqs_cis,
+                positions=positions, out_loc=swa_loc, kvcache=buffer,
+                page_size=self.swa_page_size, layout=self.kv_layout, q=None,
+            )
+            self._replicated_window_rows = (layer_id, 0 if replicated_cold else window.layout.history_loc.numel())
+            return
         if not self._owns_swa_layer_id(layer_id):
             return
         return super().set_swa_key_buffer_radix_fused_norm_rope(
