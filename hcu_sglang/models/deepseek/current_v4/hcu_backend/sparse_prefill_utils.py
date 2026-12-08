@@ -181,7 +181,7 @@ def combine_topk_swa_indices(topk_indices: torch.Tensor, query_start_loc: torch.
         combined_lens = out_lens
     if num_tokens == 0:
         return (combined_indices, combined_lens)
-    if _hcu_combine_topk_swa_indices is not None:
+    if _hcu_combine_topk_swa_indices is not None and swa_indices is None:
         _hcu_combine_topk_swa_indices(topk_indices, query_start_loc, query_pos, seq_lens, gather_lens, compressed_base, swa_base, combined_indices, combined_lens, window_size, compress_ratio, topk)
         return (combined_indices, combined_lens)
     block_t = 2
@@ -285,7 +285,7 @@ class SparsePrefillChunkCache:
     compact_seq_lens_cpu: Optional[tuple[int, ...]] = None
 
     @classmethod
-    def build(cls, seq_lens: torch.Tensor, extend_seq_lens: torch.Tensor, query_lens: torch.Tensor, query_pos: torch.Tensor, req_pool_indices: torch.Tensor, req_to_token: torch.Tensor, full_to_swa: torch.Tensor, swa_window_size: int, swa_page_size: int, num_qo_tokens: int, max_seq_len: int, total_swa: int, real_query_seq_lens: Optional[torch.Tensor]=None, request_window_layout=None, seq_lens_cpu: Optional[list[int]]=None, compact_seq_lens_cpu: Optional[tuple[int, ...]]=None) -> 'SparsePrefillChunkCache':
+    def build(cls, seq_lens: torch.Tensor, extend_seq_lens: torch.Tensor, query_lens: torch.Tensor, query_pos: torch.Tensor, req_pool_indices: torch.Tensor, req_to_token: torch.Tensor, full_to_swa: torch.Tensor, swa_window_size: int, swa_page_size: int, num_qo_tokens: int, max_seq_len: int, total_swa: int, real_query_seq_lens: Optional[torch.Tensor]=None, request_window_layout=None, seq_lens_cpu: Optional[list[int]]=None, compact_seq_lens_cpu: Optional[tuple[int, ...]]=None, window_query_rows=None) -> 'SparsePrefillChunkCache':
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
         device = seq_lens.device
@@ -311,8 +311,7 @@ class SparsePrefillChunkCache:
             swa_first_pos = torch.zeros_like(seq_lens)
             swa_gather_lens = torch.zeros_like(seq_lens)
             swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
-            swa_indices = request_window_layout.indices
-            swa_lengths = request_window_layout.lengths
+            swa_indices, swa_lengths = window_query_rows if window_query_rows is not None else (request_window_layout.indices, request_window_layout.lengths)
         cache = cls(num_reqs=num_reqs, seq_lens_cpu=seq_lens_cpu, compact_seq_lens_cpu=compact_seq_lens_cpu, num_qo_tokens=num_qo_tokens, max_seq_len=max_seq_len, swa_window_size=swa_window_size, swa_page_size=swa_page_size, seq_lens=seq_lens, query_start_loc=query_start_loc, query_pos=query_pos, swa_token_ids=swa_token_ids, swa_first_pos=swa_first_pos, swa_gather_lens=swa_gather_lens, swa_offsets=swa_offsets, real_query_seq_lens=real_query_seq_lens, swa_indices=swa_indices, swa_lengths=swa_lengths)
         zero_topk = torch.zeros((num_qo_tokens, 1), dtype=torch.int32, device=device)
         zero_compressed_base = torch.zeros(num_reqs, dtype=torch.int32, device=device)

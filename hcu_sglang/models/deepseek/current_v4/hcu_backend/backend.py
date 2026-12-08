@@ -1633,13 +1633,12 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             assert num_qo_tokens >= num_global_queries, f'DSV4 sparse prefill requires global query rows: allocated {num_qo_tokens}, but request offsets cover {num_global_queries}. CP-local queries must use paged attention.'
         request_layout = core_attn_metadata.request_window_layout
         assert tail is None or request_layout is not None
-        if request_layout is not None:
+        if request_layout is not None and not cp_active:
             request_layout = request_layout.leading_rows(num_qo_tokens)
         seq_lens_cpu_list = seq_lens_cpu.tolist()
         total_swa = sum((min(int(seq_len), int(extend_len) + SWA_WINDOW - 1) for (seq_len, extend_len) in zip(seq_lens_cpu_list, extend_seq_lens_cpu, strict=True)))
         query_pos = core_attn_metadata.seq_lens_casual[:num_qo_tokens] - 1
-        if request_layout is not None:
-            assert not cp_active
+        if request_layout is not None and not cp_active:
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
@@ -1657,7 +1656,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if cp_active and not _is_hcu:
             num_local_queries = int(query_lens.sum())
             assert num_qo_tokens >= num_local_queries, f'DSV4 sparse prefill requires the rank-local query rows: allocated {num_qo_tokens}, but CP-local offsets cover {num_local_queries}.'
-        return SparsePrefillChunkCache.build(seq_lens=forward_batch.seq_lens.to(torch.int32), extend_seq_lens=extend_seq_lens.to(torch.int32), query_lens=query_lens, query_pos=query_pos, real_query_seq_lens=real_query_lens, req_pool_indices=forward_batch.req_pool_indices.to(torch.int32), req_to_token=self.req_to_token, full_to_swa=self.token_to_kv_pool.full_to_swa_index_mapping, swa_window_size=SWA_WINDOW, swa_page_size=self.token_to_kv_pool.get_swa_key_page_size(), num_qo_tokens=num_qo_tokens, max_seq_len=max(seq_lens_cpu_list), seq_lens_cpu=seq_lens_cpu_list, total_swa=total_swa, request_window_layout=request_layout,
+        window_rows = None
+        if request_layout is not None and cp_active:
+            indices = core_attn_metadata.swa_page_indices[:num_qo_tokens, :SWA_WINDOW]
+            lengths = core_attn_metadata.swa_topk_lengths[:num_qo_tokens]
+            if lengths.shape[0] < num_qo_tokens:
+                indices = _pad_tensor_to_size(indices, num_qo_tokens, value=-1)
+                lengths = _pad_tensor_to_size(lengths, num_qo_tokens, value=0)
+            window_rows = (indices, lengths.contiguous())
+        return SparsePrefillChunkCache.build(seq_lens=forward_batch.seq_lens.to(torch.int32), extend_seq_lens=extend_seq_lens.to(torch.int32), query_lens=query_lens, query_pos=query_pos, real_query_seq_lens=real_query_lens, req_pool_indices=forward_batch.req_pool_indices.to(torch.int32), req_to_token=self.req_to_token, full_to_swa=self.token_to_kv_pool.full_to_swa_index_mapping, swa_window_size=SWA_WINDOW, swa_page_size=self.token_to_kv_pool.get_swa_key_page_size(), num_qo_tokens=num_qo_tokens, max_seq_len=max(seq_lens_cpu_list), seq_lens_cpu=seq_lens_cpu_list, total_swa=total_swa, request_window_layout=request_layout, window_query_rows=window_rows,
             compact_seq_lens_cpu=tuple(seq_lens_cpu_list) if self.is_dsv41
             and request_layout is None and compact_sparse_prefill_enabled(forward_batch) else None)
 
@@ -3424,7 +3431,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):
                 if (
                     self.forward_metadata.late_layer_tail is None
-                    and token_to_kv_pool.request_window is None
+                    and (
+                        token_to_kv_pool.request_window is None
+                        or (self.is_dsv41 and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+                            and dsa_use_prefill_cp(forward_batch) and compact_sparse_prefill_enabled(forward_batch))
+                    )
                     and _should_use_sparse_prefill(q, forward_batch, allow_cp=self.is_dsv41)
                 ):
                     return self._forward_prefill_sparse(q=q, layer_id=layer_id, compress_ratio=compress_ratio, forward_batch=forward_batch, token_to_kv_pool=token_to_kv_pool, core_attn_metadata=core_attn_metadata, attn_sink=attn_sink)
@@ -3484,6 +3495,10 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(layer_id, swa_token_ids, family='swa')
             if flat_token_ids is not None:
                 flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(layer_id, flat_token_ids, family='extra')
+            if core_attn_metadata.request_window_layout is not None:
+                swa_token_ids.clamp_min_(0)
+                if flat_token_ids is not None:
+                    flat_token_ids.clamp_min_(0)
         swa_k_layout = token_to_kv_pool.get_swa_key_layout()
         use_lightop = _is_hcu and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
         if selected:

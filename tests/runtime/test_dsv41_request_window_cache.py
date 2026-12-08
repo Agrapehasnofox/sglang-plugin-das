@@ -104,3 +104,43 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
         lead = padded.leading_rows(3)
         self.assertEqual(lead.req.numel(), 3)
         self.assertEqual(lead.write_loc.numel(), 3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a device")
+    def test_cp_window_queries_keep_global_kv_ids_and_replay_floor(self):
+        from unittest.mock import patch
+        from hcu_sglang.environ import register_envs
+
+        register_envs()
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend
+        from sglang.srt.mem_cache import dsv41_request_window as R
+
+        device = torch.device("cuda")
+        extend = torch.tensor([3, 7], device=device, dtype=torch.int32)
+        seq = torch.tensor([133, 12], device=device, dtype=torch.int32)
+        req = torch.tensor([0] * 3 + [1] * 7, device=device)
+        positions = torch.tensor([130, 131, 132, *range(5, 12)], device=device)
+        floor = torch.tensor([128] * 3 + [4] * 7, device=device)
+        original = getattr(R.window_layout, "__wrapped__", R.window_layout)
+        layout = hook_mod.around_window_layout(
+            original, req, positions, floor=floor, num_groups=2, padded_rows=16,
+        )
+        pool = SimpleNamespace(full_to_swa_index_mapping=None, get_swa_key_page_size=lambda: 256)
+        target = SimpleNamespace(forward_metadata=SimpleNamespace(late_layer_tail=None),
+                                 token_to_kv_pool=pool, req_to_token=None, is_dsv41=True)
+        batch = SimpleNamespace(seq_lens_cpu=seq.cpu(), seq_lens=seq, extend_seq_lens=extend,
+                                extend_seq_lens_cpu=[3, 7], extend_start_loc=extend.cumsum(0)-extend,
+                                req_pool_indices=torch.arange(2, device=device))
+        for rank in range(8):
+            rows = slice(rank, None, 8)
+            core = SimpleNamespace(request_window_layout=layout, seq_lens_casual=layout.pos[rows].int()+1,
+                                   swa_page_indices=layout.indices[rows], swa_topk_lengths=layout.lengths[rows])
+            topology = SimpleNamespace(attn_cp_size=8, attn_cp_rank=rank)
+            with patch.object(backend, "get_parallel", return_value=topology), patch.object(
+                backend, "dsa_use_prefill_cp", return_value=True
+            ):
+                cache = backend.DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache(
+                    target, batch, core, num_qo_tokens=2,
+                )
+            torch.testing.assert_close(cache.swa_token_ids, torch.arange(layout.size, device=device, dtype=torch.int32))
+            torch.testing.assert_close(cache.c0_combined_lens, layout.lengths[rows])
+            torch.testing.assert_close(cache.c0_combined_indices[:, :128], layout.indices[rows])
