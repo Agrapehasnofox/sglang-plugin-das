@@ -85,7 +85,9 @@ def _glm53_aot_rotary():
             "sgl_kernel::rotary_embedding", "CUDA"
         )
     ):
-        raise RuntimeError("GLM-5.3 FP8 RoPE AOT provider identity or ABI mismatch")
+        # AOT 暂时不支持（旧 py3.10/torch2.11/HIP6.3 预编译内核在新 py3.12 镜像不可用），有待后续完善；
+        # 返回 None 走普通标准 RoPE 路径。
+        return None
     return torch.ops.sgl_kernel.rotary_embedding.default
 
 
@@ -216,13 +218,19 @@ class HcuRotaryFallback:
 
 
 def configure_glm_rope_cache(layer, config):
-    layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
     if (
         _glm53_fp8_model(config)
         and layer.dtype == torch.bfloat16
         and getattr(layer, "_hcu_lightop_rope", None) is None
     ):
-        layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(_glm53_aot_rotary())
+        # AOT 暂时不支持（有待后续完善）：内核不可用时返回 None，
+        # 跳过 fallback，走普通标准 RoPE 路径。
+        aot_rope = _glm53_aot_rotary()
+        if aot_rope is not None:
+            # 走 AOT 快速版本：cos_sin_cache 转 bf16 供 AOT 内核使用。
+            layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
+            layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(aot_rope)
+        # 增加代码健壮性：不能转 AOT 的分支保持 fp32，走普通标准 RoPE。
 
 
 def after_rotary_init(result, layer, *args, **kwargs):
