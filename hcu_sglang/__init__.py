@@ -251,8 +251,9 @@ def register() -> None:
     from hcu_sglang.models.qwen import silu_fp8
 
     silu_fp8.register()
-    from hcu_sglang.models.qwen import qwen4_exp
+    from hcu_sglang.models.qwen import qwen4_ar_hc, qwen4_exp
     qwen4_exp.register_hooks()
+    qwen4_ar_hc.register_hooks()
     from hcu_sglang import speculative_dspark, numa_utils
     speculative_dspark.register_hooks()
     numa_utils.register_hooks()

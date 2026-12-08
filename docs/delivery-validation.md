@@ -450,3 +450,7 @@ python3 tools/build_guide.py --check → Guide is up to date
 **重叠文件复核**（远端新 main 与本地改动都触碰的 4 个文件，均未丢本地改动）：`docs/ci.md` 的「L0 迁移文件头」行在；`hcu_sglang/environ.py` 的 `SGLANG_REQUIRE_KV_CACHE_SCALES` 在；`hcu_sglang/layers/attention/flashattention_interface.py` 的 `q_4d` 构造在 varlen 分支之后；`architecture.html` 由生成器重建。远端新增的 `.github/workflows/quality-gate.yml` 亦在。
 
 **推送状态**：未执行。推送前须重新 `git fetch` 确认 `behind` 仍为 0（远端可能再次被 force push），之后 `git push origin main` 并用 `git ls-remote` 与 `rev-list` 核对远端新提交。
+
+## 2026-12-07 Qwen4-35B-A3B BF16 TP2 AR+HC
+
+在 SGLang 0.5.22 / DTK 26.10 验证 gfx936 BS32、gfx938 BS32 与 BS48 的 Target Verify Graph。L0 和 8 项定向测试通过，WSL 全量的失败集合与基线一致。gfx936 的入包 kernel 在 M=32、128、192 的 eager 与换输入 Graph 对拍中，四路残差逐位一致，norm 最大差 1 ULP。开关融合的短生成对照有 15/32 路 token 逐位一致，整模等价仍在定位。测试服务已停止并恢复卡频率。具体接线、回退和验证范围见[开发记录](hcu-sglang-development.md#2026-12-07-qwen4-35b-a3b-bf16-tp2-通信与-hc-归一化融合)。

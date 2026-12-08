@@ -57,3 +57,7 @@ BF16 checkpoint 接入，目标模型与 MTP 沿用同一默认开关，交付�
 ID：hcu-single-stream-kv-gdn；负责人：本次提交作者；状态：in-progress（提交评审，未合入）。用户本轮明确授权推送并创建 PR；第 5 节“不推送”仅适用于其历史迁移任务。
 
 行为与接受条件：保留 HCU KV 布局、有效 original 链和数学实现；KV 写入与 Qwen3.5 GDN 投影使用当前流；验证构造签名、非 HCU 回退、数值/变输入 Graph、TP2 真实输出及 MTP 预热 A/B。基线、依赖、分支及未覆盖范围见 [本次开发记录](hcu-sglang-development.md#2026-11-04-kv-与-gdn-单流提交验证)，实际复验见 [交付记录](delivery-validation.md#2026-11-04-hcu-kv-与-gdn-单流策略)。后续：评审后按仓库 squash-only 策略合入；本轮只创建 PR。
+
+## Qwen4-35B-A3B BF16 TP2 AR+HC（2026-12-07）
+
+状态为 in-progress，提交评审。范围为 gfx936/gfx938 Target Decode 和 Verify Graph。整模 token 差异待定位；运行范围和当前验证见[交付记录](delivery-validation.md#2026-12-07-qwen4-35b-a3b-bf16-tp2-arhc)。
