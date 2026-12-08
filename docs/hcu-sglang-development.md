@@ -47,6 +47,7 @@
 - [2026-12-05 QSA 分页确定性选点](#2026-12-05-qsa-分页确定性选点)
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 - [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
+- [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6877,3 +6878,34 @@ CP LayerSplit 的 eager sparse prefill 使用本 rank 的 Q 行和全局窗口�
 各 rank 复用已聚集的当前 K；持久环和 tag 仍由 owner 提交。只广播历史行覆盖的页；缺少复制条件时广播完整窗口。
 
 全冷请求和可证明不读取历史的尾段直接按本轮行号建窗口。跨 chunk 或部分可见历史保留 tag 校验。对应回归见 tests/runtime/test_dsv41_request_window_cache.py。
+## 2026-12-08 Qwen4-35B BF16 PLE 主机内存分配
+
+基于 `release/sglang_v0.5.22` 的 `80f4621`。启动进程前手动执行
+`export HSA_USERPTR_FOR_PAGED_MEM=0`，并沿用 `--ple-offload-embedding`。
+该变量由 HSA 在进程级读取，Plugin 和 Adapter 均不代设。Plugin 仅在
+Qwen4-35B-A3B 的 BF16 ngram 表构造时改变分配策略。其他模型的分配代码保持原样。
+
+`hcu_sglang/models/qwen/ple.py` 根据文本配置识别正式权重和 model-view。
+从 meta 占位权重直接创建 `torch.empty(..., device="cpu", pin_memory=True)`，
+随后由原加载器写入权重。未设置变量、值非 `0` 或 `SGLANG_PLE_PIN_MEMORY=off`
+时沿用普通 CPU 表和 hostRegister。分配遇到 OOM 时记录告警并回退到这条路径，
+此时表仍可能使用 USERPTR。映射、权重加载、Graph gather 和 INT8/FP8 路径不变。
+
+在 gfx936、PyTorch 2.13.0 和原版 Adapter `68487b3` 上，跟踪 HIP 和 KFD 分配。
+64 MiB 普通 CPU 张量调用 `.pin_memory()` 后得到新地址，128 MiB 直接分配的
+张量也调用了 `hipHostMalloc`。两种写法在变量为 `0` 时均得到 GTT，为 `1`
+时均得到 USERPTR，两种内存的 `is_pinned()` 都为真。meta 张量不能直接 pin。
+
+`tests/runtime/qwen4_ple_prefetch.py` 新增 11 项，覆盖环境变量、模型匹配、
+meta 构造、OOM 回退、权重加载器绑定和分片内外的读取。与 PLE probe、activation
+合跑时，修改前 14 项通过，修改后 25 项通过。两次相同的 5 项 activation 失败：
+当前镜像中 SGLang 的 `_short_conv` 与 Plugin 的源码指纹不匹配。
+
+全尺寸探针使用 model-view 配置和 SGLang 的词表分片构造器，提供 TP2 的逻辑
+rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形状为
+`[80001792, 128]`，有效大小约 19.07 GiB，PyTorch 向 HIP 申请了 32 GiB。
+单进程切卡时，默认捕获流在第二张卡上仍指向第一张卡，变更输入后读到旧结果。
+仅用 PyTorch 加法即可复现，显式为每张卡指定本卡捕获流后两卡均正确。
+按每卡一个独立进程复测，两块表均为 GTT，未触发大表 hostRegister。
+每个进程写入首、中、末三行，改变两次索引顺序后 Graph 回放均与预期逐位一致。
+未重启线上服务，未验证整模生成、吞吐和秒级停顿是否消失。
