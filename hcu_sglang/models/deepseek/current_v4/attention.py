@@ -13,6 +13,7 @@ from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
     maybe_prefetch_cp_kv_swa, maybe_wait_cp_kv_swa_prefetch,
 )
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store, in_replay_tail_graph
 
 # Reuse the pinned official operators/value types rather than importing a fork.
@@ -1645,7 +1646,17 @@ class MQALayer(MqaAttentionBase):
                     if tail is not None
                     else forward_batch.positions[: kv.shape[0]]
                 )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                pool = get_token_to_kv_pool()
+                window_store = {}
+                if (is_cp_cache_layer_split_deepseek_v4_pool(pool)
+                        and pool.request_window is not None
+                        and not pool.is_bf16_attention_kv_cache and not pool.uniform_fp8
+                        and not get_is_capture_mode() and not torch.cuda.is_current_stream_capturing()
+                        and min(tail.extend_seq_lens_cpu if tail is not None else
+                                forward_batch.extend_seq_lens_cpu, default=0) >= pool.cp_size):
+                    prefix = forward_batch.extend_prefix_lens_cpu
+                    window_store["replicated_cold"] = tail is None and prefix is not None and not any(prefix)
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
                     layer_id=self.layer_id,
                     swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
                     kv=kv,
@@ -1653,6 +1664,7 @@ class MQALayer(MqaAttentionBase):
                     eps=self.eps,
                     freqs_cis=self.freqs_cis,
                     positions=global_positions,
+                    **window_store,
                 )
                 kv = None
             elif in_replay_tail_graph():

@@ -6869,3 +6869,11 @@ PYTHONPATH=. torchrun --standalone --nproc-per-node=2 tests/runtime/qwen4_gate8_
 的残差和归一化输出均与改动前的 gate8 逐位一致。每组计时取两卡较慢的 HIP
 event，按 16 次回放、每次 79 个调用折算单次耗时。7 档中位数较串行 ACK
 降低 5.38%–11.04%。M=72 时单次 14.51 µs，比仅延长轮询的版本增加 2.15%。
+
+## DeepSeek V4.1 CP request window 的 sparse prefill
+
+CP LayerSplit 的 eager sparse prefill 使用本 rank 的 Q 行和全局窗口的 KV 行号。显式索引保留 replay floor 和 padding 长度。
+
+各 rank 复用已聚集的当前 K；持久环和 tag 仍由 owner 提交。只广播历史行覆盖的页；缺少复制条件时广播完整窗口。
+
+全冷请求和可证明不读取历史的尾段直接按本轮行号建窗口。跨 chunk 或部分可见历史保留 tag 校验。对应回归见 tests/runtime/test_dsv41_request_window_cache.py。

@@ -993,7 +993,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         assert req_pool_indices.shape[0] == seq_lens.shape[0] == out_cache_loc.shape[0], f'req_pool_indices.shape={req_pool_indices.shape!r} seq_lens.shape={seq_lens.shape!r} out_cache_loc.shape={out_cache_loc.shape!r}'
         return DSV4RawDecodeMetadata(req_pool_indices=req_pool_indices, seq_lens=seq_lens, out_cache_loc=out_cache_loc)
 
-    def init_forward_metadata_prefill(self, max_seq_len: int, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, seq_lens_cpu: List[int], out_cache_loc: torch.Tensor, num_tokens: int, extend_seq_lens: torch.Tensor, extend_seq_lens_cpu: List[int], extend_start_loc: Optional[torch.Tensor]=None, need_compress: bool=True, use_prefill_cuda_graph: bool=False, online_c128_state_slot_offset: int=0, dspark_block_size: Optional[int]=None, forward_batch: Optional[ForwardBatch]=None, swa_replay_start: Optional[torch.Tensor]=None, cp_metadata: Optional[InterleaveContextParallelMetadata]=None, dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]]=None) -> DSV4Metadata:
+    def init_forward_metadata_prefill(self, max_seq_len: int, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, seq_lens_cpu: List[int], out_cache_loc: torch.Tensor, num_tokens: int, extend_seq_lens: torch.Tensor, extend_seq_lens_cpu: List[int], extend_start_loc: Optional[torch.Tensor]=None, need_compress: bool=True, use_prefill_cuda_graph: bool=False, online_c128_state_slot_offset: int=0, dspark_block_size: Optional[int]=None, forward_batch: Optional[ForwardBatch]=None, swa_replay_start: Optional[torch.Tensor]=None, cp_metadata: Optional[InterleaveContextParallelMetadata]=None, dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]]=None, window_history_free: bool=False) -> DSV4Metadata:
         padded_num_tokens = out_cache_loc.shape[0]
         cp_active = cp_metadata is not None or (forward_batch is not None and is_cp_active(forward_batch))
         if cp_active:
@@ -1006,7 +1006,14 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         num_write_tokens = out_cache_loc.shape[0] if use_prefill_cuda_graph else num_tokens
         (seq_lens_casual, req_pool_indices_repeated) = self.expand_prefill_casually(num_tokens=num_tokens, seq_lens=seq_lens_cpu, extend_seq_lens=extend_seq_lens_cpu, req_pool_indices=req_pool_indices, padded_num_tokens=padded_num_tokens, seq_lens_tensor=seq_lens, extend_seq_lens_tensor=extend_seq_lens, extend_start_loc=extend_start_loc)
         graph_window = use_prefill_cuda_graph and self.token_to_kv_pool.request_window is not None
-        core_attn_metadata = self.make_core_attn_metadata(req_to_token=self.req_to_token, req_pool_indices_repeated=req_pool_indices_repeated, seq_lens_casual=seq_lens_casual, max_seq_len=max_seq_len, out_loc=out_cache_loc, need_compress=need_compress, is_prefill=True, dspark_block_size=dspark_block_size, dspark_swa_buffers=dspark_swa_buffers, num_tokens=num_write_tokens if cp_active else None, swa_replay_start=swa_replay_start, num_groups=min(self.req_to_token.shape[0], padded_num_tokens) if graph_window else len(extend_seq_lens_cpu), request_window_live_rows=num_tokens if graph_window else None)
+        window_history_free = (
+            not use_prefill_cuda_graph and self.token_to_kv_pool.request_window is not None
+            and is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool)
+            and (cp_active or num_tokens == padded_num_tokens)
+            and forward_batch is not None and compact_sparse_prefill_enabled(forward_batch)
+            and (window_history_free or all(s == n for s, n in zip(seq_lens_cpu, extend_seq_lens_cpu, strict=True)))
+        )
+        core_attn_metadata = self.make_core_attn_metadata(req_to_token=self.req_to_token, req_pool_indices_repeated=req_pool_indices_repeated, seq_lens_casual=seq_lens_casual, max_seq_len=max_seq_len, out_loc=out_cache_loc, need_compress=need_compress, is_prefill=True, dspark_block_size=dspark_block_size, dspark_swa_buffers=dspark_swa_buffers, num_tokens=num_write_tokens if cp_active else None, swa_replay_start=swa_replay_start, num_groups=min(self.req_to_token.shape[0], padded_num_tokens) if graph_window else len(extend_seq_lens_cpu), request_window_live_rows=num_tokens if graph_window else None, window_history_free=window_history_free)
         if cp_active:
             core_attn_metadata.apply_cp_reindex(num_tokens=num_write_tokens, local_index=cp_metadata.local_index)
             core_attn_metadata.init_flashmla_related(is_prefill=True)
@@ -1143,7 +1150,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         seq_lens_cpu = forward_batch.seq_lens_cpu
         assert extend_lens_cpu is not None and seq_lens_cpu is not None
         device = forward_batch.out_cache_loc.device
-        (token_indices, tail_lens_cpu, swa_replay_start) = late_layer_tail_layout(extend_lens_cpu=extend_lens_cpu, seq_lens_cpu=seq_lens_cpu.tolist(), tail_len=SWA_WINDOW, device=device, whole_extend=late_layer_whole_extend(forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()))
+        whole_extend = late_layer_whole_extend(forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark())
+        (token_indices, tail_lens_cpu, swa_replay_start) = late_layer_tail_layout(extend_lens_cpu=extend_lens_cpu, seq_lens_cpu=seq_lens_cpu.tolist(), tail_len=SWA_WINDOW, device=device, whole_extend=whole_extend)
         if self.encoder_row_floor is not None:
             swa_replay_start = torch.maximum(swa_replay_start, self.encoder_row_floor[token_indices].to(swa_replay_start.dtype))
         contiguous_start = extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None
@@ -1184,7 +1192,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             else None
         )
 
-        metadata = self.init_forward_metadata_prefill(max_seq_len=max_seq_len_override if max_seq_len_override is not None else int(seq_lens_cpu.max().item()), req_pool_indices=forward_batch.req_pool_indices, seq_lens=forward_batch.seq_lens.to(torch.int32), seq_lens_cpu=seq_lens_cpu.tolist(), out_cache_loc=out_cache_loc, num_tokens=sum(tail_lens_cpu), extend_seq_lens=tail_lens, extend_seq_lens_cpu=tail_lens_cpu, extend_start_loc=torch.cumsum(tail_lens, dim=0) - tail_lens, swa_replay_start=swa_replay_start, use_prefill_cuda_graph=graph_tail is not None, forward_batch=forward_batch if cp_tail is not None else None, cp_metadata=cp_tail['cp_metadata'] if cp_tail is not None else None)
+        tail_history_free = cp_tail is not None and not for_prefill_graph and all(
+            t == s or (not whole and t >= SWA_WINDOW)
+            for t, s, whole in zip(tail_lens_cpu, seq_lens_cpu.tolist(), whole_extend or [False] * len(tail_lens_cpu), strict=True)
+        )
+        metadata = self.init_forward_metadata_prefill(max_seq_len=max_seq_len_override if max_seq_len_override is not None else int(seq_lens_cpu.max().item()), req_pool_indices=forward_batch.req_pool_indices, seq_lens=forward_batch.seq_lens.to(torch.int32), seq_lens_cpu=seq_lens_cpu.tolist(), out_cache_loc=out_cache_loc, num_tokens=sum(tail_lens_cpu), extend_seq_lens=tail_lens, extend_seq_lens_cpu=tail_lens_cpu, extend_start_loc=torch.cumsum(tail_lens, dim=0) - tail_lens, swa_replay_start=swa_replay_start, use_prefill_cuda_graph=graph_tail is not None, forward_batch=forward_batch if cp_tail is not None else None, cp_metadata=cp_tail['cp_metadata'] if cp_tail is not None else None, window_history_free=tail_history_free)
         swa_out_cache_loc = metadata.core_attn_metadata.request_window_layout.write_loc if self.token_to_kv_pool.request_window is not None else self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(torch.int32)
         metadata.core_attn_metadata.swa_out_cache_loc = swa_out_cache_loc
         if graph_tail is None:
@@ -1633,13 +1645,12 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             assert num_qo_tokens >= num_global_queries, f'DSV4 sparse prefill requires global query rows: allocated {num_qo_tokens}, but request offsets cover {num_global_queries}. CP-local queries must use paged attention.'
         request_layout = core_attn_metadata.request_window_layout
         assert tail is None or request_layout is not None
-        if request_layout is not None:
+        if request_layout is not None and not cp_active:
             request_layout = request_layout.leading_rows(num_qo_tokens)
         seq_lens_cpu_list = seq_lens_cpu.tolist()
         total_swa = sum((min(int(seq_len), int(extend_len) + SWA_WINDOW - 1) for (seq_len, extend_len) in zip(seq_lens_cpu_list, extend_seq_lens_cpu, strict=True)))
         query_pos = core_attn_metadata.seq_lens_casual[:num_qo_tokens] - 1
-        if request_layout is not None:
-            assert not cp_active
+        if request_layout is not None and not cp_active:
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
@@ -1657,9 +1668,23 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if cp_active and not _is_hcu:
             num_local_queries = int(query_lens.sum())
             assert num_qo_tokens >= num_local_queries, f'DSV4 sparse prefill requires the rank-local query rows: allocated {num_qo_tokens}, but CP-local offsets cover {num_local_queries}.'
-        return SparsePrefillChunkCache.build(seq_lens=forward_batch.seq_lens.to(torch.int32), extend_seq_lens=extend_seq_lens.to(torch.int32), query_lens=query_lens, query_pos=query_pos, real_query_seq_lens=real_query_lens, req_pool_indices=forward_batch.req_pool_indices.to(torch.int32), req_to_token=self.req_to_token, full_to_swa=self.token_to_kv_pool.full_to_swa_index_mapping, swa_window_size=SWA_WINDOW, swa_page_size=self.token_to_kv_pool.get_swa_key_page_size(), num_qo_tokens=num_qo_tokens, max_seq_len=max(seq_lens_cpu_list), seq_lens_cpu=seq_lens_cpu_list, total_swa=total_swa, request_window_layout=request_layout,
+        implicit_window = (
+            request_layout is not None and cp_active and not request_layout.history_loc.numel()
+            and tail is None and not self.encoder_replay and self.encoder_row_floor is None
+            and all(s == n for s, n in zip(seq_lens_cpu_list, extend_seq_lens_cpu, strict=True))
+        )
+        window_rows = None
+        if request_layout is not None and cp_active and not implicit_window:
+            indices = core_attn_metadata.swa_page_indices[:num_qo_tokens, :SWA_WINDOW]
+            lengths = core_attn_metadata.swa_topk_lengths[:num_qo_tokens]
+            if lengths.shape[0] < num_qo_tokens:
+                indices = _pad_tensor_to_size(indices, num_qo_tokens, value=-1)
+                lengths = _pad_tensor_to_size(lengths, num_qo_tokens, value=0)
+            window_rows = (indices, lengths.contiguous())
+        return SparsePrefillChunkCache.build(seq_lens=forward_batch.seq_lens.to(torch.int32), extend_seq_lens=extend_seq_lens.to(torch.int32), query_lens=query_lens, query_pos=query_pos, real_query_seq_lens=real_query_lens, req_pool_indices=forward_batch.req_pool_indices.to(torch.int32), req_to_token=self.req_to_token, full_to_swa=self.token_to_kv_pool.full_to_swa_index_mapping, swa_window_size=SWA_WINDOW, swa_page_size=self.token_to_kv_pool.get_swa_key_page_size(), num_qo_tokens=num_qo_tokens, max_seq_len=max(seq_lens_cpu_list), seq_lens_cpu=seq_lens_cpu_list, total_swa=total_swa, request_window_layout=request_layout, window_query_rows=window_rows, implicit_window=implicit_window,
             compact_seq_lens_cpu=tuple(seq_lens_cpu_list) if self.is_dsv41
-            and request_layout is None and compact_sparse_prefill_enabled(forward_batch) else None)
+            and (request_layout is None or cp_active and is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool))
+            and compact_sparse_prefill_enabled(forward_batch) else None)
 
     @staticmethod
     def _compressor_out_loc(forward_batch: ForwardBatch, *, own_buffer: bool=False) -> torch.Tensor:
@@ -3424,7 +3449,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):
                 if (
                     self.forward_metadata.late_layer_tail is None
-                    and token_to_kv_pool.request_window is None
+                    and (
+                        token_to_kv_pool.request_window is None
+                        or (self.is_dsv41 and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)
+                            and dsa_use_prefill_cp(forward_batch) and compact_sparse_prefill_enabled(forward_batch))
+                    )
                     and _should_use_sparse_prefill(q, forward_batch, allow_cp=self.is_dsv41)
                 ):
                     return self._forward_prefill_sparse(q=q, layer_id=layer_id, compress_ratio=compress_ratio, forward_batch=forward_batch, token_to_kv_pool=token_to_kv_pool, core_attn_metadata=core_attn_metadata, attn_sink=attn_sink)
@@ -3444,7 +3473,9 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         else:
             from sgl_kernel.flash_mla import flash_mla_sparse_fwd
         q_flat = q.squeeze(1)
-        compact = self.is_dsv41 and core_attn_metadata.request_window_layout is None and compact_sparse_prefill_enabled(forward_batch)
+        compact = (self.is_dsv41 and compact_sparse_prefill_enabled(forward_batch)
+                   and (core_attn_metadata.request_window_layout is None
+                        or is_cp_active(forward_batch) and is_cp_cache_layer_split_deepseek_v4_pool(token_to_kv_pool)))
         cache = self.forward_metadata.sparse_prefill_cache
         if cache is not None and (getattr(cache, "compact_seq_lens_cpu", None) is not None) != compact:
             cache = None
@@ -3484,6 +3515,10 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             swa_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(layer_id, swa_token_ids, family='swa')
             if flat_token_ids is not None:
                 flat_token_ids = token_to_kv_pool.remap_flat_token_ids_for_read(layer_id, flat_token_ids, family='extra')
+            if core_attn_metadata.request_window_layout is not None:
+                swa_token_ids.clamp_min_(0)
+                if flat_token_ids is not None:
+                    flat_token_ids.clamp_min_(0)
         swa_k_layout = token_to_kv_pool.get_swa_key_layout()
         use_lightop = _is_hcu and envs.SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED.get()
         if selected:
@@ -3587,7 +3622,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         req_pool_indices_repeated = req_pool_indices[idx_to_req_repeated]
         return (seq_lens_casual, req_pool_indices_repeated)
 
-    def make_core_attn_metadata(self, req_to_token: torch.Tensor, req_pool_indices_repeated: torch.Tensor, seq_lens_casual: torch.Tensor, max_seq_len: int, out_loc: torch.Tensor, need_compress: bool=True, is_prefill: bool=False, dspark_block_size: Optional[int]=None, num_tokens: Optional[int]=None, swa_replay_start: Optional[torch.Tensor]=None, num_groups: Optional[int]=None, dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]]=None, request_window_live_rows: Optional[int]=None) -> DSV4AttnMetadata:
+    def make_core_attn_metadata(self, req_to_token: torch.Tensor, req_pool_indices_repeated: torch.Tensor, seq_lens_casual: torch.Tensor, max_seq_len: int, out_loc: torch.Tensor, need_compress: bool=True, is_prefill: bool=False, dspark_block_size: Optional[int]=None, num_tokens: Optional[int]=None, swa_replay_start: Optional[torch.Tensor]=None, num_groups: Optional[int]=None, dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]]=None, request_window_live_rows: Optional[int]=None, window_history_free: bool=False) -> DSV4AttnMetadata:
         small_metadata = not is_prefill and seq_lens_casual.is_cuda and (0 < seq_lens_casual.numel() <= 384) and (out_loc.numel() == seq_lens_casual.numel()) and (self.low_ratios == (1, 2)) and (set(self.present_ratios) == {1, 2}) and (get_parallel().attn_cp_size == 1) and (self.token_to_kv_pool.request_window is None)
         build_pages = BuildPageTablePositions.execute
         if small_metadata:
@@ -3617,6 +3652,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 capacity=self.token_to_kv_pool.request_window.capacity,
                 floor=None if swa_replay_start is None else swa_replay_start[:live],
                 num_groups=num_groups,
+                history_free=window_history_free,
                 padded_rows=raw_positions.numel() if request_window_live_rows is not None else None,
             )
             swa_page_indices = _pad_last_dim(request_layout.indices)

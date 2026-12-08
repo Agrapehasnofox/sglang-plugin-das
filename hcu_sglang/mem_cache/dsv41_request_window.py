@@ -159,15 +159,35 @@ def around_window_layout(
     floor=None,
     num_groups=None,
     padded_rows=None,
+    history_free=False,
 ):
-    layout = original(
-        req,
-        pos,
-        window=window,
-        capacity=capacity,
-        floor=floor,
-        num_groups=num_groups,
-    )
+    if _IS_HCU and history_free and pos.numel():
+        from sglang.srt.mem_cache.dsv41_request_window import WindowLayout, _first_row_offsets
+
+        req, pos = req.long(), pos.long()
+        n = pos.numel()
+        _, first, last = _first_row_offsets(req)
+        rows = torch.arange(n, device=pos.device)
+        back = torch.arange(window, device=pos.device)
+        locations = rows[:, None] - back
+        valid = locations >= first[:, None]
+        if floor is not None:
+            valid &= pos[:, None] - back >= floor[:, None]
+        empty = pos[:0]
+        layout = WindowLayout(
+            req, pos, rows.int(), locations.masked_fill(~valid, -1).int(),
+            valid.sum(-1, dtype=torch.int32), empty, empty, empty,
+            empty.bool(), last - rows < capacity, n,
+        )
+    else:
+        layout = original(
+            req,
+            pos,
+            window=window,
+            capacity=capacity,
+            floor=floor,
+            num_groups=num_groups,
+        )
     if not _IS_HCU:
         return layout
     n = pos.numel()
@@ -217,6 +237,7 @@ def around_copy_packed_tokens(original, src, dst, src_loc, dst_loc, *, page_size
 
 def _clear_history_src_cache(self) -> None:
     self._history_src_cache = None
+    self._valid_history_rows = None
     self._history_src_last_layer = None
     self._history_src_capturing = None
 
@@ -262,6 +283,9 @@ def around_buffer(original, self, layer):
         layout = self.layout
         if layout is None:
             raise RuntimeError("request-window metadata was not activated")
+        if layout.history_loc.numel() == 0:
+            self.prepared = prepared_key
+            return self.workspace.kv_buffer[0]
         src = getattr(self, "_history_src_cache", None)
         last_layer = getattr(self, "_history_src_last_layer", None)
         cache_capturing = getattr(self, "_history_src_capturing", None)
@@ -273,24 +297,31 @@ def around_buffer(original, self, layer):
         ):
             src = self._history_src(layout)
             self._history_src_cache = src
+            self._valid_history_rows = None
             self._history_src_capturing = capturing
         self._history_src_last_layer = layer
+        dst = layout.history_loc
         if not in_capture:
-            valid = layout.history_valid
-            if not torch.equal(
-                self.tags[layer, src][valid], layout.history_pos[valid]
-            ):
+            rows = self._valid_history_rows
+            if rows is None:
+                valid = layout.history_valid.nonzero().flatten()
+                rows = (src.index_select(0, valid), dst.index_select(0, valid),
+                        layout.history_pos.index_select(0, valid))
+                self._valid_history_rows = rows
+            src, dst, expected = rows
+            if src.numel() and not torch.equal(self.tags[layer].index_select(0, src), expected):
                 raise RuntimeError(
                     "SWA history is missing: replay or window ownership is invalid"
                 )
-        R.copy_packed_tokens(
-            self.state.kv_buffer[layer],
-            self.workspace.kv_buffer[0],
-            src,
-            layout.history_loc,
-            page_size=self.page_size,
-            layout=self.state.kv_layout,
-        )
+        if src.numel():
+            R.copy_packed_tokens(
+                self.state.kv_buffer[layer],
+                self.workspace.kv_buffer[0],
+                src,
+                dst,
+                page_size=self.page_size,
+                layout=self.state.kv_layout,
+            )
         self.prepared = prepared_key
     return self.workspace.kv_buffer[0]
 
