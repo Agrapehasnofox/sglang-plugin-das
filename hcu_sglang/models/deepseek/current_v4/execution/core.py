@@ -1569,6 +1569,45 @@ class DeepseekV4Model(NativeDeepseekV4Model):
         # execution cannot expose per-layer completed hidden states), so skip
         # TBO when capturing -- a perf-only downgrade, not a correctness one.
         run_tbo = self._can_run_tbo(forward_batch) and not capture_dspark
+        _dspark_local_tail_rows = 0
+        _dspark_mid_cp_meta = None
+        if (
+            _is_hcu
+            and capture_dspark
+            and self.dspark_layers_to_capture
+            and self.pp_group.world_size == 1
+            and use_prefill_cp
+            and not cp_v2_active
+            and not run_tbo
+            and getattr(get_attn_backend(), "tail_forward_metadata", None) is None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.return_logprob
+            and forward_batch.extend_seq_lens_cpu is not None
+            and len(forward_batch.extend_seq_lens_cpu) == 1
+            and forward_batch.attn_cp_metadata is not None
+            and type(forward_batch.attn_cp_metadata).__name__ == "InterleaveContextParallelMetadata"
+            and forward_batch.extend_seq_lens_cpu[0] > 128
+            and forward_batch.extend_seq_lens_cpu[0] % self.cp_size == 0
+            and 128 % self.cp_size == 0
+        ):
+            _ext0 = int(forward_batch.extend_seq_lens_cpu[0])
+            _dspark_local_tail_rows = 128 // self.cp_size
+            _dev = hidden_states.device
+            _t = torch.arange(128, dtype=torch.int64, device=_dev)
+            _gather_idx = (_t % self.cp_size) * _dspark_local_tail_rows + (_t // self.cp_size)
+            _local_idx = torch.arange(_dspark_local_tail_rows, dtype=torch.int64, device=_dev)
+            _dspark_mid_cp_meta = type(forward_batch.attn_cp_metadata)(
+                per_rank_actual_token=[_dspark_local_tail_rows] * self.cp_size,
+                max_rank_len=[_dspark_local_tail_rows] * self.cp_size,
+                total_seq_lens=128,
+                bs=1,
+                per_rank_logical_token=[_dspark_local_tail_rows] * self.cp_size,
+                gather_index=_gather_idx,
+                local_index=_local_idx,
+            )
+            forward_batch._hcu_dspark_aux_token_indices = torch.arange(
+                _ext0 - 128, _ext0, dtype=torch.int64, device=_dev
+            )
         if deferred_mhc_input is not None:
             if not run_tbo:
                 hidden_states = _repeat_mhc_input_on_cp_rank(
@@ -1682,7 +1721,10 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                         )
                     else:
                         completed = hidden_states
-                    captured_hidden = completed.mean(dim=1)
+                    if _dspark_local_tail_rows > 0:
+                        captured_hidden = completed[-_dspark_local_tail_rows:].mean(dim=1)
+                    else:
+                        captured_hidden = completed.mean(dim=1)
                     pd_aux_hidden_states.append(captured_hidden)
                     local_dspark_aux_hidden_states.append(captured_hidden)
             if _is_cuda:
@@ -1773,6 +1815,8 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                 hidden_states, self.cp_size, forward_batch, stream
             )
             if capture_dspark:
+                if _dspark_mid_cp_meta is not None:
+                    forward_batch.attn_cp_metadata = _dspark_mid_cp_meta
                 pd_aux_hidden = (
                     [
                         gather_output(
@@ -2317,6 +2361,9 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                     else tail.token_indices
                 )
             )
+        elif getattr(forward_batch, "_hcu_dspark_aux_token_indices", None) is not None:
+            output.hidden_states_token_indices = forward_batch._hcu_dspark_aux_token_indices
+            forward_batch._hcu_dspark_aux_token_indices = None
         if pd_aux_hidden_states is not None and (
             has_pd_hidden_capture or self.model.dspark_layers_to_capture is not None
         ):

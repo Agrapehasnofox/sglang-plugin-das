@@ -6878,6 +6878,11 @@ CP LayerSplit 的 eager sparse prefill 使用本 rank 的 Q 行和全局窗口�
 各 rank 复用已聚集的当前 K；持久环和 tag 仍由 owner 提交。只广播历史行覆盖的页；缺少复制条件时广播完整窗口。
 
 全冷请求和可证明不读取历史的尾段直接按本轮行号建窗口。跨 chunk 或部分可见历史保留 tag 校验。对应回归见 tests/runtime/test_dsv41_request_window_cache.py。
+
+真实 PD 的 HCU Mooncake overlap prefill 在 PP1、attention DP1、全 TP 组做 CP 时，利用等待上一个 batch 结果复制的时间推进已有传输的完成检查。scheduler 保留原 CP/TP 共识、错误处理、KV 释放与响应次序；结果已就绪、采样未提交和队列为空时回到原处理流程。
+
+HCU CP LayerSplit 的真实 P 端在 eager extend 激活目标模型窗口后，提前按本地 owner layer 检查历史 tag，异步回传每层结果。在首次消费该层之前确认结果并按原有效行 mask 拷贝；重复读取、commit 后重读、切换 layout、reset 和 graph 路径沿用原校验或重新准备。D 端的入站传输不使用这份快照。
+
 ## 2026-12-08 Qwen4-35B BF16 PLE 主机内存分配
 
 基于 `release/sglang_v0.5.22` 的 `80f4621`。启动进程前手动执行
