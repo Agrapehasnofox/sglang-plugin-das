@@ -1607,6 +1607,14 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self.skip_late_layers = self._skips_late_layers(forward_batch)
         self.tail_forward_metadata = self._build_late_layer_tail_metadata(forward_batch) if self.enable_decoder_swa_bounded_replay and forward_batch.forward_mode.is_extend_without_speculative() and (not self.skip_late_layers) else None
         self._activate_request_window()
+        pool = self.token_to_kv_pool
+        if (_is_hcu and self.is_dsv41 and not self.is_draft_runner
+                and pool.request_window is not None
+                and is_cp_cache_layer_split_deepseek_v4_pool(pool)
+                and get_disagg().disaggregation_mode == "prefill"
+                and logical_forward_mode.is_extend_without_speculative()):
+            from hcu_sglang.mem_cache.dsv41_request_window import prepare_prefill_history
+            prepare_prefill_history(pool.request_window)
 
     def _activate_request_window(self) -> None:
         if self.token_to_kv_pool.request_window is not None:
