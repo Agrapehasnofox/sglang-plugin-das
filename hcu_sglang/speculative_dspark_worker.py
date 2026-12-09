@@ -6,6 +6,9 @@ import types
 import dis
 import builtins
 import inspect
+import logging
+
+logger = logging.getLogger(__name__)
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext, ExitStack
 from sglang.srt.layers.moe.utils import speculative_moe_backend_context, speculative_moe_a2a_backend_context
@@ -651,6 +654,9 @@ class _ModelMethods:
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        reason = getattr(self, "_dspark_vp_weight_update_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
         if vars(self).get("is_lifecycle_only", False):
             return
         params_dict = dict(self.named_parameters())
