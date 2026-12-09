@@ -218,19 +218,21 @@ class HcuRotaryFallback:
 
 
 def configure_glm_rope_cache(layer, config):
-    if (
-        _glm53_fp8_model(config)
-        and layer.dtype == torch.bfloat16
-        and getattr(layer, "_hcu_lightop_rope", None) is None
-    ):
-        # AOT 暂时不支持（有待后续完善）：内核不可用时返回 None，
-        # 跳过 fallback，走普通标准 RoPE 路径。
-        aot_rope = _glm53_aot_rotary()
-        if aot_rope is not None:
-            # 走 AOT 快速版本：cos_sin_cache 转 bf16 供 AOT 内核使用。
+    if _glm53_fp8_model(config) and layer.dtype == torch.bfloat16:
+        if getattr(layer, "_hcu_lightop_rope", None) is not None:
+            # 默认 LightOp RoPE 路径：初始化阶段提前转 bf16，
+            # 避免在 CUDA Graph 捕获阶段才动态分配显存。
             layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
-            layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(aot_rope)
-        # 增加代码健壮性：不能转 AOT 的分支保持 fp32，走普通标准 RoPE。
+        else:
+            # AOT 暂时不支持（有待后续完善）：内核不可用时返回 None，
+            # 跳过 fallback，走普通标准 RoPE 路径。
+            aot_rope = _glm53_aot_rotary()
+            if aot_rope is not None:
+                # 走 AOT 快速版本：cos_sin_cache 转 bf16 供 AOT 内核使用。
+                layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
+                layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(aot_rope)
+            # 既无 LightOp RoPE 又无可用 AOT RoPE：保持 fp32，
+            # 走 TVM JIT run_rope（fp32-only）。
 
 
 def after_rotary_init(result, layer, *args, **kwargs):
