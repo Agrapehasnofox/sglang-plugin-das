@@ -313,6 +313,21 @@ def _ple_pin_requested() -> bool:
     return os.environ.get(_PLE_PIN_ENV, "auto").strip().lower() != "off"
 
 
+def _prefer_pinned_bf16_ple(config) -> bool:
+    return (
+        os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        and _ple_pin_requested()
+        and getattr(config, "model_type", None) in ("qwen4_exp_text", "qwen4_moe_text")
+        and getattr(config, "num_hidden_layers", None) == 40
+        and getattr(config, "hidden_size", None) == 2048
+        and getattr(config, "num_experts", None) == 256
+        and getattr(config, "num_experts_per_tok", None) == 8
+        and getattr(config, "moe_intermediate_size", None) == 512
+        and getattr(config, "ple_layer_ids", None) == [2]
+        and getattr(config, "ngram_vocab_size_base", None) == 10_000_000
+    )
+
+
 def _alloc_cpu_table(
     shape: Tuple[int, ...], dtype: torch.dtype, *, name: str
 ) -> torch.Tensor:
@@ -375,7 +390,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         "num_added_embeddings_per_partition",
     )
 
-    def __init__(self, embedding: VocabParallelEmbedding, gather_dp_tokens: bool = False, *, backend="pinned", table_dir=None) -> None:
+    def __init__(
+        self, embedding: VocabParallelEmbedding, gather_dp_tokens: bool = False,
+        *, backend="pinned", table_dir=None, prefer_pinned_bf16: bool = False,
+    ) -> None:
         nn.Module.__init__(self)
         if backend != "pinned":
             raise NotImplementedError("HCU mapped PLE requires ple_offload_backend=pinned")
@@ -414,7 +432,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             for name, value in vars(source_weight).items()
             if name != "data"
         }
-        if source_weight.dtype == torch.bfloat16:
+        if source_weight.dtype == torch.bfloat16 and not prefer_pinned_bf16:
             # BF16 ngram tables are ~12.8GB/rank at TP8. hipHostMalloc of a
             # pinned twin OOMs on HCU GTT. Keep the pageable CPU copy and
             # hostRegister it below for graph-safe UVA. INT8/FP8 stay pinned.
@@ -441,6 +459,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table = _alloc_cpu_table(
                 tuple(source_weight.shape), source_weight.dtype, name="ngram weight"
             )
+            if source_weight.dtype == torch.bfloat16:
+                logger.info(
+                    "PLE BF16 HSA_USERPTR_FOR_PAGED_MEM=0 pinned=%s size=%.2f GiB",
+                    table.is_pinned(), table.nbytes / (1024**3),
+                )
             cpu_weight = nn.Parameter(table, requires_grad=False)
             # This wrapper is installed while the model is being constructed;
             # the checkpoint loader fills cpu_weight afterwards. Copying the
@@ -927,6 +950,7 @@ class NGramMethods:
                 self.ngram_embedding, gather_dp_tokens=self.gather_dp_tokens,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                prefer_pinned_bf16=_prefer_pinned_bf16_ple(config),
             )
 
 
