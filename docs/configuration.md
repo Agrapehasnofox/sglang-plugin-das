@@ -132,6 +132,45 @@ Triton 回退会压紧选点结果，保留重复索引。已进入 FA 内核的
 
 关闭相应性能开关或超出窄形状门控时调用当前有效基线，不绕过 adapter。显式启用 INT8 transport 而缺少必要量化/通信合同，或启用 native sort 却缺少 vendor API 时明确报错。`SGLANG_DP_USE_GATHERV`、Graph、并行与 MoE 后端属于官方配置，按其接口设置；adapter 的 `qsa_mqa` 快关参见 `adapter-das` 仓 `docs/env-vars.md`，不由插件重复定义。完整支持范围与已测组合见 [开发记录](hcu-sglang-development.md#2026-11-04-qwen4-exp-w4a8-与-int8-ple-适配)。
 
+### 当前 MiniMax-M3 运行时配置
+
+以下字段由 `hcu_sglang/environ.py` 注册到 official 0.5.22 的 typed `Envs`，用于
+MiniMax-M3 Channel-FP8、EAGLE3 和长 prefill 专项路径。除注明默认开启的窄融合外，
+优化默认关闭；超出支持范围时委托当前有效基线或显式拒绝，不绕过 adapter。
+
+| 名称 | 类型 / 默认 | 行为与支持条件 |
+|---|---|---|
+| `SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV` | bool / false | gfx938、BF16 router、支持形状使用 MiniMax router GEMV |
+| `SGLANG_MINIMAX_ROUTER_GEMV_BLOCK_K` | int / 256 | router GEMV K 分块；Decode 配方使用1024 |
+| `SGLANG_MINIMAX_ROUTER_GEMV_NUM_WARPS` | int / 4 | router GEMV warps；Decode 配方使用1 |
+| `SGLANG_OPT_USE_MINIMAX_FUSED_CHANNEL_FP8_QKV_INDEX` | bool / true | 符合 channel-FP8 合同的主QKV和index-QKV融合；不符合时回退 |
+| `SGLANG_OPT_USE_EAGLE3_LM_HEAD_TOP1` | bool / false | 启用 MiniMax EAGLE3 direct Top-1、Graph字段和worker路径 |
+| `SGLANG_OPT_USE_MINIMAX_MULTI_Q_VERIFY_SCORE` | bool / false | target-verify复用同请求的多query score tile |
+| `SGLANG_ENABLE_M3_GFX938_VERIFY_SHARED_KV` | bool / true | gfx938、topk1、page64/128、FP8 KV的MiniMax GQA16 target-verify使用grouped split-KV；关闭或不满足条件时保留当前有效baseline |
+| `SGLANG_ENABLE_M3_STACK1_QKNORM_ROUTE` | bool / true | HCU MiniMax恢复栈1 ROCm Triton QK-norm/RoPE路由；关闭时保留official CUDA-seam路由，用于A/B |
+| `SGLANG_ENABLE_M3_STACK1_FP8_KV_STORE` | bool / true | 已准入的MiniMax target pool使用栈1静态scale FP8 KV融合写入；关闭时调用official pool writer |
+| `SGLANG_MINIMAX_GQA16_VERIFY_TARGET_PROGRAMS` | int / 128 | GQA16 grouped verify每批目标stage-1 program预算 |
+| `SGLANG_MINIMAX_GQA16_VERIFY_MAX_SPLITS_MIN_BS` | int / 0 | 大于0时，batch达到该阈值使用最大split数；0保持按program预算自适应 |
+| `SGLANG_OPT_USE_MINIMAX_STACK1_FP8_ACTIVATION` | bool / false | 仅诊断用A/B；默认使用保留MiniMax alpha/clamp合同的producer |
+| `SGLANG_MINIMAX_LEGACY_CHANNEL_FP8_DEEPEP` | bool / true | Channel-FP8 DeepEP默认保留plugin legacy grouped-GEMM；设为false时使用official 0.5.22现代MoeRunner。当前D配方显式选择legacy；modern仅用于显式A/B。最新性能及外部调优依赖见开发记录，修改后需重启worker并重新capture Graph |
+| `SGLANG_ENABLE_M3_TRITON_FP8_ATTN_GEMM` | bool / false | gfx938、FP8 KV的MiniMax主attention Triton GEMM |
+| `SGLANG_M3_TRITON_FP8_P_SCALE` | float / 448.0 | FP8 attention概率量化scale |
+| `SGLANG_MINIMAX_PREFILL_MAIN_MAX_QH` | int / 128 | prefill主attention query-head tile上限；仅接受128或256 |
+| `SGLANG_MINIMAX_MTP_NUM_TOPK_CHUNKS` | int / unset | 显式覆盖MTP decode score分块数 |
+| `SGLANG_ENABLE_M3_GFX938_PREFILL_INDEXER` | bool / false | 与主FP8开关组合启用gfx938长prefill indexer |
+| `SGLANG_MINIMAX_PREFILL_SCORE_CONFIG` | str / empty | 可选显式score kernel配置，格式由实现严格校验 |
+| `SGLANG_MINIMAX_PREFILL_SCORE_CONFIG_MIN_K` | int / 131072 | 显式score配置的最小K长度 |
+| `SGLANG_MINIMAX_COMPACT_BLOCK_SCORE` | bool / true | 使用紧凑block-score布局 |
+| `SGLANG_MINIMAX_PREFILL_TOPK_BACKEND` | str / `triton` | prefill Top-K后端，只接受`triton`或`aiter` |
+| `SGLANG_MINIMAX_FUSE_AITER_TOPK_PREPARE` | bool / true | AITER Top-K时融合准备步骤 |
+| `SGLANG_MINIMAX_EMPTY_BLOCK_SCORE` | bool / true | 复用空block-score初始化优化 |
+| `SGLANG_OPT_USE_MINIMAX_FLASH_MLA_GFX938` | bool / false | gfx938、Q64/KV4/D128、page128、精确Top16、无sink/HiSparse的FlashMLA MSA128 prefill；支持BF16 Q/K/V，或BF16/FP8 Q配E4M3 K/V及标定scale。关闭或CPU输入保留当前有效baseline；显式启用后不支持的设备/形状报错。启动前设置，修改后需重启worker |
+| `SGLANG_OPT_USE_MINIMAX_QUERY_SHARDED_CP` | bool / false | MiniMax prefill zigzag CP：将主KV和index KV打包为一次gather，按prev/next segment构造本rank查询metadata；非CP输入保留当前effective original；CP输入要求开关开启且策略为zigzag，否则显式报错。启动前设置，修改后需重启worker |
+
+grouped target-verify只在上述精确合同内启用，不扩展到DSpark、其他page/layout或
+topk>1。修改任何字段后需重启worker并重新capture Graph。完整迁移与验证边界见
+[开发记录](hcu-sglang-development.md)。
+
 ## 3. 新增配置的设计检查
 
 | 检查项 | 要给出的答案 |
@@ -423,3 +462,22 @@ residual。显式选择 LightOp、启用 AITER AllReduce + RMSNorm、遇到未�
 每个参与的 rank 在加载模型时分配一组双缓冲，
 默认最多处理 8192 行，暂存区合计占用 160 MiB，所有目标层共用。
 
+## MiniMax acceptance diagnostics
+
+`SGLANG_MINIMAX_ACCEPT_TRACE_DIR` is an opt-in, Graph-off diagnostic path. When set, the
+EAGLE verify boundary writes one JSONL file per rank/PID containing the draft
+tree, target proposal, `accept_lens`, `accept_index`, and sequence lengths. It
+is empty by default and must not be enabled for formal accuracy or performance. The files
+are diagnostic evidence only and are not a stable serving API.
+
+`SGLANG_MINIMAX_ACCEPT_TRACE_FULL_DRAFT_ARGMAX` additionally runs the original
+full draft LM head and writes its argmax beside the optimized FP8 Top-1 result.
+It is disabled by default, intended only for Graph-off diagnosis, and must not
+be enabled for formal performance.
+
+Both settings take effect at worker startup and must remain disabled during
+Graph capture/replay. After the first target/aux/draft/verify divergence is
+identified and an independent reproducer is saved, remove the diagnostic Hook,
+both environment registrations and their tests in a separate change, then rerun
+CPU, combined-loader and changed-input Graph checks. See the
+development record in `docs/hcu-sglang-development.md`.

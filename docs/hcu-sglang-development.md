@@ -1,5 +1,7 @@
 # hcu_sglang 开发迁移记录
 
+MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3-validation.md)。
+
 > **本文用途**：持续记录本仓 `hcu_sglang` 每次代码迁移或开发完成的步骤、提交范围、实际验证与未完成条件。2026-10-28 起，本仓从仅维护方法推进到同时维护运行时代码；早期方法库限制不再禁止当前包落地。
 
 ## 时间索引
@@ -7788,6 +7790,167 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 - **Prefill CP 瘦身与分段规划**：新增 [Prefill CP 瘦身](../hcu_sglang/glm53_prefill_cp.py)与 [草稿尾行规划](../hcu_sglang/draft_prefill_plan.py)并在 [插件入口](../hcu_sglang/__init__.py)注册；联动 [CP 运行时](../hcu_sglang/cp_runtime.py)、[Prefill 输出](../hcu_sglang/prefill_output.py)、[准入拆分](../hcu_sglang/prefill_admission.py)及 [NextN 模型方法](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)启用 `SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE`、`SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD`、`SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS` 与 `SGLANG_PREFILL_MIN_SPLIT_TOKENS` / `SGLANG_PREFILL_TAIL_ABSORB_SLACK`。
 
 当前完成本机 Python 3.12 环境下的 `ci/l0_gate.py`、`ruff`、`py_compile`、`git diff --check`、共识契约测试、HCU 模拟 Hook 注册与 `GenerationBatchResult` dataclass 字段检验，以及对应 CPU 单元测试。HCU `0.5.22` 容器内的超节点 1P8/1D16 与 3P1D 端到端实机推理、CUDA Graph 重放及数据集精度门禁待上机验证。
+## 2026-12-07 MiniMax-M3 分批迁入：02-fp8-ifb
+
+MiniMax swiglu-oai 的 alpha/beta/clamp 与 channel-FP8 scale 成对接入 DeepEP；保留上游 GLM53、MORI 和 W4A8 分支。legacy 默认保留，modern 为显式 A/B。支持 FP8 sparse attention、标定 KV 存储及模型 scale 加载。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/01-compat-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+来源 AST 合同按原 Python 3.10/3.11 表示比较；Python 3.12+ 仅剔除新增的空 `type_params` 字段，非空泛型参数仍参与比较。原 source commit/blob/SHA256 与全部符号哈希保持不变。已确认 FP8 KV 两个符号在该归一化后与固定来源哈希一致。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 34 tests in 0.532s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：03-cp-prefill
+
+query-sharded zigzag CP 打包 KV gather 和查询 metadata；page128 的 gfx938 FlashMLA 为显式启用，依赖外部兼容 wheel。沿用上游 varlen 公共入口，补独立 Q descale，不引入被提前返回覆盖的重复分支。draft window 元数据与此 backend 成套交付。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/02-fp8-ifb-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 17 tests in 0.033s; OK (skipped=1)`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：04-grouped-verify
+
+gfx938、MiniMax、64/4 heads、topk1、FP8 KV、page64/128 且 DCP1 时准入 grouped split-KV；其他输入保留当前基线。预算参数独立配置，不扩大到其他模型。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/03-cp-prefill-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 7 tests in 0.012s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：05-eagle3
+
+direct FP8 LM-head Top1、worker/Graph 输出字段和 multi-query scoring 成套注册；关闭时委托有效 original，VP wrapper 与 Top1 互斥。acceptance 诊断默认关闭，仅限 Graph-off 定位，不能用于正式性能或精度。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/04-grouped-verify-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 11 tests in 0.043s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：06-router-gemv
+
+默认关闭的 gfx938 BF16 router GEMV，按形状和设备准入；不符合时保留模型 router。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/05-eagle3-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 3 tests in 0.003s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：07-qkv-fusion
+
+主 QKV 与 index 投影融合并接通 MiniMax QK norm 路由；保留已拒绝的 rotary cache dtype 实验为未启用状态。默认开启仅作用于实现的窄合同。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/06-router-gemv-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 11 tests in 0.015s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：08-prefill-indexer
+
+长 prefill indexer 显式开启，score 配置和 TopK provider 严格校验；Triton/AITER 与 compact score 由 typed env 管理。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/07-qkv-fusion-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 5 tests in 0.006s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：09-prefill-sync
+
+调度行从 gather+broadcast 改为单次 all_gather；通信参与者和行布局保持原契约。作为共享调度变化独立评审，不能用 IFB 历史性能证明 PD 传输通过。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/08-prefill-indexer-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 7 tests in 9.765s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 非 PD 验证补齐
+
+本批基于功能批次 09，独立保留此前分批提交。plugin 仅修改测试、测试入口与文档；
+adapter 另将 native extend 的正常选择日志降为 INFO，计算逻辑不变。
+不含 PD 批次 10。复现入口、固定版本
+与验证边界见 [MiniMax-M3 非 PD 验证](minimax-m3-validation.md)。
+
+移除 public FP8 测试对私有标记的过期假设，保留 scale/数值/变输入 Graph；
+typed env 在导入和直接执行时均注册；Top1 在 capture 前显式预热。
+BF16 official 参考用单阶段编译并恢复 autotuner 的配置列表与缓存，同时增加独立 dense
+oracle 的变 Q Graph。routing CPU 测试显式设置 feature flags 并覆盖禁用分支。
+
+测试入口核对实际 official、adapter、plugin 与 FlashMLA 来源，拒绝缺失 provider、
+关闭必要 LightOp 条件和空选集。旧安装态 entry point 通过候选 wheel metadata
+隔离，未改容器全局安装或伪造已退役接口。
+
+本次 nmz26 / Python 3.12 实际结果：完整单元测试 400 项、14 skipped、无错误；
+11 个设备模块合计 21 项通过，覆盖数值与变输入 Graph；routing CPU 7 项通过。
+真实 official 插件加载器应用 852/852 Hook、错误 0。BF16 默认多阶段 Triton
+参考仍有独立编译失败记录，不据此声明默认参考生产调度已修复。
+整模服务及性能单独记录，短问答不代替正式模型准确率。此前批次的失败日志
+与历史门禁结论原样保留，最终补证不能倒写成那些旧执行已通过。
+
+当前组合 Channel FP8 IFB 使用 TP8 / attention DP8 / EP8、page64 FP8 KV、
+full decode Graph，三组完整回答及正常 stop 检查通过。缓存 16K 的三轮
+prefill（新增 4096、C1）为 2168.86–2171.33 token/s、TTFT 1886.03–1888.23 ms；
+decode（输出 512、C4）为 102.88–103.16 token/s、TTFT 469.24–474.48 ms。
+Graph forward 计数增加 30645，另有 15 次 decode_none，包含 seed/warmup。
+服务前后源码摘要一致；服务停止后端口关闭、8 卡释放。完整 adapter 扩展门禁
+仍失败，基点定向复现与独立 native Torch capture 限制见专项验证说明。
+
+## 2026-12-10 MiniMax-M3 非 PD 组合上游候选
+
+本轮按一次评审的方式，将原 02–09 批次迁到 plugin release
+`0e6cbbfa6f23a9a974988ec1116707a3779787b2`，验证期间再同步到
+`112419012d06cd39e954c79290c5e2cb3563df21`。范围包括 Channel-FP8 IFB、
+query-sharded CP 与 FlashMLA prefill、page64/page128 grouped verify、EAGLE3
+Top1/multi-query、router GEMV、QKV/index projection fusion、prefill indexer 与
+调度行 all-gather；PD draft 批次仍不包含。共享 `__init__.py`、typed env、
+Hook guard、Hook 目标合同和 DeepEP 路径保留最新上游的 GLM/Qwen/DSV 内容，
+MiniMax 专用新增文件与此前验证组合逐字节一致。
+
+验证组合使用 adapter release `8c161ec046c886d4a977d62e874a71141a7ea0a4`
+上的非 PD 组合候选，official 固定
+`baa9befa381511cd4d56f83980951e5a45fffc6d`，FlashMLA wheel SHA256 为
+`75f3f07937a3b8a8329a2f59db209e2e52310d66425fc2c4a0cf83493a4137f8`。
+nmz26 / gfx938 / Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 实际结果：
+
+- L0 通过；同步最新 release 后真实 official loader 应用 964/964 Hook，
+  0 skipped、0 unapplied。
+- 11 个 MiniMax GPU/Graph 模块共 21 项通过，无失败或跳过。
+- prefill sync CPU 7 项通过；4 进程 Gloo 的 DP4、DP2/CP2、world reduction
+  与非零全局 root subgroup 全部通过。
+- 同步前完整 unittest 为 508 项、4 errors、14 skipped；同步最新 release 后为
+  528 项、4 errors、16 skipped，错误集合不变。同一干净 plugin 基点定向复现
+  相同四项错误：两个 GLM CP fixture 缺少 `get_parallel`、multimodal
+  `current_platform` 导入失败、Mooncake 私有 helper 未定义。本组合未改这些路径。
+
+本轮未重新运行完整模型生成、正式准确率或性能。2026-12-07 的 Channel-FP8
+IFB 结果保留为历史组合证据，不作为本次最新基点的性能验收；组件通过也不
+外推为 BF16/EAGLE3 整模或真实 PD 通过。
+
+### Quality Gate 静态导入修正
+
+组合 PR 的 Quality Gate 报告 `triton_hcu.py` 中动态注入名称为 F821。该模块
+运行时会从 official `triton_backend` 复制公开 globals，因此设备回归已执行成功；
+静态检查无法推断这些绑定。本次从同一 official 模块及其原依赖显式导入
+`torch`、attention 类型、KV pool/write metadata 和 forward batch 类型，保持
+grouped verify、AITER extend 和 official fallback 的运行逻辑不变。版权头扫描提示保留为来源
+复核项：已有第三方声明继续保留，无声明的迁入文件按来源合同与验证记录审查，
+不将第三方代码机械改记为 HYGON 原创。
 ## 2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复
 
 基于 `release/sglang_v0.5.22`（`61e6930`，承接 `#138`），对照 `0.5.18` 参考源码与 `#138` 评审意见完成以下收敛对齐与边界修复（零 `hcu_ops`、零新增运行时注释/`noqa`、不破坏官方非 HCU 宿主行为）：

@@ -111,12 +111,36 @@ def register() -> None:
     hisparse.register_hooks()
     dsv4_compressor.register_hooks()
     triton_hcu.register_hooks()
+    from hcu_sglang.layers.attention import minimax_fp8
+
+    minimax_fp8.register_hooks()
+    from hcu_sglang.models import minimax_m3_runtime
+
+    minimax_m3_runtime.register_hooks()
+    from hcu_sglang.layers.attention import minimax_fp8_kv_store
+
+    minimax_fp8_kv_store.register_hooks()
+    from hcu_sglang.layers.attention import minimax_eagle_top1
+
+    minimax_eagle_top1.register_hooks()
+    from hcu_sglang.layers.attention import minimax_multi_q_verify
+
+    minimax_multi_q_verify.register_hooks()
+    from hcu_sglang.layers.attention import minimax_sparse_backend_compat
+
+    minimax_sparse_backend_compat.register_hooks()
+    from hcu_sglang.layers.attention import minimax_prefill_indexer_hooks
+
+    minimax_prefill_indexer_hooks.register_hooks()
     gdn_backend.register()
     from hcu_sglang.layers.attention.linear import kda_backend
     kda_backend.register_hooks()
     l2norm.register()
     from hcu_sglang.layers.moe import routing
     routing.register_hooks()
+    from hcu_sglang.layers.moe import minimax_router_gemv_hooks
+
+    minimax_router_gemv_hooks.register_hooks()
     from hcu_sglang.eplb import integration as load_aware_integration
     load_aware_integration.register_hooks()
     from hcu_sglang.eplb import placement
@@ -241,6 +265,9 @@ def register() -> None:
     hunyuan.register_hooks()
     hunyuan_v4_hooks.register_hooks()
     glm4_moe.register_hooks()
+    from hcu_sglang.models import minimax_m3_fused_qkv
+
+    minimax_m3_fused_qkv.register_hooks()
     minimax_m2.register_hooks()
     from hcu_sglang.multimodal_gen import register_legacy
 
