@@ -23,6 +23,7 @@ def register_hooks():
     targets = [
         ("sglang.srt.layers.moe.topk.fused_topk", T.fused_topk),
         ("sglang.srt.layers.moe.topk.grouped_topk_gpu", T.grouped_topk_gpu),
+        ("sglang.srt.layers.moe.topk.biased_grouped_topk_impl", T.biased_grouped_topk_impl),
         ("sglang.srt.layers.moe.topk._biased_grouped_topk_postprocess", T._biased_grouped_topk_postprocess),
         ("sglang.srt.layers.moe.topk.biased_grouped_topk_gpu", T.biased_grouped_topk_gpu),
         ("sglang.srt.layers.moe.topk._post_process_topk_ids", T._post_process_topk_ids),

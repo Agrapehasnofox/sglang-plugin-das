@@ -26,7 +26,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Collection, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -59,8 +59,10 @@ from hcu_sglang.disagg.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     _all_reduce_polls,
+    all_reduce_cpu_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    consensus_align_queue_items,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
@@ -355,6 +357,14 @@ def _pd_hidden_chunk_ends(batch: ScheduleBatch) -> List[int]:
     return [int(x) for x in batch.seq_lens_cpu.tolist()]
 
 
+def _has_external_kv_failure(req: Req) -> bool:
+    return (
+        bool(getattr(req, "external_kv_abort_requested", False))
+        or is_external_kv_load_failure(req)
+        or getattr(req, "_pd_external_kv_abort", None) is not None
+    )
+
+
 class PrefillBootstrapQueue:
     """
     Store the requests in bootstrapping
@@ -391,6 +401,7 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.effective_logical_max_total_num_tokens
         )
         self._last_pd_hidden_credit_warning_time = 0.0
+        self.prefill_frontend_input_queued = False
         self.transfer_backend = transfer_backend
         self.pp_poll_sync_work_list: List = []
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
@@ -474,9 +485,17 @@ class PrefillBootstrapQueue:
         )
         layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
         layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
+        cp_cache_layer_split = getattr(
+            self.token_to_kv_pool, "requires_descriptor_matched_transfer", False
+        )
         transfer_draft_cache = (
-            self.pp_size <= 1 or self.pp_rank == self.pp_size - 1
-        ) and (not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1)
+            (self.pp_size <= 1 or self.pp_rank == self.pp_size - 1)
+            and (not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1)
+            and (
+                not cp_cache_layer_split
+                or self.token_to_kv_pool.cp_rank == self.token_to_kv_pool.cp_size - 1
+            )
+        )
         kv_args.prefill_start_layer = (
             getattr(
                 self.token_to_kv_pool,
@@ -640,38 +659,67 @@ class PrefillBootstrapQueue:
 
         if self.req_to_metadata_buffer_idx_allocator.available_size() == 0:
             return False
-        req.metadata_buffer_index = self.req_to_metadata_buffer_idx_allocator.alloc()
-        assert req.metadata_buffer_index is not None
+        index = self.req_to_metadata_buffer_idx_allocator.alloc()
+        if index is None:
+            return False
+        req.metadata_buffer_index = index
         return True
+
+    @property
+    def supports_pd_hidden_transfer(self) -> bool:
+        return StateType.PD_HIDDEN in self.kv_manager.kv_args.state_types
 
     def _requires_pd_hidden_transfer(self, req: Req) -> bool:
         if self.kv_manager.req_to_pd_hidden_meta.get(req.bootstrap_room):
             return True
-        return StateType.PD_HIDDEN in self.kv_manager.kv_args.state_types
+        return self.supports_pd_hidden_transfer
 
-    def finalize_bootstrap(self, req: Req) -> bool:
-        """Initialize the sender after bootstrap completes.
-        Returns False if no metadata buffer is available (non-terminal)."""
-        assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
-        metadata_buffer_was_unallocated = req.metadata_buffer_index < 0
+    def _bootstrap_cpu_groups(self):
+        return (self.scheduler.attn_tp_cpu_group, self.scheduler.attn_cp_cpu_group)
+
+    def _reserve_bootstrap_resources(
+        self, req: Req, *, metadata_only: bool = False
+    ) -> Tuple[bool, Any]:
+        metadata_index = req.metadata_buffer_index
         if not self.ensure_metadata_buffer(req):
-            return False
+            return False, (metadata_index, None, None)
 
+        if metadata_only or not req.pending_bootstrap:
+            return True, (metadata_index, None, None)
+        dspark_meta = self.kv_manager.req_to_pd_hidden_meta.get(req.bootstrap_room)
+        if not dspark_meta:
+            return True, (metadata_index, None, None)
+
+        hidden = vars(pd_hidden_state(req)).copy()
+        decode_prefix_len = getattr(req, "disagg_decode_prefix_len", None)
+        if decode_prefix_len is None:
+            decode_prefix_len = self.kv_manager.req_to_decode_prefix_len.get(
+                req.bootstrap_room, 0
+            )
+        ok, error = self._reserve_pd_hidden_bootstrap(
+            req, dspark_meta, decode_prefix_len
+        )
+        return ok, (metadata_index, hidden, error)
+
+    def _rollback_bootstrap_resources(self, req: Req, state) -> None:
+        metadata_index, hidden, _ = state
+        if req.metadata_buffer_index != metadata_index:
+            self.req_to_metadata_buffer_idx_allocator.free(req.metadata_buffer_index)
+            req.metadata_buffer_index = metadata_index
+        if hidden is not None:
+            pd_state = pd_hidden_state(req)
+            if (
+                pd_state.src_indices
+                and pd_state.src_indices is not hidden["src_indices"]
+            ):
+                self.metadata_buffers.pd_hidden_pool.free(pd_state.src_indices)
+            vars(pd_state).update(hidden)
+
+    def _commit_bootstrap_init(self, req: Req) -> None:
+        assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
         decode_prefix_len = getattr(req, "disagg_decode_prefix_len", None)
         if decode_prefix_len is None:
             decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
-            req.disagg_decode_prefix_len = decode_prefix_len
-        dspark_meta = self.kv_manager.req_to_pd_hidden_meta.get(req.bootstrap_room)
-        if dspark_meta and not self._finalize_pd_hidden_bootstrap(
-            req, dspark_meta, decode_prefix_len
-        ):
-            if metadata_buffer_was_unallocated and req.metadata_buffer_index >= 0:
-                self.req_to_metadata_buffer_idx_allocator.free(
-                    req.metadata_buffer_index
-                )
-                req.metadata_buffer_index = -1
-            return False
-
         req.time_stats.set_bootstrap_done_time()
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
@@ -699,7 +747,45 @@ class PrefillBootstrapQueue:
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.pending_bootstrap = False
-        return True
+
+    def finalize_bootstrap(self, req: Req) -> bool:
+        """Initialize the sender after bootstrap completes.
+        Returns False if no metadata buffer is available (non-terminal)."""
+        assert req.pending_bootstrap, "finalize_bootstrap is not idempotent"
+        ok, state = self._reserve_bootstrap_resources(req)
+        if ok:
+            self._commit_bootstrap_init(req)
+        else:
+            self._rollback_bootstrap_resources(req, state)
+            if state[2] is not None:
+                self._abort_pd_hidden_bootstrap(req, state[2])
+        return ok
+
+    def _reserve_and_commit_bootstraps(self, candidates) -> List[bool]:
+        reservations = [
+            self._reserve_bootstrap_resources(req, metadata_only=metadata_only)
+            for req, metadata_only in candidates
+        ]
+        votes = all_reduce_cpu_flags(
+            [0 if state[2] is not None else 1 + int(ok) for ok, state in reservations],
+            self._bootstrap_cpu_groups(),
+            torch.distributed.ReduceOp.MIN,
+        )
+        for (req, metadata_only), (_, state), vote in zip(
+            candidates, reservations, votes
+        ):
+            if vote == 2:
+                if not metadata_only and req.pending_bootstrap:
+                    self._commit_bootstrap_init(req)
+            else:
+                self._rollback_bootstrap_resources(req, state)
+                if vote == 0:
+                    self._abort_pd_hidden_bootstrap(
+                        req,
+                        state[2]
+                        or f"Invalid PD hidden bootstrap on another rank: {req.rid}",
+                    )
+        return [vote == 2 for vote in votes]
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
         return kv_to_page_num(
@@ -803,9 +889,50 @@ class PrefillBootstrapQueue:
         required_rows = 0 if streaming_hidden else min(hidden_len, window_rows)
         return required_rows <= pool.size and required_rows > hidden_row_credits
 
+    def _sync_bootstrap_prefixes(
+        self, queue, *, check_frontend_input: bool = False
+    ) -> None:
+        if not queue:
+            return
+        groups = [
+            g for g in self._bootstrap_cpu_groups() if g is not None and g.size() > 1
+        ]
+        if not groups:
+            if check_frontend_input:
+                self.prefill_frontend_input_queued = _prefill_frontend_input_queued(
+                    self.scheduler
+                )
+            return
+
+        prefix_values = [
+            int(
+                getattr(req, "disagg_decode_prefix_len", None)
+                or self.kv_manager.req_to_decode_prefix_len.get(req.bootstrap_room)
+                or 0
+            )
+            for req in queue
+        ]
+        if check_frontend_input:
+            prefix_values.append(int(_prefill_frontend_input_queued(self.scheduler)))
+        prefixes = torch.tensor(
+            prefix_values,
+            dtype=torch.int64,
+            device="cpu",
+        )
+        for group in groups:
+            torch.distributed.all_reduce(
+                prefixes, op=torch.distributed.ReduceOp.MAX, group=group
+            )
+        agreed = prefixes.tolist()
+        if check_frontend_input:
+            self.prefill_frontend_input_queued = bool(agreed.pop())
+        for req, value in zip(queue, agreed):
+            if value > 0 and getattr(req, "disagg_decode_prefix_len", None) is None:
+                self.kv_manager.req_to_decode_prefix_len[req.bootstrap_room] = value
+
     def _get_consensus_bootstrap_resource_ready(
-        self, polls: List[KVPoll], *, check_frontend_input: bool = False
-    ) -> List[bool]:
+        self, queue, polls, metadata_only, *, check_frontend_input: bool = False
+    ):
         """Agree on bootstrap resource admission across attention TP/CP ranks.
 
         PD hidden rows are released asynchronously after the local hidden-state
@@ -816,97 +943,67 @@ class PrefillBootstrapQueue:
         collective then fails.  Probe resources without side effects and admit
         only the common FIFO prefix before performing any allocation.
         """
-        from hcu_sglang.disagg.bootstrap_vote import all_reduce_bootstrap_vote
-
-        ready = [True] * len(self.queue)
+        self._sync_bootstrap_prefixes(
+            queue, check_frontend_input=check_frontend_input
+        )
+        ready = [False] * len(queue)
+        errors = [None] * len(queue)
         metadata_credits = self.req_to_metadata_buffer_idx_allocator.available_size()
         pool = getattr(getattr(self, "metadata_buffers", None), "pd_hidden_pool", None)
         hidden_row_credits = pool.available_size() if pool is not None else 0
-
         resource_blocked = False
-        for i, (req, poll) in enumerate(zip(self.queue, polls)):
-            if (
-                resource_blocked
-                or poll != KVPoll.WaitingForInput
-                or not req.pending_bootstrap
-                or should_force_retry(req)
+        for i, (req, poll) in enumerate(zip(queue, polls)):
+            if poll not in (
+                None,
+                KVPoll.Failed,
+                KVPoll.Bootstrapping,
+                KVPoll.WaitingForInput,
             ):
-                if resource_blocked and poll == KVPoll.WaitingForInput:
-                    ready[i] = False
+                raise RuntimeError(
+                    f"Unexpected bootstrap poll state {poll} for req {req.rid}"
+                )
+            if poll == KVPoll.Bootstrapping:
+                if (
+                    self._requires_pd_hidden_transfer(req)
+                    or req.is_retracted
+                    or not self.can_prefill_before_bootstrap(req)
+                ):
+                    continue
+            elif poll != KVPoll.WaitingForInput or resource_blocked:
                 continue
 
-            costs, error = self._probe_bootstrap_ready(
-                req, metadata_credits, hidden_row_credits
-            )
-            # Invalid request metadata is deterministic and must reach
-            # finalize_bootstrap on every rank so the request is failed cleanly.
-            if error is not None:
-                continue
+            if metadata_only[i] or not req.pending_bootstrap:
+                metadata_cost = int(req.metadata_buffer_index < 0)
+                costs = (
+                    (metadata_cost, 0) if metadata_cost <= metadata_credits else None
+                )
+            else:
+                costs, errors[i] = self._probe_bootstrap_ready(
+                    req, metadata_credits, hidden_row_credits
+                )
             if costs is None:
-                ready[i] = False
-                resource_blocked = True
+                if errors[i] is None and poll == KVPoll.WaitingForInput:
+                    resource_blocked = True
                 continue
-
             metadata_cost, hidden_cost = costs
             metadata_credits -= metadata_cost
             hidden_row_credits -= hidden_cost
+            ready[i] = True
 
-        ready_tensor = torch.tensor(ready, dtype=torch.uint8, device="cpu")
-        all_reduce_bootstrap_vote(
-            ready_tensor,
-            op=torch.distributed.ReduceOp.MIN,
-            group=self.scheduler.attn_tp_cpu_group,
-            peer_group=self.scheduler.attn_cp_cpu_group,
-            hcu=_is_hcu,
+        groups = self._bootstrap_cpu_groups()
+        ready = all_reduce_cpu_flags(ready, groups, torch.distributed.ReduceOp.MIN)
+        failed = all_reduce_cpu_flags(
+            [error is not None for error in errors],
+            groups,
+            torch.distributed.ReduceOp.MAX,
         )
-        all_reduce_bootstrap_vote(
-            ready_tensor,
-            op=torch.distributed.ReduceOp.MIN,
-            group=self.scheduler.attn_cp_cpu_group,
-            peer_group=self.scheduler.attn_tp_cpu_group,
-            hcu=_is_hcu,
-        )
-
-        # Only the rank hosting the bootstrap server hears decode's
-        # decode_prefix_len; the other ranks would resolve 0 and derive a
-        # diverging radix cap for the same request. Agree on the value with the
-        # same collectives as the readiness vote above, and backfill the manager
-        # dict so every rank's finalize_bootstrap resolves -- and pops -- the
-        # same value. A genuine 0 stays absent and keeps the default path.
-        prefix_values = [
-            int(
-                self.kv_manager.req_to_decode_prefix_len.get(req.bootstrap_room, 0)
-                or 0
-            )
-            for req in self.queue
-        ]
-        if check_frontend_input:
-            prefix_values.append(int(_prefill_frontend_input_queued(self.scheduler)))
-        prefix_tensor = torch.tensor(prefix_values, dtype=torch.int64, device="cpu")
-        all_reduce_bootstrap_vote(
-            prefix_tensor,
-            op=torch.distributed.ReduceOp.MAX,
-            group=self.scheduler.attn_tp_cpu_group,
-            peer_group=self.scheduler.attn_cp_cpu_group,
-            hcu=_is_hcu,
-        )
-        all_reduce_bootstrap_vote(
-            prefix_tensor,
-            op=torch.distributed.ReduceOp.MAX,
-            group=self.scheduler.attn_cp_cpu_group,
-            peer_group=self.scheduler.attn_tp_cpu_group,
-            hcu=_is_hcu,
-        )
-        agreed_prefix_values = prefix_tensor.tolist()
-        if check_frontend_input:
-            self.prefill_frontend_input_queued = bool(agreed_prefix_values.pop())
-        for req, value in zip(self.queue, agreed_prefix_values):
-            if value > 0:
-                self.kv_manager.req_to_decode_prefix_len[req.bootstrap_room] = int(
-                    value
+        for req, error, is_failed in zip(queue, errors, failed):
+            if is_failed:
+                self._abort_pd_hidden_bootstrap(
+                    req,
+                    error or f"Invalid PD hidden bootstrap on another rank: {req.rid}",
                 )
-
-        return [bool(value) for value in ready_tensor.tolist()]
+        return ready, failed
 
     def stage_pp_bootstrap_consensus(self, rids: List[str]) -> List[str]:
         """Enter the resource-commit phase after metadata consensus."""
@@ -930,9 +1027,9 @@ class PrefillBootstrapQueue:
             sender.kv_mgr.update_status(sender.bootstrap_room, KVPoll.Failed)
             sender.conclude_state = KVPoll.Failed
 
-    def _finalize_pd_hidden_bootstrap(
+    def _reserve_pd_hidden_bootstrap(
         self, req: Req, dspark_meta: dict, decode_prefix_len: int
-    ) -> bool:
+    ) -> Tuple[bool, Optional[str]]:
         plan, error = resolve_hidden_bootstrap_plan(
             req=req,
             metadata=dspark_meta,
@@ -946,8 +1043,7 @@ class PrefillBootstrapQueue:
             ),
         )
         if error is not None:
-            self._abort_pd_hidden_bootstrap(req, error)
-            return False
+            return False, error
 
         assert plan is not None
         if not plan.local_layer_ids:
@@ -956,17 +1052,19 @@ class PrefillBootstrapQueue:
             pd_hidden_state(req).dst_indices = []
             pd_hidden_state(req).written = []
             pd_hidden_state(req).owner_direct_sent = False
-            return True
+            return True, None
 
-        src_indices = (
-            None if plan.streaming_hidden else plan.pool.alloc(plan.source_window_rows)
-        )
+        src_indices = None
+        if not plan.streaming_hidden:
+            src_indices = pd_hidden_state(req).src_indices
+            if src_indices is None:
+                src_indices = plan.pool.alloc(plan.source_window_rows)
         if src_indices is None and not plan.streaming_hidden:
             # A request that fits in the pool can still lose a local allocation
             # race to in-flight transfers.  This is temporary backpressure, not
             # a malformed request; leave it pending for the next scheduler tick.
             if plan.source_window_rows <= plan.pool.size:
-                return False
+                return False, None
             message = (
                 "PD hidden rows exceed prefill hidden pool capacity: "
                 f"rid={req.rid}, hidden_len={plan.hidden_len}, "
@@ -975,8 +1073,7 @@ class PrefillBootstrapQueue:
                 "Increase SGLANG_PD_HIDDEN_POOL_TOKENS or reduce the "
                 "maximum prompt/hidden transfer length."
             )
-            self._abort_pd_hidden_bootstrap(req, message)
-            return False
+            return False, message
 
         pd_hidden_state(req).capture_layer_ids = [int(x) for x in plan.local_layer_ids]
         pd_hidden_state(req).meta = dict(dspark_meta)
@@ -986,7 +1083,7 @@ class PrefillBootstrapQueue:
             None if plan.streaming_hidden else [False] * plan.hidden_len
         )
         pd_hidden_state(req).owner_direct_sent = False
-        return True
+        return True, None
 
     def add(self, req: Req, num_kv_heads: int) -> bool:
         # Rejected at intake: `set_finish_with_abort` left the verdict in
@@ -1048,17 +1145,16 @@ class PrefillBootstrapQueue:
                 return_failed_reqs, pp_good_rids, pp_bad_rids
             )
 
-        bootstrapped_reqs = []
-        indices_to_remove = set()
-
         if check_frontend_input:
             self.prefill_frontend_input_queued = False
-        if len(self.queue) == 0:
-            return []
+        groups = self._bootstrap_cpu_groups()
+        queue = consensus_align_queue_items(self.queue, lambda req: req.rid, groups)
+        if not queue:
+            return ([], []) if return_failed_reqs else []
 
         if self.pp_size > 1:
             polls = poll_and_all_reduce_prefill_pp(
-                [req.disagg_kv_sender for req in self.queue],
+                [req.disagg_kv_sender for req in queue],
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
                 self.scheduler.pp_group,
@@ -1068,58 +1164,54 @@ class PrefillBootstrapQueue:
             )
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
-                [req.disagg_kv_sender for req in self.queue],
+                [req.disagg_kv_sender for req in queue],
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
             )
 
-        resource_ready = self._get_consensus_bootstrap_resource_ready(
-            polls, check_frontend_input=check_frontend_input
+        metadata_only = all_reduce_cpu_flags(
+            [
+                poll == KVPoll.Bootstrapping or should_force_retry(req)
+                for req, poll in zip(queue, polls)
+            ],
+            groups,
+            torch.distributed.ReduceOp.MAX,
         )
+        resource_ready, invalid = self._get_consensus_bootstrap_resource_ready(
+            queue, polls, metadata_only, check_frontend_input=check_frontend_input
+        )
+        failed_reqs = [
+            req
+            for req, poll, bad in zip(queue, polls, invalid)
+            if poll == KVPoll.Failed or bad
+        ]
+        for req in failed_reqs:
+            self.scheduler.handle_bootstrap_failure(req)
 
-        for i, (req, poll) in enumerate(zip(self.queue, polls)):
-            if poll == KVPoll.Failed:
-                self.scheduler.handle_bootstrap_failure(req)
-                indices_to_remove.add(i)
-            elif poll == KVPoll.Bootstrapping:
-                if self._requires_pd_hidden_transfer(req):
-                    # PD hidden must be captured for every prefill chunk.
-                    # Do not run optimistic forward before hidden rows and
-                    # capture metadata are materialized.
-                    continue
-                if not req.is_retracted and self.can_prefill_before_bootstrap(req):
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
+        candidates = [
+            (req, only_metadata)
+            for req, ready, only_metadata, bad in zip(
+                queue, resource_ready, metadata_only, invalid
+            )
+            if ready and not bad
+        ]
+        committed = self._reserve_and_commit_bootstraps(candidates)
+        bootstrapped_reqs = []
+        for (req, only_metadata), ok in zip(candidates, committed):
+            if ok:
+                if only_metadata:
                     req.prefill_attempt_count += 1
-                    bootstrapped_reqs.append(req)
-                    indices_to_remove.add(i)
-                    req.time_stats.set_wait_queue_entry_time()
-                    req.arrival_processed_tokens = (
-                        self.scheduler.processed_tokens_counter
-                    )
-            elif poll == KVPoll.WaitingForInput:
-                if not resource_ready[i]:
-                    continue
-                if should_force_retry(req):  # skip checking for testing
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
-                    req.prefill_attempt_count += 1
-                elif req.pending_bootstrap and not self.finalize_bootstrap(req):
-                    continue
-                bootstrapped_reqs.append(req)
-                indices_to_remove.add(i)
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
-            else:
-                raise RuntimeError(
-                    f"Unexpected poll state {poll} for req {req.rid} in pop_bootstrapped"
-                )
+                bootstrapped_reqs.append(req)
 
-        self.queue = [
-            entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
-        ]
-
-        return bootstrapped_reqs
+        removed = {req.rid for req in bootstrapped_reqs + failed_reqs}
+        self.queue = [req for req in self.queue if req.rid not in removed]
+        return (
+            (bootstrapped_reqs, failed_reqs)
+            if return_failed_reqs
+            else bootstrapped_reqs
+        )
 
     def _pop_bootstrapped_hcu_pp(
         self,
@@ -1134,152 +1226,130 @@ class PrefillBootstrapQueue:
         pp_good_rids: RIDs that PP consensus determined as WaitingForInput.
         pp_bad_rids: RIDs that PP consensus determined as Failed.
         """
-
-        bootstrapped_reqs = []
-        failed_reqs = []
-        indices_to_remove = set()
-
-        if len(self.queue) == 0:
-            if return_failed_reqs is False:
-                return []
-            else:
-                return [], []
+        groups = self._bootstrap_cpu_groups()
+        queue = consensus_align_queue_items(self.queue, lambda req: req.rid, groups)
+        if not queue:
+            return ([], []) if return_failed_reqs else []
 
         if self.pp_size > 1:
-            polls = poll_and_all_reduce_pp(
-                (req.rid for req in self.queue),
+            pp_polls = poll_and_all_reduce_pp(
+                (req.rid for req in queue),
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
             )
-            uncovered = [i for i, poll in enumerate(polls) if poll is None]
-            if uncovered:
-                local_polls = poll_and_all_reduce_attn_cp_tp_group(
-                    [self.queue[i].disagg_kv_sender for i in uncovered],
-                    self.scheduler.attn_cp_cpu_group,
-                    self.scheduler.attn_tp_cpu_group,
-                )
-                for i, local_poll in zip(uncovered, local_polls):
-                    if local_poll == KVPoll.Failed:
-                        polls[i] = KVPoll.Failed
+            failed = all_reduce_cpu_flags(
+                [poll == KVPoll.Failed for poll in pp_polls],
+                groups,
+                torch.distributed.ReduceOp.MAX,
+            )
+            ready = all_reduce_cpu_flags(
+                [poll == KVPoll.WaitingForInput for poll in pp_polls],
+                groups,
+                torch.distributed.ReduceOp.MIN,
+            )
+            polls = [
+                KVPoll.Failed if bad else KVPoll.WaitingForInput if good else None
+                for bad, good in zip(failed, ready)
+            ]
+            uncovered = consensus_align_queue_items(
+                [req for req, poll in zip(queue, polls) if poll is None],
+                lambda req: req.rid,
+                groups,
+            )
+            local_polls = poll_and_all_reduce_attn_cp_tp_group(
+                [req.disagg_kv_sender for req in uncovered],
+                self.scheduler.attn_cp_cpu_group,
+                self.scheduler.attn_tp_cpu_group,
+            )
+            local_failed = {
+                req.rid
+                for req, poll in zip(uncovered, local_polls)
+                if poll == KVPoll.Failed
+            }
+            polls = [
+                KVPoll.Failed if req.rid in local_failed else poll
+                for req, poll in zip(queue, polls)
+            ]
         else:
             polls = poll_and_all_reduce_attn_cp_tp_group(
-                [req.disagg_kv_sender for req in self.queue],
+                [req.disagg_kv_sender for req in queue],
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
             )
 
-        resource_ready = self._get_consensus_bootstrap_resource_ready(polls)
+        metadata_only = all_reduce_cpu_flags(
+            [
+                poll == KVPoll.Bootstrapping or should_force_retry(req)
+                for req, poll in zip(queue, polls)
+            ],
+            groups,
+            torch.distributed.ReduceOp.MAX,
+        )
+        resource_ready, invalid = self._get_consensus_bootstrap_resource_ready(
+            queue, polls, metadata_only
+        )
+        failed_reqs = [
+            req
+            for req, poll, bad in zip(queue, polls, invalid)
+            if poll == KVPoll.Failed or bad
+        ]
+        for req in failed_reqs:
+            self.scheduler.handle_bootstrap_failure(req)
 
-        for i, (req, poll) in enumerate(zip(self.queue, polls)):
-            if poll is None:
-                continue
-
-            if poll == KVPoll.Failed:
-                self.scheduler.handle_bootstrap_failure(req)
-                indices_to_remove.add(i)
-                failed_reqs.append(req)
-            elif poll == KVPoll.Bootstrapping:
-                if self._requires_pd_hidden_transfer(req):
-                    # PD hidden must be captured for every prefill chunk.
-                    # Do not run optimistic forward before hidden rows and
-                    # capture metadata are materialized.
-                    continue
-                if not req.is_retracted and self.can_prefill_before_bootstrap(req):
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
+        candidates = [
+            (req, only_metadata)
+            for req, ready, only_metadata, bad in zip(
+                queue, resource_ready, metadata_only, invalid
+            )
+            if ready and not bad
+        ]
+        committed = self._reserve_and_commit_bootstraps(candidates)
+        bootstrapped_reqs = []
+        for (req, only_metadata), ok in zip(candidates, committed):
+            if ok:
+                if only_metadata:
                     req.prefill_attempt_count += 1
-                    bootstrapped_reqs.append(req)
-                    indices_to_remove.add(i)
-                    req.time_stats.set_wait_queue_entry_time()
-                    req.arrival_processed_tokens = (
-                        self.scheduler.processed_tokens_counter
-                    )
-            elif poll == KVPoll.WaitingForInput:
-                if not resource_ready[i]:
-                    continue
-                if should_force_retry(req):  # skip checking for testing
-                    if not self.ensure_metadata_buffer(req):
-                        continue  # no more metadata buffer
-                    req.prefill_attempt_count += 1
-                elif req.pending_bootstrap and not self.finalize_bootstrap(req):
-                    continue
-                bootstrapped_reqs.append(req)
-                indices_to_remove.add(i)
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
-            else:
-                raise RuntimeError(
-                    f"Unexpected poll state {poll} for req {req.rid} in pop_bootstrapped"
-                )
+                bootstrapped_reqs.append(req)
 
-        self.queue = [
-            entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
-        ]
-
-        if return_failed_reqs is False:
-            return bootstrapped_reqs
-        else:
-            return bootstrapped_reqs, failed_reqs
+        removed = {req.rid for req in bootstrapped_reqs + failed_reqs}
+        self.queue = [req for req in self.queue if req.rid not in removed]
+        return (
+            (bootstrapped_reqs, failed_reqs)
+            if return_failed_reqs
+            else bootstrapped_reqs
+        )
 
     def get_ready_bootstrapped_rids_for_pp(self) -> Tuple[List[str], List[str]]:
         """Return ordered PP candidates using a side-effect-free credit probe."""
-        good_rids: List[str] = []
-        failed_rids: List[str] = []
-        if len(self.queue) == 0:
-            return good_rids, failed_rids
+        groups = self._bootstrap_cpu_groups()
+        queue = consensus_align_queue_items(self.queue, lambda req: req.rid, groups)
+        if not queue:
+            return [], []
 
         polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in self.queue],
+            [req.disagg_kv_sender for req in queue],
             self.scheduler.attn_cp_cpu_group,
             self.scheduler.attn_tp_cpu_group,
         )
-
-        metadata_credits = self.req_to_metadata_buffer_idx_allocator.available_size()
-        pool = getattr(getattr(self, "metadata_buffers", None), "pd_hidden_pool", None)
-        hidden_row_credits = pool.available_size() if pool is not None else 0
-        admission_blocked = False
-
-        for req, poll in zip(self.queue, polls):
-            if poll == KVPoll.Failed:
+        metadata_only = all_reduce_cpu_flags(
+            [should_force_retry(req) for req in queue],
+            groups,
+            torch.distributed.ReduceOp.MAX,
+        )
+        ready, invalid = self._get_consensus_bootstrap_resource_ready(
+            queue,
+            [poll if poll != KVPoll.Bootstrapping else None for poll in polls],
+            metadata_only,
+        )
+        good_rids, failed_rids = [], []
+        for req, poll, good, bad in zip(queue, polls, ready, invalid):
+            if poll == KVPoll.Failed or bad:
                 failed_rids.append(req.rid)
-            elif poll == KVPoll.WaitingForInput:
-                if admission_blocked:
-                    continue
-                if should_force_retry(req):
-                    metadata_cost = 1 if req.metadata_buffer_index < 0 else 0
-                    if metadata_cost > metadata_credits:
-                        admission_blocked = True
-                        continue
-                    metadata_credits -= metadata_cost
-                elif getattr(req, "pending_bootstrap", False):
-                    costs, error = self._probe_bootstrap_ready(
-                        req, metadata_credits, hidden_row_credits
-                    )
-                    if error is not None:
-                        self._abort_pd_hidden_bootstrap(req, error)
-                        failed_rids.append(req.rid)
-                        continue
-                    if costs is None:
-                        admission_blocked = True
-                        continue
-                    metadata_cost, hidden_cost = costs
-                    metadata_credits -= metadata_cost
-                    hidden_row_credits -= hidden_cost
-                else:
-                    metadata_cost = 1 if req.metadata_buffer_index < 0 else 0
-                    if metadata_cost > metadata_credits:
-                        admission_blocked = True
-                        continue
-                    metadata_credits -= metadata_cost
+            elif good:
                 good_rids.append(req.rid)
-            elif poll == KVPoll.Bootstrapping:
-                continue
-            else:
-                raise RuntimeError(
-                    f"Unexpected poll state {poll} for req {req.rid} "
-                    "in get_ready_bootstrapped_rids_for_pp"
-                )
         return good_rids, failed_rids
 
     def release_memory_occupation(self):
@@ -1455,7 +1525,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.pending_bootstrap = False
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
-    def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
+    def resolve_waiting_queue_bootstrap(self: Scheduler) -> List[Req]:
         """Resolve bootstrap status for waiting prefill requests before admission.
 
         Covers the window between leaving the bootstrap queue and being admitted
@@ -1463,32 +1533,54 @@ class SchedulerDisaggregationPrefillMixin:
         finalizes optimistic requests whose bootstrap completed so they skip
         the post-forward bootstrap check.
         """
-        candidates = [req for req in self.waiting_queue if not is_aborted(req)]
-        if not candidates:
-            return
+        groups = (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+        queue = consensus_align_queue_items(
+            self.waiting_queue, lambda req: req.rid, groups
+        )
+        local_aborted = [is_aborted(req) for req in queue]
+        aborted_all = all_reduce_cpu_flags(
+            local_aborted, groups, torch.distributed.ReduceOp.MIN
+        )
+        aborted_any = all_reduce_cpu_flags(
+            local_aborted, groups, torch.distributed.ReduceOp.MAX
+        )
+        failed = {
+            req
+            for req, all_aborted, any_aborted in zip(queue, aborted_all, aborted_any)
+            if any_aborted and not all_aborted
+        }
+        candidates = [req for req, aborted in zip(queue, aborted_any) if not aborted]
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender for req in candidates],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
-        failed = set()
-        for req, poll in zip(candidates, polls):
-            if poll == KVPoll.Failed:
-                self.handle_bootstrap_failure(req)
-                failed.add(req)
-            elif (
+        failed.update(
+            req for req, poll in zip(candidates, polls) if poll == KVPoll.Failed
+        )
+        finalize = all_reduce_cpu_flags(
+            [
                 poll == KVPoll.WaitingForInput
                 and req.pending_bootstrap
                 and not should_force_retry(req)
-            ):
-                # Optimistic requests reserved a metadata buffer when popped, so
-                # finalize cannot fail here; if it ever does, the request stays
-                # pending and the post-forward check resolves it.
-                self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+                for req, poll in zip(candidates, polls)
+            ],
+            groups,
+            torch.distributed.ReduceOp.MIN,
+        )
+        ready = [req for req, ok in zip(candidates, finalize) if ok]
+        bootstrap_queue = self.disagg_prefill_bootstrap_queue
+        bootstrap_queue._sync_bootstrap_prefixes(ready)
+        bootstrap_queue._reserve_and_commit_bootstraps([(req, False) for req in ready])
+        failed.update(req for req in ready if is_aborted(req))
+        for req in queue:
+            if req in failed:
+                self.handle_bootstrap_failure(req)
         if failed:
             self.waiting_queue = [
                 req for req in self.waiting_queue if req not in failed
             ]
+        return [req for req in queue if req not in failed]
 
     def has_bootstrapped_waiting_req(self: Scheduler) -> bool:
         return any(
@@ -1504,6 +1596,9 @@ class SchedulerDisaggregationPrefillMixin:
         should_retry_storage_prefetch: bool = True,
     ) -> NextBatchPlan:
         self._begin_scheduler_iteration()
+        pending_abort = getattr(self, "_pending_chunked_abort_req", None)
+        if pending_abort is not None and _has_external_kv_failure(pending_abort):
+            self._pending_chunked_abort_req = None
         self.process_pending_chunked_abort()
         self._process_hicache_events(
             should_retry_storage_prefetch=should_retry_storage_prefetch
@@ -1513,17 +1608,23 @@ class SchedulerDisaggregationPrefillMixin:
         # Otherwise, it hangs under high concurrency
         running_batch.batch_is_full = False
 
-        self.resolve_waiting_queue_bootstrap()
+        aligned_waiting = self.resolve_waiting_queue_bootstrap()
+        deferred = []
+        if aligned_waiting != self.waiting_queue:
+            common_rids = {req.rid for req in aligned_waiting}
+            deferred = [req for req in self.waiting_queue if req.rid not in common_rids]
+            self.waiting_queue = aligned_waiting
+        try:
+            if last_batch is None or not last_batch.prefill_chunk_processed:
+                self.process_prefill_chunk(
+                    last_batch=last_batch, running_batch=running_batch
+                )
+                if last_batch is not None:
+                    last_batch.prefill_chunk_processed = True
 
-        # Skip repeated chunk processing while polling a pending batch.
-        if last_batch is None or not last_batch.prefill_chunk_processed:
-            self.process_prefill_chunk(
-                last_batch=last_batch, running_batch=running_batch
-            )
-            if last_batch is not None:
-                last_batch.prefill_chunk_processed = True
-
-        prefill_plan = self.get_new_batch_prefill(running_batch)
+            prefill_plan = self.get_new_batch_prefill(running_batch)
+        finally:
+            self.waiting_queue.extend(deferred)
         batch = prefill_plan.batch_to_run
         if DAS_PREFETCH_TRACE_ENABLED and batch is not None:
             for req in batch.reqs:
@@ -1862,13 +1963,21 @@ class SchedulerDisaggregationPrefillMixin:
         result: GenerationBatchResult,
         *,
         send_owner_direct: bool = False,
+        external_kv_failed: Collection[str] = (),
     ) -> None:
         pool = getattr(self.disagg_metadata_buffers, "pd_hidden_pool", None)
         hidden_states = self._extract_pd_hidden_states_from_result(result)
+        skip_hidden = set(external_kv_failed)
+        skip_hidden.update(
+            req.rid
+            for req in batch.reqs
+            if is_aborted(req) or _has_external_kv_failure(req)
+        )
         needs_pd_hidden_reqs = [
             req
             for req in batch.reqs
-            if (
+            if req.rid not in skip_hidden
+            and (
                 (
                     pd_hidden_state(req).src_indices
                     or pd_hidden_state(req).capture_layer_ids
@@ -1906,6 +2015,8 @@ class SchedulerDisaggregationPrefillMixin:
             extend_len = int(extend_len)
             req_hidden = hidden_states[hidden_offset : hidden_offset + extend_len]
             hidden_offset += extend_len
+            if req.rid in skip_hidden:
+                continue
 
             meta = pd_hidden_state(req).meta or {}
             streaming_hidden = bool(meta.get("streaming_hidden", False))
@@ -2215,16 +2326,6 @@ class SchedulerDisaggregationPrefillMixin:
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
-        draft_hidden_states_cpu = None
-        draft_dsa_topk_indices_cpu = None
-        if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
-                    "cpu", non_blocking=False
-                )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_inflight_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -2235,7 +2336,37 @@ class SchedulerDisaggregationPrefillMixin:
             self.batch_result_processor.materialize_sampling_mask_output(
                 batch.reqs, logits_output
             )
-        self._write_pd_hidden_rows_for_batch(batch, result)
+        groups = (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+        aligned_reqs = consensus_align_queue_items(
+            batch.reqs, lambda req: req.rid, groups
+        )
+        flags = all_reduce_cpu_flags(
+            [
+                flag
+                for req in aligned_reqs
+                for flag in (
+                    _has_external_kv_failure(req),
+                    req.pending_bootstrap,
+                    not req.pending_bootstrap,
+                )
+            ],
+            groups,
+            torch.distributed.ReduceOp.MAX,
+        )
+        external_kv_failed = {
+            req.rid for req, failed in zip(aligned_reqs, flags[::3]) if failed
+        }
+        self._write_pd_hidden_rows_for_batch(
+            batch, result, external_kv_failed=external_kv_failed
+        )
+        pending_rids = {
+            req.rid for req, pending in zip(aligned_reqs, flags[1::3]) if pending
+        }
+        initialized_rids = {
+            req.rid
+            for req, initialized in zip(aligned_reqs, flags[2::3])
+            if initialized
+        }
 
         def advance_logprob_pt(i: int, req: Req) -> None:
             nonlocal logprob_pt
@@ -2249,6 +2380,78 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            deferred_external_kv_abort = getattr(req, "_pd_external_kv_abort", None)
+            if req.rid in external_kv_failed or _has_external_kv_failure(req):
+                req.skip_radix_cache_insert = True
+                advance_logprob_pt(i, req)
+                sender = req.disagg_kv_sender
+                if (
+                    req.external_kv_cleanup_done
+                    and req.external_kv_response_sent
+                ):
+                    continue
+                if is_external_kv_load_failure(req):
+                    external_kv_reason = req.to_finish or req.finished_reason
+                elif deferred_external_kv_abort is not None:
+                    external_kv_reason = deferred_external_kv_abort
+                    if not req.finished():
+                        req.to_finish = external_kv_reason
+                else:
+                    external_kv_reason = FINISH_ABORT(
+                        "External KV load failed on another prefill rank",
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                        err_type=EXTERNAL_KV_LOAD_ERR_TYPE,
+                    )
+                    if req.to_finish is None and req.finished_reason is None:
+                        req.to_finish = external_kv_reason
+                self.clear_pending_chunk_send(req)
+                if (
+                    sender is not None
+                    and getattr(sender, "conclude_state", None) != KVPoll.Failed
+                ):
+                    sender.abort()
+                has_inflight_overlap = get_parallel().pp_size == 1 and any(
+                    r is req or r.rid == req.rid
+                    for queued_batch, _ in getattr(self, "result_queue", ())
+                    for r in queued_batch.reqs
+                )
+                if req.inflight_middle_chunks > 0:
+                    req.inflight_middle_chunks -= 1
+                    req.time_stats.set_last_chunked_prefill_finish_time()
+                    if get_parallel().pp_size > 1:
+                        req._pd_external_kv_abort = external_kv_reason
+                        continue
+                else:
+                    req.time_stats.set_prefill_finished_time()
+                if self.chunked_req is req:
+                    self.chunked_req = None
+                if req.inflight_middle_chunks > 0 or has_inflight_overlap:
+                    req._pd_external_kv_abort = external_kv_reason
+                    continue
+                req._pd_external_kv_abort = None
+                sender_terminal = self.prefill_abort_sender_terminal(req)
+                cleanup_done = self.abort_external_kv_request(
+                    req,
+                    forward_drained=True,
+                    sender_terminal=sender_terminal,
+                    abort_message=getattr(
+                        external_kv_reason,
+                        "message",
+                        "External KV load failed",
+                    ),
+                    is_insert=False,
+                    emit_response=True,
+                )
+                req.pending_bootstrap = False
+                if sender is not None and req not in self.disagg_prefill_inflight_queue:
+                    self.disagg_prefill_inflight_queue.append(req)
+                    req.time_stats.set_prefill_transfer_queue_entry_time()
+                if cleanup_done:
+                    req.time_stats.set_completion_time()
+                continue
+
+            pending = req.pending_bootstrap or req.rid in pending_rids
+            all_pending = pending and req.rid not in initialized_rids
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
 
@@ -2263,43 +2466,8 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 # Test hook: exercise the release/requeue retry path.
-                if (
-                    req.pending_bootstrap
-                    and not req.external_kv_abort_requested
-                    and not is_external_kv_load_failure(req)
-                    and should_force_retry(req)
-                ):
+                if all_pending and should_force_retry(req):
                     self.optimistic_release_and_requeue(req)
-                    advance_logprob_pt(i, req)
-                    continue
-
-                # KV this forward consumed never arrived, so it must not be
-                # sent on: finish here as handle_bootstrap_failure does. Kept
-                # narrower than is_aborted() because a user abort already
-                # reaches decode via its own AbortReq.
-                #
-                # Must precede the is_aborted() drop below, which queues the
-                # request for KV transfer instead of retiring it.
-                if req.external_kv_abort_requested or is_external_kv_load_failure(req):
-                    sender_terminal = self.prefill_abort_sender_terminal(req)
-                    cleanup_done = self.abort_external_kv_request(
-                        req,
-                        forward_drained=True,
-                        sender_terminal=sender_terminal,
-                        abort_message=getattr(
-                            req.to_finish or req.finished_reason,
-                            "message",
-                            "External KV load failed",
-                        ),
-                        is_insert=False,
-                        emit_response=True,
-                    )
-                    req.pending_bootstrap = False
-                    # Always enqueue: cleanup_done is rank-local, queue membership must not be.
-                    if req not in self.disagg_prefill_inflight_queue:
-                        self.disagg_prefill_inflight_queue.append(req)
-                    if cleanup_done:
-                        req.time_stats.set_completion_time()
                     advance_logprob_pt(i, req)
                     continue
 
@@ -2334,6 +2502,10 @@ class SchedulerDisaggregationPrefillMixin:
                     advance_logprob_pt(i, req)
                     continue
 
+                if result.prefill_output_valid is not None:
+                    assert result.prefill_output_valid[
+                        i
+                    ], "PD handoff requires a completed NextN row"
                 req.output_ids.append(next_token_id)
                 if req.grammar is not None:
                     try:
@@ -2357,15 +2529,28 @@ class SchedulerDisaggregationPrefillMixin:
                 self.checkpoint_disagg_prefill(req)
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
-                    req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
-                    if draft_dsa_topk_indices_cpu is not None:
-                        req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
-                            i
-                        ].clone()
+                    cpu_rows = result.prefill_draft_cpu_rows or {}
+                    if i in cpu_rows:
+                        cpu_draft = result.prefill_draft_input_cpu
+                        row = cpu_rows[i]
+                        req.output_topk_p = cpu_draft.topk_p[row]
+                        req.output_topk_index = cpu_draft.topk_index[row]
+                        req.hidden_states_tensor = cpu_draft.hidden_states[row]
+                        req.output_dsa_topk_indices = (
+                            cpu_draft.dsa_topk_indices[row]
+                            if cpu_draft.dsa_topk_indices is not None
+                            else None
+                        )
                     else:
-                        req.output_dsa_topk_indices = None
+                        req.output_topk_p = draft_input.topk_p[i]
+                        req.output_topk_index = draft_input.topk_index[i]
+                        req.hidden_states_tensor = (
+                            draft_input.hidden_states[i].cpu().clone()
+                        )
+                        seed = draft_input.dsa_topk_indices
+                        req.output_dsa_topk_indices = (
+                            seed[i].cpu().clone() if seed is not None else None
+                        )
                 else:
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None
@@ -2393,8 +2578,12 @@ class SchedulerDisaggregationPrefillMixin:
                     == "prefill_complete"
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
-                if not req.pending_bootstrap:
-                    self.send_kv_chunk(req, last_chunk=True)
+                if pending:
+                    req.kv_write_done_event = result.kv_write_done_event
+                else:
+                    self.send_kv_chunk(
+                        req, last_chunk=True, source_event=result.kv_write_done_event
+                    )
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -2409,22 +2598,6 @@ class SchedulerDisaggregationPrefillMixin:
                     req.extend_end is not None
                     and req.extend_end >= len(req.origin_input_ids)
                 )
-                if req.external_kv_abort_requested or is_external_kv_load_failure(req):
-                    self.abort_external_kv_request(
-                        req,
-                        forward_drained=False,
-                        sender_terminal=False,
-                        is_insert=False,
-                        emit_response=False,
-                    )
-                    if (
-                        self._pending_chunked_abort_req is not req
-                        and req not in self.disagg_prefill_inflight_queue
-                    ):
-                        self.disagg_prefill_inflight_queue.append(req)
-                    advance_logprob_pt(i, req)
-                    req.time_stats.set_last_chunked_prefill_finish_time()
-                    continue
 
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
@@ -2436,7 +2609,7 @@ class SchedulerDisaggregationPrefillMixin:
                     req.time_stats.set_last_chunked_prefill_finish_time()
                     continue
 
-                if req.pending_bootstrap and not still_chunking:
+                if all_pending and not still_chunking:
                     self.optimistic_release_and_requeue(req)
                     advance_logprob_pt(i, req)
                     req.time_stats.set_last_chunked_prefill_finish_time()
@@ -2459,17 +2632,16 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if self.enable_overlap and not pending and req.tmp_end_idx >= 0:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
-                    if is_hcu():
-                        # HCU overlap transfer reads this chunk outside the forward
-                        # stream; wait for the chunk's writes before starting RDMA.
-                        ev = torch.cuda.Event()
-                        ev.record(self.forward_stream)
-                        req.disagg_kv_sender.set_source_event(ev)
-                    self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+                    self.send_kv_chunk(
+                        req,
+                        last_chunk=False,
+                        end_idx=req.tmp_end_idx,
+                        source_event=result.kv_write_done_event,
+                    )
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
         if auxiliary_output is not None:
@@ -2503,7 +2675,11 @@ class SchedulerDisaggregationPrefillMixin:
         Poll the requests in the middle of transfer. If done, return the request.
         transfer_status: For PP, the globally agreed successful and failed rids.
         """
-        if len(self.disagg_prefill_inflight_queue) == 0:
+        groups = (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+        queue = consensus_align_queue_items(
+            self.disagg_prefill_inflight_queue, lambda req: req.rid, groups
+        )
+        if not queue:
             return []
 
         done_reqs = []
@@ -2511,15 +2687,26 @@ class SchedulerDisaggregationPrefillMixin:
         failed_rids = set(transfer_status[1]) if transfer_status is not None else set()
 
         polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in self.disagg_prefill_inflight_queue],
+            [req.disagg_kv_sender for req in queue],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
+        )
+        pending = [req.pending_bootstrap for req in queue]
+        pending_all = all_reduce_cpu_flags(
+            pending, groups, torch.distributed.ReduceOp.MIN
+        )
+        pending_any = all_reduce_cpu_flags(
+            pending, groups, torch.distributed.ReduceOp.MAX
+        )
+        aborted_any = all_reduce_cpu_flags(
+            [is_aborted(req) for req in queue], groups, torch.distributed.ReduceOp.MAX
         )
 
         undone_reqs: List[Req] = []
         requeued_reqs: List[Req] = []
-        # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
-        for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
+        for req, poll, all_pending, any_pending, aborted in zip(
+            queue, polls, pending_all, pending_any, aborted_any
+        ):
             if req.external_kv_cleanup_done and req.external_kv_response_sent:
                 done_reqs.append(req)
                 continue
@@ -2527,6 +2714,9 @@ class SchedulerDisaggregationPrefillMixin:
             external_abort_pending = req.rid in self._external_kv_abort_rids
 
             if external_abort_pending:
+                if transfer_status is not None and req.rid not in failed_rids:
+                    undone_reqs.append(req)
+                    continue
                 reason = req.to_finish or req.finished_reason
                 cleanup_done = self.abort_external_kv_request(
                     req,
@@ -2545,7 +2735,7 @@ class SchedulerDisaggregationPrefillMixin:
             if transfer_status is not None:
                 consensus_failed = req.rid in failed_rids
                 failure_pending = isinstance(req.finished_reason, FINISH_ABORT)
-                if consensus_failed or failure_pending:
+                if consensus_failed or failure_pending or aborted:
                     if consensus_failed and not failure_pending:
                         prepare_abort(
                             req,
@@ -2555,21 +2745,24 @@ class SchedulerDisaggregationPrefillMixin:
                             ),
                             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
-                    _, cleanup_done = self.handle_inflight_transfer_failure(
-                        req,
-                        sender_terminal=self.prefill_abort_sender_terminal(req),
-                    )
-                    if cleanup_done:
-                        done_reqs.append(req)
-                    else:
+                    if not all_pending and poll not in (KVPoll.Success, KVPoll.Failed):
+                        if req.disagg_kv_sender is not None:
+                            req.disagg_kv_sender.abort()
                         undone_reqs.append(req)
-                    continue
+                        continue
+                    if not any_pending:
+                        _, cleanup_done = self.handle_inflight_transfer_failure(
+                            req,
+                            sender_terminal=self.prefill_abort_sender_terminal(req),
+                        )
+                        if cleanup_done:
+                            done_reqs.append(req)
+                        else:
+                            undone_reqs.append(req)
+                        continue
+                    aborted = True
 
-                # In PP mode, the previous rank may have reached a terminal
-                # state (Success/Failed) while this rank's local poll is still
-                # in a transient state due to clock skew or propagation delay.
-                # Treat non-terminal states as undone instead of crashing.
-                if poll not in (
+                if not any_pending and poll not in (
                     KVPoll.Success,
                     KVPoll.Failed,
                 ):
@@ -2589,40 +2782,59 @@ class SchedulerDisaggregationPrefillMixin:
                 ),
             )
 
-            if req.pending_bootstrap:
-                # Parked: prefill finished before bootstrap completed.
-                if self.handle_pending_bootstrap(req, poll):
-                    self.send_kv_chunk(req, last_chunk=True)
+            if any_pending:
+                if poll != KVPoll.Failed and not aborted:
+                    if poll == KVPoll.WaitingForInput and self.handle_pending_bootstrap(
+                        req, poll, cleanup_failure=False
+                    ):
+                        self.send_kv_chunk(
+                            req,
+                            last_chunk=True,
+                            source_event=req.kv_write_done_event,
+                        )
+                        undone_reqs.append(req)
+                        continue
+                    if (
+                        all_pending
+                        and poll == KVPoll.Bootstrapping
+                        and get_disagg().disaggregation_decode_allocation_policy
+                        != "prefill_complete"
+                        and self.req_to_token_pool.available_size() == 0
+                        and (
+                            self.waiting_queue
+                            or (
+                                self.disagg_prefill_bootstrap_queue.queue
+                                and self.req_to_metadata_buffer_idx_allocator.available_size()
+                                == 0
+                            )
+                        )
+                    ):
+                        self.optimistic_release_and_requeue(req)
+                        requeued_reqs.append(req)
+                        continue
                     undone_reqs.append(req)
-                elif req.external_kv_abort_requested:
+                    continue
+
+                sender = req.disagg_kv_sender
+                if sender is not None and getattr(
+                    sender, "conclude_state", None
+                ) not in (KVPoll.Failed, KVPoll.Success):
+                    sender.abort()
+                if req.pending_bootstrap:
+                    self.handle_bootstrap_failure(req)
                     if req.external_kv_cleanup_done:
                         done_reqs.append(req)
                     else:
                         undone_reqs.append(req)
-                elif (
-                    poll == KVPoll.Bootstrapping
-                    and get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
-                    and self.req_to_token_pool.available_size() == 0
-                    and (
-                        self.waiting_queue
-                        or (
-                            self.disagg_prefill_bootstrap_queue.queue
-                            and self.req_to_metadata_buffer_idx_allocator.available_size()
-                            == 0
-                        )
+                else:
+                    _, cleanup_done = self.handle_inflight_transfer_failure(
+                        req,
+                        sender_terminal=self.prefill_abort_sender_terminal(req),
                     )
-                ):
-                    # Decode may have admitted different requests. Yield one
-                    # slot so they can prefill, including peers still waiting
-                    # for a metadata buffer in the bootstrap queue.
-                    self.optimistic_release_and_requeue(req)
-                    # The requeue released the attempt's KV and re-enqueued
-                    # the request; it joins neither done_reqs nor undone_reqs
-                    # but MUST leave this queue below.
-                    requeued_reqs.append(req)
-                elif poll != KVPoll.Failed:
-                    undone_reqs.append(req)
+                    if cleanup_done:
+                        done_reqs.append(req)
+                    else:
+                        undone_reqs.append(req)
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
@@ -2658,22 +2870,21 @@ class SchedulerDisaggregationPrefillMixin:
         # Removal must be collective. Ranks finish a failed/aborted request's cleanup on different passes (rank 0, the
         # only real sender, first; dummy CP ranks later). A rank that drops it early sees an empty queue, returns before
         # the poll all_reduce above and the ranks still holding it block there forever.
-        queue_order = list(self.disagg_prefill_inflight_queue)
+        queue_order = list(queue)
+        aligned_ids = {id(r) for r in queue_order}
         done_ids = {id(r) for r in done_reqs}
-        # A requeued request must leave the queue too, and removal has to
-        # stay collective like done: fold requeued ids into the same
-        # all-reduced drop flags so every rank drops the slot in the same
-        # pass. Without this the flag below reads 0 on every rank, the
-        # keep-rebuild re-adds the request to the inflight queue, and it
-        # then lives in the rerun and the transfer queue at the same time,
-        # the latter polling an attempt whose KV was already released.
         requeued_ids = {id(r) for r in requeued_reqs}
         flags = [int(id(r) in done_ids or id(r) in requeued_ids) for r in queue_order]
         flags = _all_reduce_polls(flags, self.attn_tp_cpu_group)
         flags = _all_reduce_polls(flags, self.attn_cp_cpu_group)
         keep_ids = {id(r) for r, f in zip(queue_order, flags) if not f}
         done_reqs = [r for r in done_reqs if id(r) not in keep_ids]
-        undone_reqs = [r for r in queue_order if id(r) in keep_ids]
+        kept_aligned = [r for r in queue_order if id(r) in keep_ids]
+        undone_reqs = [
+            r
+            for r in self.disagg_prefill_inflight_queue
+            if id(r) in keep_ids or (id(r) not in aligned_ids and id(r) not in requeued_ids)
+        ]
         held = getattr(self, "_inflight_held_since", None)
         if held is None:
             held = self._inflight_held_since = {}
@@ -2681,7 +2892,7 @@ class SchedulerDisaggregationPrefillMixin:
         for r in undone_reqs:
             if r.external_kv_abort_requested and not r.external_kv_cleanup_done:
                 if now - held.setdefault(r.rid, now) > 60:
-                    held[r.rid] = now  # re-arm: at most one warning a minute per request
+                    held[r.rid] = now
                     logger.warning(
                         f"inflight request {r.rid[:8]} not cleaned up on rank {get_parallel().tp_rank} for over 60s"
                     )
@@ -2690,7 +2901,7 @@ class SchedulerDisaggregationPrefillMixin:
         rank_consensus_checker.assert_same(
             "pd prefill inflight queue after consensus: done=%d kept=%d",
             len(done_reqs),
-            len(undone_reqs),
+            len(kept_aligned),
         )
 
         for req in done_reqs:
@@ -2728,17 +2939,18 @@ class SchedulerDisaggregationPrefillMixin:
                 None,
             )
         for req in done_reqs:
-            if req.external_kv_metadata_released:
-                continue
-            maybe_release_metadata_buffer(
-                req,
-                self.req_to_metadata_buffer_idx_allocator,
-                getattr(
-                    getattr(self, "disagg_metadata_buffers", None),
-                    "pd_hidden_pool",
-                    None,
-                ),
-            )
+            if not req.external_kv_metadata_released:
+                maybe_release_metadata_buffer(
+                    req,
+                    self.req_to_metadata_buffer_idx_allocator,
+                    getattr(
+                        getattr(self, "disagg_metadata_buffers", None),
+                        "pd_hidden_pool",
+                        None,
+                    ),
+                )
+            if is_external_kv_load_failure(req):
+                req.disagg_kv_sender = None
 
         self.disagg_prefill_inflight_queue = undone_reqs
 
@@ -2751,6 +2963,7 @@ class SchedulerDisaggregationPrefillMixin:
         sender_terminal: bool,
     ) -> Tuple[Optional[Exception], bool]:
         """Record an inflight transfer failure and run retryable cleanup."""
+        self.clear_pending_chunk_send(req)
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -2791,8 +3004,13 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Used by PP to inspect local terminal transfers without popping requests.
         """
+        queue = consensus_align_queue_items(
+            self.disagg_prefill_inflight_queue,
+            lambda req: req.rid,
+            (self.attn_tp_cpu_group, self.attn_cp_cpu_group),
+        )
         polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in self.disagg_prefill_inflight_queue],
+            [req.disagg_kv_sender for req in queue],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
@@ -2801,12 +3019,12 @@ class SchedulerDisaggregationPrefillMixin:
         failed_rids: List[str] = []
         pd_hidden_pool = getattr(self.disagg_metadata_buffers, "pd_hidden_pool", None)
 
-        for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
+        for req, poll in zip(queue, polls):
             maybe_release_pd_hidden_rows_on_hidden_done(req, pd_hidden_pool)
-            if poll == KVPoll.Success:
-                success_rids.append(req.rid)
-            elif poll == KVPoll.Failed:
+            if poll == KVPoll.Failed or is_external_kv_load_failure(req):
                 failed_rids.append(req.rid)
+            elif poll == KVPoll.Success:
+                success_rids.append(req.rid)
 
         return success_rids, failed_rids
 
@@ -2818,6 +3036,7 @@ class SchedulerDisaggregationPrefillMixin:
         for the process lifetime.
         """
         self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+        req.kv_write_done_event = None
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:
         """Release an aborted request when its last prefill result is safe."""
@@ -2848,6 +3067,7 @@ class SchedulerDisaggregationPrefillMixin:
         return True
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
+        self.clear_pending_chunk_send(req)
         error_message = (
             f"Prefill bootstrap failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -2885,7 +3105,9 @@ class SchedulerDisaggregationPrefillMixin:
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_bootstrap_failed_reqs()
 
-    def handle_pending_bootstrap(self: Scheduler, req: Req, poll: KVPoll) -> bool:
+    def handle_pending_bootstrap(
+        self: Scheduler, req: Req, poll: KVPoll, *, cleanup_failure: bool = True
+    ) -> bool:
         """Return True when bootstrap is finalized and KV transfer can proceed."""
         if poll == KVPoll.Failed:
             self.handle_bootstrap_failure(req)
@@ -2893,14 +3115,21 @@ class SchedulerDisaggregationPrefillMixin:
         elif poll == KVPoll.Bootstrapping:
             return False
         elif poll == KVPoll.WaitingForInput:
-            if should_force_retry(req):  # test hook
+            groups = (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+            if all_reduce_cpu_flags(
+                [should_force_retry(req)], groups, torch.distributed.ReduceOp.MAX
+            )[0]:
                 return False
-            if self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req):
+            bootstrap_queue = self.disagg_prefill_bootstrap_queue
+            bootstrap_queue._sync_bootstrap_prefixes([req])
+            committed = bootstrap_queue._reserve_and_commit_bootstraps([(req, False)])[
+                0
+            ]
+            if committed:
                 self.checkpoint_disagg_prefill(req)
-                return True
-            if is_aborted(req):
+            elif cleanup_failure and is_aborted(req):
                 self.handle_bootstrap_failure(req)
-            return False
+            return committed
         else:
             raise RuntimeError(
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
@@ -2924,33 +3153,52 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
     ) -> None:
         reqs_to_exclude = set()
-        if (req := self.chunked_req) is not None:
+        req = self.chunked_req
+        local_pending = req is not None and req.pending_bootstrap
+        groups = (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
+        pending = consensus_align_queue_items(
+            [req] if local_pending and not _has_external_kv_failure(req) else [],
+            lambda req: req.rid,
+            groups,
+        )
+        defer_chunk = (
+            not pending
+            and all_reduce_cpu_flags(
+                [local_pending], groups, torch.distributed.ReduceOp.MAX
+            )[0]
+        )
+        self._pd_prefill_deferred_chunk_rid = (
+            req.rid if defer_chunk and req is not None else None
+        )
+        if req is not None:
             reqs_to_exclude.add(req)
             self.checkpoint_disagg_prefill(req)
 
-            if not self.check_bootstrap(req):
-                if is_aborted(req):
-                    # bootstrap failed
+            if defer_chunk or _has_external_kv_failure(req):
+                req.tmp_end_idx = -1
+            elif pending and not self.check_bootstrap(req):
+                aborted_any, yield_any = all_reduce_cpu_flags(
+                    [
+                        is_aborted(req),
+                        self.disagg_prefill_bootstrap_queue._requires_pd_hidden_transfer(
+                            req
+                        )
+                        or (
+                            get_disagg().disaggregation_decode_allocation_policy
+                            != "prefill_complete"
+                            and self.has_bootstrapped_waiting_req()
+                        ),
+                    ],
+                    groups,
+                    torch.distributed.ReduceOp.MAX,
+                )
+                if aborted_any:
                     self.chunked_req = None
-                elif self.disagg_prefill_bootstrap_queue._requires_pd_hidden_transfer(
-                    req
-                ):
+                elif yield_any:
                     self.chunked_req = None
-                    if not self.enable_overlap:
-                        self.optimistic_release_and_requeue(req)
-                elif (
-                    get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
-                    and self.has_bootstrapped_waiting_req()
-                ):
-                    # optimistic request yields to waiting requests
-                    self.chunked_req = None
-                    # Retract may drain every result, leaving no handler to requeue.
                     if not self.enable_overlap or req.inflight_middle_chunks == 0:
                         self.optimistic_release_and_requeue(req)
-                # else: still bootstrapping, keep computing without sending
             elif self.enable_overlap:
-                # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
                 req.tmp_end_idx = min(
                     req.extend_end,
                     len(req.origin_input_ids),
@@ -2963,14 +3211,22 @@ class SchedulerDisaggregationPrefillMixin:
 
         if last_batch and last_batch.forward_mode.is_extend():
             if last_batch.chunked_req:
-                # In the context pipeline parallelism, after the last chunk, the current microbatch still track outdated chunked_req.
-                # We need to discard it.
                 reqs_to_exclude.add(last_batch.chunked_req)
 
             last_bs = last_batch.batch_size()
             last_batch.filter_batch(reqs_to_exclude=list(reqs_to_exclude))
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
+
+    def _dsa_protected_page_end(
+        self: Scheduler, req: Req, end_idx: int
+    ) -> Optional[int]:
+        if not getattr(req.disagg_kv_sender, "stream_dsa_index_k", False):
+            return None
+        if getattr(self.tree_cache, "disable", False):
+            return None
+        page_size = self.token_to_kv_pool_allocator.page_size
+        return min(end_idx, req.kv.cache_protected_len) // page_size * page_size
 
     def maybe_send_cached_prefix_chunk(self: Scheduler, req: Req) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
@@ -2982,7 +3238,11 @@ class SchedulerDisaggregationPrefillMixin:
         if self.enable_staging and req.early_send_prefix_end is None:
             req.early_send_prefix_end = max(0, req.prefix_len - req.host_hit_length)
 
-        if req.pending_bootstrap:
+        if (
+            req.pending_bootstrap
+            or _has_external_kv_failure(req)
+            or req.rid == getattr(self, "_pd_prefill_deferred_chunk_rid", None)
+        ):
             return
 
         linker = getattr(getattr(self, "tree_cache", None), "linker", None)
@@ -2995,6 +3255,9 @@ class SchedulerDisaggregationPrefillMixin:
             if self.enable_staging
             else req.prefix_len - req.host_hit_length
         )
+        protected_end = self._dsa_protected_page_end(req, cached_end)
+        if protected_end is not None:
+            cached_end = protected_end
         if cached_end <= req.start_send_idx:
             return
         if cached_end % self.token_to_kv_pool_allocator.page_size != 0:
@@ -3002,15 +3265,6 @@ class SchedulerDisaggregationPrefillMixin:
             # not a complete physical DCP page. The regular final send covers
             # the full range; only skip this optional early-send optimization.
             return
-        # Early-send issues the KV read before this step's forward is enqueued,
-        # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
-        if self.enable_overlap:
-            ev = torch.cuda.Event()
-            ev.record(self.forward_stream)
-            req.disagg_kv_sender.set_source_event(ev)
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
     def send_kv_chunk(
@@ -3018,6 +3272,7 @@ class SchedulerDisaggregationPrefillMixin:
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        source_event=None,
     ) -> None:
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if last_chunk and computer is not None:
@@ -3030,13 +3285,16 @@ class SchedulerDisaggregationPrefillMixin:
                 state_indices = state_indices_for_request(self, req, end_idx)
                 value = computer.compute(page_indices_gpu, state_indices)
             self.disagg_metadata_buffers.set_kv_checksum(req, value)
-        self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        self._send_kv_chunk(
+            req, last_chunk=last_chunk, end_idx=end_idx, source_event=source_event
+        )
 
     def _send_kv_chunk(
         self: Scheduler,
         req: Req,
         last_chunk: bool = False,
         end_idx: Optional[int] = None,
+        source_event=None,
     ) -> bool:
         """
         Send a prefilled chunk to the decode server
@@ -3074,8 +3332,13 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         if not last_chunk:
-            # if not the last chunk and the last page is partial, delay the last partial page to the next send
-            end_idx = end_idx - end_idx % page_size
+            protected_end = self._dsa_protected_page_end(req, end_idx)
+            if protected_end is not None:
+                if protected_end <= start_idx:
+                    return True
+                end_idx = protected_end
+            else:
+                end_idx = end_idx - end_idx % page_size
             if self.enable_staging:
                 # Staging identifies chunks positionally against a uniform
                 # prefetched grid, so non-last sends must end on a grid
@@ -3115,7 +3378,7 @@ class SchedulerDisaggregationPrefillMixin:
             # range actually materialized on prefill. C128 state is request
             # scoped, so its transfer index must use the logical input length
             # that decode used to register the destination row.
-            seq_len = min(req.extend_end, transfer_input_len)
+            seq_len = min(end_idx, transfer_input_len)
             c128_seq_len = transfer_input_len
 
             def _mamba_payload():
@@ -3229,7 +3492,6 @@ class SchedulerDisaggregationPrefillMixin:
                     StateType.QSA_PENDING: _qsa_pending_payload,
                     StateType.QSA_COMPRESSED: _full_kv_pages_payload,
                     StateType.SWA: _swa_payload,
-                    StateType.DSA: _dsa_pages_payload,
                     StateType.DSA_TAIL: _dsa_tail_payload,
                     StateType.MINIMAX_INDEX_K: _full_kv_pages_payload,
                     StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
@@ -3241,6 +3503,14 @@ class SchedulerDisaggregationPrefillMixin:
                     StateType.BLOCK_SCALE_SWA: _swa_payload,
                 }
                 payloads[StateType.PD_HIDDEN] = _pd_hidden_payload
+                can_omit_dsa = getattr(
+                    req.disagg_kv_sender, "can_omit_final_dsa_state", None
+                )
+                if StateType.DSA in state_types and not (
+                    can_omit_dsa is not None
+                    and can_omit_dsa(start_idx, seq_len, transfer_input_len)
+                ):
+                    payloads[StateType.DSA] = _dsa_pages_payload
             if (
                 last_chunk
                 and _is_npu
@@ -3285,6 +3555,13 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        if source_event is None:
+            stream = getattr(self, "forward_stream", None)
+            if stream is None:
+                stream = torch.cuda.current_stream()
+            source_event = self.device_module.Event()
+            source_event.record(stream)
+
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             raw_kv_indices = self.req_to_token_pool.req_to_token[
@@ -3307,10 +3584,16 @@ class SchedulerDisaggregationPrefillMixin:
             )
             if not should_send_kv_chunk and not send_hidden_chunk:
                 continue
+            segment_event = source_event
+            if (is_final_segment and has_current_pd_hidden) or (
+                segment_is_last
+                and self.disagg_metadata_buffers.bootstrap_room.device.type != "cpu"
+            ):
+                stream = torch.cuda.current_stream()
+                stream.wait_event(source_event)
+                segment_event = self.device_module.Event()
+                segment_event.record(stream)
             if send_hidden_chunk:
-                source_event = self.device_module.Event()
-                source_event.record()
-                req.disagg_kv_sender.set_source_event(source_event)
                 req.disagg_kv_sender.set_pd_hidden_chunk_meta(
                     int(current_pd_hidden_start),
                     int(current_pd_hidden_row_len),
@@ -3319,17 +3602,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if streaming_pd_hidden
                     else pd_hidden_state(req).src_indices,
                 )
-            elif getattr(req.disagg_kv_sender, "_source_event", None) is None:
-                # PP + chunked prefill (overlap off) sends intermediate chunks
-                # from process_prefill_chunk while the writer is still on
-                # forward_stream. Record the barrier here so source_event is
-                # never None on that path.
-                stream = getattr(self, "forward_stream", None)
-                if stream is None:
-                    stream = torch.cuda.current_stream()
-                source_event = self.device_module.Event()
-                source_event.record(stream)
-                req.disagg_kv_sender.set_source_event(source_event)
+            req.disagg_kv_sender.set_source_event(segment_event)
             req.disagg_kv_sender.send(
                 page_indices,
                 state_indices if segment_is_last or send_hidden_chunk else None,
@@ -3346,7 +3619,7 @@ class SchedulerDisaggregationPrefillMixin:
         # A last chunk needs no entry: every `last_chunk=True` call site has
         # already put the request on `disagg_prefill_inflight_queue`.
         if last_chunk:
-            self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+            self.clear_pending_chunk_send(req)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
         return True
@@ -3442,7 +3715,14 @@ def register_hooks():
     native.PrefillBootstrapQueue._get_consensus_bootstrap_resource_ready = PrefillBootstrapQueue._get_consensus_bootstrap_resource_ready
     native.PrefillBootstrapQueue.stage_pp_bootstrap_consensus = PrefillBootstrapQueue.stage_pp_bootstrap_consensus
     native.PrefillBootstrapQueue._abort_pd_hidden_bootstrap = PrefillBootstrapQueue._abort_pd_hidden_bootstrap
-    native.PrefillBootstrapQueue._finalize_pd_hidden_bootstrap = PrefillBootstrapQueue._finalize_pd_hidden_bootstrap
+    native.PrefillBootstrapQueue.supports_pd_hidden_transfer = PrefillBootstrapQueue.supports_pd_hidden_transfer
+    native.PrefillBootstrapQueue._bootstrap_cpu_groups = PrefillBootstrapQueue._bootstrap_cpu_groups
+    native.PrefillBootstrapQueue._reserve_bootstrap_resources = PrefillBootstrapQueue._reserve_bootstrap_resources
+    native.PrefillBootstrapQueue._rollback_bootstrap_resources = PrefillBootstrapQueue._rollback_bootstrap_resources
+    native.PrefillBootstrapQueue._commit_bootstrap_init = PrefillBootstrapQueue._commit_bootstrap_init
+    native.PrefillBootstrapQueue._reserve_and_commit_bootstraps = PrefillBootstrapQueue._reserve_and_commit_bootstraps
+    native.PrefillBootstrapQueue._sync_bootstrap_prefixes = PrefillBootstrapQueue._sync_bootstrap_prefixes
+    native.PrefillBootstrapQueue._reserve_pd_hidden_bootstrap = PrefillBootstrapQueue._reserve_pd_hidden_bootstrap
     HookRegistry.register("sglang.srt.disaggregation.prefill.PrefillBootstrapQueue.add", PrefillBootstrapQueue.add, HookType.REPLACE)
     native.PrefillBootstrapQueue.can_prefill_before_bootstrap = PrefillBootstrapQueue.can_prefill_before_bootstrap
     HookRegistry.register("sglang.srt.disaggregation.prefill.PrefillBootstrapQueue.pop_bootstrapped", PrefillBootstrapQueue.pop_bootstrapped, HookType.REPLACE)
@@ -3470,6 +3750,10 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.handle_bootstrap_failure", SchedulerDisaggregationPrefillMixin.handle_bootstrap_failure, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.handle_pending_bootstrap", SchedulerDisaggregationPrefillMixin.handle_pending_bootstrap, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.process_prefill_chunk", SchedulerDisaggregationPrefillMixin.process_prefill_chunk, HookType.REPLACE)
+    native.SchedulerDisaggregationPrefillMixin._dsa_protected_page_end = SchedulerDisaggregationPrefillMixin._dsa_protected_page_end
+    HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.resolve_waiting_queue_bootstrap", SchedulerDisaggregationPrefillMixin.resolve_waiting_queue_bootstrap, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.clear_pending_chunk_send", SchedulerDisaggregationPrefillMixin.clear_pending_chunk_send, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.send_kv_chunk", SchedulerDisaggregationPrefillMixin.send_kv_chunk, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk", SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin._send_kv_chunk", SchedulerDisaggregationPrefillMixin._send_kv_chunk, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue", SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue, HookType.REPLACE)

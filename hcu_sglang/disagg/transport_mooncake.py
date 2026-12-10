@@ -9,6 +9,7 @@ from hcu_sglang.disagg.transport_hidden_events import PDHiddenEventManager
 from hcu_sglang.disagg.transport_source_drain import SourceDrainTracker
 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import encode_v4_transfer_metadata, decode_v4_transfer_metadata
 from hcu_sglang.utils.detection import is_hcu
+from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils.common import get_bool_env_var
 
 from sglang.srt.disaggregation.mooncake.conn import (
@@ -83,7 +84,21 @@ class MooncakeKVManagerMethods:
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
+        self.stream_dsa_index_k = False
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.stream_dsa_index_k = (
+                envs.SGLANG_DISAGG_STREAM_DSA_INDEX_K.get()
+                and get_parallel().enable_dsa_cache_layer_split
+                and self.attn_cp_size > 1
+                and StateType.DSA in args.state_types
+                and StateType.PD_HIDDEN not in args.state_types
+                and not self.enable_staging
+                and self.dcp_size == 1
+                and not get_memory().enable_hierarchical_cache
+                and not get_memory().enable_unified_memory
+                and not get_memory().enable_unified_cache_external_linker
+                and not get_memory().enable_hisparse
+            )
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
             # Separate from failed_sessions, which _run_one_probe_pass clears
@@ -830,6 +845,10 @@ class MooncakeKVManagerMethods:
                         self.transfer_infos[room] = {}
 
                     transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
+                    transfer_info.stream_dsa_index_k = self._can_stream_dsa_for_req(
+                        transfer_info,
+                        self.decode_kv_args_table.get(mooncake_session_id),
+                    )
                     self.transfer_infos[room][mooncake_session_id] = transfer_info
                     # NOTE: after bootstrapping we can mark the req as waiting for input
                     if len(self.transfer_infos[room]) == required_dst_info_num:
@@ -1053,12 +1072,47 @@ class MooncakeKVSenderMethods:
             req_has_disagg_prefill_dp_rank,
         )
         self.init_time = time.time()
+        self.stream_dsa_index_k = False
         self._source_event = None
         self._pd_hidden_chunk_meta = None
         self._init_trace_ctx()
 
+    def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
+        super(N.MooncakeKVSender, self).init(num_kv_indices, aux_index)
+        peers = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
+        self.stream_dsa_index_k = any(
+            peer.stream_dsa_index_k for peer in peers.values()
+        )
+
     def set_source_event(self, source_event) -> None:
         self._source_event = source_event
+
+    def can_omit_final_dsa_state(self, start: int, end: int, input_len: int) -> bool:
+        page_size = self.kv_mgr.kv_args.page_size
+        if (
+            not self.stream_dsa_index_k
+            or start % page_size
+            or self.curr_idx != start // page_size
+            or end != input_len
+            or self.num_kv_indices != (end + page_size - 1) // page_size
+        ):
+            return False
+
+        peers = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
+        if not peers or any(peer.is_dummy for peer in peers.values()):
+            return False
+        consumers = []
+        for session, peer in peers.items():
+            registered = self.kv_mgr.decode_kv_args_table.get(session)
+            if registered is None or registered.registration_error is not None:
+                return False
+            dst_types = registered.dst_state_types or self.kv_mgr.kv_args.state_types
+            if StateType.DSA in dst_types:
+                consumers.append(peer)
+        return bool(consumers) and all(
+            peer.stream_dsa_index_k and len(peer.dst_kv_indices) == self.num_kv_indices
+            for peer in consumers
+        )
 
     def set_pd_hidden_chunk_meta(
         self,
@@ -1157,6 +1211,13 @@ class MooncakeKVSenderMethods:
                 wait_event=wait_event,
             )
         self._record_transfer_indices(kv_indices, state_indices)
+        if is_last_chunk and self.stream_dsa_index_k and state_indices:
+            self._transfer_num_state_indices += self.num_kv_indices * sum(
+                state_type == StateType.DSA and indices is None
+                for state_type, indices in zip(
+                    self.kv_mgr.kv_args.state_types, state_indices, strict=True
+                )
+            )
 
     def is_transfer_drained(self):
         return self.kv_mgr.source_transfers_drained(self.bootstrap_room)
@@ -1453,10 +1514,18 @@ def register_hooks():
         HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVSender.__init__", MooncakeKVSenderMethods.__dict__['__init__'], HookType.REPLACE)
     else:
         setattr(N.MooncakeKVSender, '__init__', MooncakeKVSenderMethods.__dict__['__init__'])
+    if hasattr(N.MooncakeKVSender, 'init'):
+        HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVSender.init", MooncakeKVSenderMethods.__dict__['init'], HookType.REPLACE)
+    else:
+        setattr(N.MooncakeKVSender, 'init', MooncakeKVSenderMethods.__dict__['init'])
     if hasattr(N.MooncakeKVSender, 'set_source_event'):
         HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVSender.set_source_event", MooncakeKVSenderMethods.__dict__['set_source_event'], HookType.REPLACE)
     else:
         setattr(N.MooncakeKVSender, 'set_source_event', MooncakeKVSenderMethods.__dict__['set_source_event'])
+    if hasattr(N.MooncakeKVSender, 'can_omit_final_dsa_state'):
+        HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVSender.can_omit_final_dsa_state", MooncakeKVSenderMethods.__dict__['can_omit_final_dsa_state'], HookType.REPLACE)
+    else:
+        setattr(N.MooncakeKVSender, 'can_omit_final_dsa_state', MooncakeKVSenderMethods.__dict__['can_omit_final_dsa_state'])
     if hasattr(N.MooncakeKVSender, 'set_pd_hidden_chunk_meta'):
         HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVSender.set_pd_hidden_chunk_meta", MooncakeKVSenderMethods.__dict__['set_pd_hidden_chunk_meta'], HookType.REPLACE)
     else:

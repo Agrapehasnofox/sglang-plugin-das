@@ -436,6 +436,7 @@ class Req(N.Req):
         # This is because kv is not ready in `process_prefill_chunk`.
         # We use `tmp_end_idx` to store the end index of the kv cache to send.
         self.tmp_end_idx: int = -1
+        self.kv_write_done_event: N.Optional[N.torch.cuda.Event] = None
         # Decode-side cached-prefix length; base of the staging chunk grid
         # (start_send_idx starts here but advances with every send).
         # None until bootstrap pops it off the sender: the prefill bootstrap

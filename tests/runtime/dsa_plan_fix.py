@@ -38,12 +38,12 @@ class DsaPlanTests(unittest.TestCase):
         batch=Batch();batch.forward_mode=S(is_extend_without_speculative=lambda:True)
         batch.can_run_tbo=False;batch.tbo_parent_token_range=None
         batch.extend_prefix_lens_cpu=[64];batch.out_cache_loc=torch.tensor([64,65]);batch.req_pool_indices=torch.tensor([1]);batch.dsa_layer_split_main_kv_page_plan=None
-        with patch.object(U.U,'get_token_to_kv_pool',return_value=self.pool),patch.object(U,'dsa_use_prefill_cp',return_value=True),patch.object(F,'get_req_to_token_pool',return_value=reqs):
+        with patch.object(U.U,'get_token_to_kv_pool',return_value=self.pool),patch.object(U.U,'process_model_config',return_value=S(hf_config=S(architectures=['GlmMoeDsaForCausalLM']))),patch.object(U,'dsa_use_prefill_cp',return_value=True),patch.object(F,'get_req_to_token_pool',return_value=reqs):
             U.U.maybe_configure_main_kv_page_plan(batch)
             plan=batch.dsa_layer_split_main_kv_page_plan
             self.assertIsInstance(plan,P.MainKVPagePlan)
             self.assertEqual(plan.history_page_ids.tolist(),[2])
-            self.assertEqual(plan.all_page_ids.tolist(),[1,2])
+            self.assertEqual(plan.all_page_ids.tolist(),[2,1])
             self.assertEqual(self.pool.translate_main_kv_loc_to_compact(torch.tensor([128,129,64,65,-1])).tolist(),[64,65,128,129,-1])
             values=torch.arange(192*4,dtype=torch.float32).view(192,1,4).to(torch.bfloat16)
             self.pool.kv_buffer[0].copy_(values)

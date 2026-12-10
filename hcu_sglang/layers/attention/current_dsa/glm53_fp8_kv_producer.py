@@ -160,7 +160,13 @@ def use_fused_kv_producer(attn, batch, positions, latent):
             or stored.data_ptr() % 16
         ):
             return False
-    _vendor_function()
+    if envs.SGLANG_HCU_GLM53_FP8_KV_ROPE_STORE.get():
+        _vendor_function()
+    else:
+        try:
+            _vendor_function()
+        except (ImportError, RuntimeError):
+            return False
     return True
 
 
@@ -204,9 +210,28 @@ def fuse_kv_rope_store(attn, batch, positions, query_nope, query_rope, latent):
     with torch.profiler.record_function("glm_prefill_packed_kv_cp_gather_store"):
         pool = get_token_to_kv_pool()
         strategy = get_cp_strategy()
+        direct_store = (
+            envs.SGLANG_GLM_OPT_PREFILL.get()
+            or envs.SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE.get()
+        )
         if type(pool) is LayerSplitDSATokenToKVPool:
-            full_kv = strategy.gather_kv_cache(packed_kv, batch)
-            pool.set_packed_mla_kv_buffer(attn.attn_mqa, batch.out_cache_loc, full_kv)
+            if (
+                direct_store
+                and hasattr(strategy, "gather_packed_kv_rank_major")
+                and _supported_metadata(strategy, batch, latent, True)
+            ):
+                rank_major_kv = strategy.gather_packed_kv_rank_major(packed_kv, batch)
+                pool.set_packed_mla_kv_buffer(
+                    attn.attn_mqa,
+                    batch.out_cache_loc,
+                    rank_major_kv,
+                    cp_size=strategy.cp_size,
+                )
+            else:
+                full_kv = strategy.gather_kv_cache(packed_kv, batch)
+                pool.set_packed_mla_kv_buffer(
+                    attn.attn_mqa, batch.out_cache_loc, full_kv
+                )
         else:
             cache = pool.get_key_buffer(attn.attn_mqa.layer_id)
             gather_packed_kv_cache_and_store(

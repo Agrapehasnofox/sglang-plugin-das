@@ -262,6 +262,16 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         self.tritonsingleton = W8a8GetCacheJSON()
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))
 
+    def supports_lightop_int8_input_quant(self, layer: torch.nn.Module) -> bool:
+        return (
+            isinstance(layer, LinearBase)
+            and layer.quant_method is self
+            and getattr(layer, "input_scale", None) is None
+            and getattr(getattr(layer, "weight", None), "dtype", None) == torch.int8
+            and getattr(getattr(layer, "weight_scale", None), "dtype", None)
+            == torch.float32
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         n = layer.weight.shape[0]
         k = layer.weight.shape[1]
@@ -331,14 +341,16 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype],
         bias: Optional[torch.Tensor] = None,
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ):
 
         # Explicit q/scale must not depend on an unrelated global RMS switch.
-        if input_quant_args is not None:
+        if isinstance(x, tuple) and len(x) == 3:
+            x_q, x_scale, _out_dtype = x
+        elif input_quant_args is not None:
             x_q, x_scale = input_quant_args
             if (x_q.dtype, x_scale.dtype) != (torch.int8, torch.float32):
                 raise ValueError("Expected INT8 input and FP32 per-token scale")
@@ -346,10 +358,13 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 raise ValueError("Invalid prequantized INT8 input/scale shape")
             if x_q.device != x.device or x_scale.device != x.device:
                 raise ValueError("Prequantized input/scale must share the input device")
+            _out_dtype = x.dtype
         elif _use_fused_silu_mul_quant and silu_quant_args is not None:
             x_q, x_scale = silu_quant_args
+            _out_dtype = x.dtype
         else:
             x_q, x_scale = per_token_quant_int8(x)
+            _out_dtype = x.dtype
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -396,7 +411,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -407,7 +422,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -416,7 +431,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=None,
             )
         else:
@@ -425,7 +440,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
 

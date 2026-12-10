@@ -8,6 +8,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     KVPoll,
     MooncakeRequestStage,
     NetworkAddress,
+    envs,
     logger,
     mooncake_trace_slice,
     trace_set_thread_info,
@@ -563,51 +564,82 @@ def transfer_worker(
                         )
                         break
 
-                    if kv_chunk.is_last_chunk:
-                        if kv_chunk.state_indices and not skip_state:
-                            state_rc = self.maybe_send_extra(
-                                req,
-                                self._without_pd_hidden_state(
-                                    kv_chunk.state_indices
-                                ),
-                                executor,
-                                target_rank_registration_info,
-                            )
-                            # Before the Failed check: an ABORT during the
-                            # send also marks the room Failed.
-                            if state_rc != 0:
-                                self._poison_unsettled_send(kv_chunk.room)
-                            if (
-                                self.request_status.get(
-                                    kv_chunk.room, KVPoll.Failed
-                                )
-                                == KVPoll.Failed
-                            ):
-                                break
-                            if state_rc != 0:
-                                with self.session_lock:
-                                    self.session_failures[
-                                        req.mooncake_session_id
-                                    ] += 1
-                                    self.failed_sessions.add(
-                                        req.mooncake_session_id
-                                    )
-                                self.conclude_failure(
-                                    bootstrap_room=kv_chunk.room,
-                                    failure_reason=(
-                                        "Failed to send state components of "
-                                        f"{kv_chunk.room} to "
-                                        f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
-                                    ),
-                                )
-                                break
-
-                        # Only the last chunk we need to send the aux data
-                        ret = self.send_aux(
+                    stream_dsa = req.stream_dsa_index_k
+                    final_state_indices = (
+                        kv_chunk.state_indices if kv_chunk.is_last_chunk else None
+                    )
+                    if not skip_state and (
+                        final_state_indices
+                        or (stream_dsa and len(kv_chunk.prefill_kv_indices) > 0)
+                    ):
+                        state_rc = self.maybe_send_extra(
                             req,
-                            kv_chunk.prefill_aux_index,
-                            target_rank_registration_info.dst_aux_ptrs,
+                            self._without_pd_hidden_state(
+                                final_state_indices
+                            ),
+                            executor,
+                            target_rank_registration_info,
+                            dsa_chunk=kv_chunk if stream_dsa else None,
                         )
+                        if state_rc != 0:
+                            self._poison_unsettled_send(kv_chunk.room)
+                        if (
+                            self.request_status.get(
+                                kv_chunk.room, KVPoll.Failed
+                            )
+                            == KVPoll.Failed
+                        ):
+                            break
+                        if state_rc != 0:
+                            with self.session_lock:
+                                self.session_failures[
+                                    req.mooncake_session_id
+                                ] += 1
+                                self.failed_sessions.add(
+                                    req.mooncake_session_id
+                                )
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=(
+                                    "Failed to send state components of "
+                                    f"{kv_chunk.room} to "
+                                    f"{NetworkAddress(req.endpoint, req.dst_port).to_host_port_str()}"
+                                ),
+                            )
+                            break
+
+                    if kv_chunk.is_last_chunk:
+                        # Only the last chunk we need to send the aux data
+                        cp0_only = (
+                            envs.SGLANG_DISAGG_CP0_ONLY_AUX.get()
+                            and self.enable_all_cp_ranks_for_transfer
+                            and self.attn_cp_size > 1
+                            and self.attn_tp_size == 1
+                            and self.pp_size == 1
+                            and self.attn_dp_size == 1
+                            and self.system_dp_size == 1
+                            and target_rank_registration_info.dst_dcp_size == 1
+                        )
+                        ret = 0
+                        if not cp0_only or self.attn_cp_rank == 0:
+                            ret = self.send_aux(
+                                req,
+                                kv_chunk.prefill_aux_index,
+                                target_rank_registration_info.dst_aux_ptrs,
+                            )
+                        if cp0_only:
+                            from sglang.srt.model_executor.step_span_utils import (
+                                detailed_annotations_enabled,
+                            )
+
+                            if detailed_annotations_enabled():
+                                logger.info(
+                                    "step4_cp0_aux room=%s cp_rank=%s sent=%s ret=%s",
+                                    kv_chunk.room,
+                                    self.attn_cp_rank,
+                                    self.attn_cp_rank == 0,
+                                    ret,
+                                )
                         if ret != 0:
                             # The aux write targets decode's metadata
                             # slot, which the deferred release also frees.

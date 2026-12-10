@@ -112,6 +112,7 @@ from sglang.srt.layers.moe import (
     get_moe_runner_backend,
     is_moe_input_scattered_across_dp_ranks,
 )
+from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
 from hcu_sglang.layers.moe.ep_balance import make_ep_balanced_expert_ids
 from sglang.srt.layers.moe.utils import get_deepep_mode, has_per_rank_fused_shared_slots
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -262,8 +263,19 @@ if _is_musa:
         raise ImportError("mate is required for the biased grouped topk.")
 
     from sglang.srt.hardware_backend.musa.kernels.topk import topk_sigmoid, topk_softmax
+_lightop_gate_supports_int64 = False
+_lightop_gate_supports_non_padded = False
 if _use_lightop:
     from lightop import moe as op
+
+    try:
+        _lightop_gate_params = inspect.signature(op.moe_fused_gate).parameters
+        _lightop_gate_supports_int64 = "output_indices_int64" in _lightop_gate_params
+        _lightop_gate_supports_non_padded = (
+            "num_token_non_padded" in _lightop_gate_params
+        )
+    except (AttributeError, TypeError, ValueError):
+        pass
 
 _use_lightop_sqrtsoftplus_gate = (
     _use_lightop and _is_hcu and hasattr(op, "moe_fused_gate_sqrtsoftplus")
@@ -283,9 +295,16 @@ def moe_fused_gate_hcu(
     num_fused_shared_experts: int,
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = False,
+    output_indices_int64: bool = False,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from lightop import moe as lightop_moe
 
+    extra_options = {}
+    if output_indices_int64:
+        extra_options["output_indices_int64"] = True
+    if num_token_non_padded is not None:
+        extra_options["num_token_non_padded"] = num_token_non_padded
     topk_weights, topk_ids = lightop_moe.moe_fused_gate(
         gating_output,
         correction_bias,
@@ -295,6 +314,7 @@ def moe_fused_gate_hcu(
         num_fused_shared_experts,
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
+        **extra_options,
     )
     return topk_weights, topk_ids
 
@@ -308,15 +328,18 @@ def moe_fused_gate_fake(
     num_fused_shared_experts: int,
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = False,
+    output_indices_int64: bool = False,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty(
-        (gating_output.size(0), topk),
-        dtype=torch.float32,
-        device=gating_output.device,
-    ), torch.empty(
-        (gating_output.size(0), topk),
-        dtype=torch.int32,
-        device=gating_output.device,
+    del num_token_non_padded
+    shape = (gating_output.size(0), topk)
+    return (
+        torch.empty(shape, dtype=torch.float32, device=gating_output.device),
+        torch.empty(
+            shape,
+            dtype=torch.int64 if output_indices_int64 else torch.int32,
+            device=gating_output.device,
+        ),
     )
 
 
@@ -2254,11 +2277,12 @@ def biased_grouped_topk_impl(
     scores = gating_output.sigmoid()
     num_token = scores.shape[0]
     num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.view(
+    experts_per_group = num_experts // num_expert_group
+    scores_for_choice = scores.view(num_token, num_experts) + correction_bias.view(
         -1, num_experts
     )
     group_scores = (
-        scores_for_choice.view(num_token, num_expert_group, -1)
+        scores_for_choice.view(num_token, num_expert_group, experts_per_group)
         .topk(2, dim=-1)[0]
         .sum(dim=-1)
     )  # [n, n_group]
@@ -2269,8 +2293,8 @@ def biased_grouped_topk_impl(
     group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
     score_mask = (
         group_mask.unsqueeze(-1)
-        .expand(num_token, num_expert_group, scores.shape[-1] // num_expert_group)
-        .reshape(num_token, -1)
+        .expand(num_token, num_expert_group, experts_per_group)
+        .reshape(num_token, num_experts)
     )  # [n, e]
     tmp_scores = scores_for_choice.masked_fill(
         ~score_mask.bool(), float("-inf")
@@ -2306,8 +2330,8 @@ def biased_grouped_topk_impl(
             else topk_weights[:, :-1].sum(dim=-1, keepdim=True, dtype=torch.float32)
         )
         topk_weights = topk_weights / (topk_weights_sum + _RENORMALIZE_SUM_EPSILON)
-        if apply_routed_scaling_factor_on_output:
-            topk_weights *= routed_scaling_factor
+    if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
+        topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
@@ -2515,6 +2539,154 @@ def _biased_grouped_topk_postprocess(
     )
 
 
+def _can_use_lightop_biased_grouped_gate(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    num_expert_group: Optional[int],
+    topk_group: Optional[int],
+    num_fused_shared_experts: int,
+    routed_scaling_factor: Optional[float],
+) -> tuple[bool, bool]:
+    if not (
+        (_use_lightop or envs.SGLANG_LIGHTOP_TOPK.get())
+        and renormalize
+        and routed_scaling_factor is not None
+        and math.isfinite(routed_scaling_factor)
+        and gating_output.dim() == 2
+        and correction_bias.dim() == 1
+        and gating_output.is_cuda
+        and correction_bias.is_cuda
+        and gating_output.device == correction_bias.device
+        and gating_output.is_contiguous()
+        and correction_bias.is_contiguous()
+    ):
+        return False, False
+
+    num_experts = gating_output.size(1)
+    if not (
+        correction_bias.numel() == num_experts
+        and num_expert_group is not None
+        and topk_group is not None
+        and 0 < topk_group <= num_expert_group <= num_experts
+        and num_experts % num_expert_group == 0
+        and 0 <= num_fused_shared_experts < topk
+        and topk - num_fused_shared_experts
+        <= (num_experts // num_expert_group) * topk_group
+    ):
+        return False, False
+
+    supported_group1 = (
+        num_expert_group == 1
+        and topk_group == 1
+        and num_experts in (128, 160, 192, 256, 288, 384, 512)
+        and topk in (7, 8, 14, 22)
+    )
+    supported_254 = (
+        num_experts == 254
+        and num_expert_group == 2
+        and topk in (7, 14)
+        and num_fused_shared_experts == 2
+    )
+    supported_896 = (
+        num_experts == 896
+        and num_expert_group == 1
+        and topk_group == 1
+        and topk == 16
+        and num_fused_shared_experts == 0
+    )
+    supported_grouped = topk <= num_expert_group * 4 and (
+        (num_experts == 128 and num_expert_group == 4)
+        or (num_experts == 256 and num_expert_group == 8)
+        or (
+            num_experts == 384
+            and num_expert_group in (4, 8, 16)
+            and topk >= 2
+            and num_fused_shared_experts == 0
+        )
+    )
+    if not (supported_group1 or supported_254 or supported_896 or supported_grouped):
+        return False, False
+
+    input_dtype = gating_output.dtype
+    bias_dtype = correction_bias.dtype
+    supported_types = (
+        (
+            input_dtype == torch.bfloat16
+            and bias_dtype in (torch.bfloat16, torch.float32)
+        )
+        or (input_dtype == torch.float16 and bias_dtype == torch.float16)
+        or (
+            input_dtype == torch.float32
+            and (
+                bias_dtype == torch.float32
+                or (
+                    not supported_grouped
+                    and bias_dtype in (torch.bfloat16, torch.float16)
+                )
+            )
+        )
+    )
+    return supported_types, supported_group1 and supported_types
+
+
+def _should_skip_deepep_padded_tokens(moe_a2a_backend=None) -> bool:
+    moe_a2a_backend = (
+        get_moe_a2a_backend() if moe_a2a_backend is None else moe_a2a_backend
+    )
+    return (
+        _is_hcu
+        and not _is_mori_das_backend(moe_a2a_backend)
+        and moe_a2a_backend.is_deepep()
+        and (
+            get_moe_runner_backend().is_deep_gemm()
+            or _use_deepgemm_moe
+            or (not _use_aiter and not will_use_aiter_moe())
+        )
+    )
+
+
+def _is_valid_lightop_non_padded_tensor(
+    num_token_non_padded: Optional[torch.Tensor],
+    device: torch.device,
+) -> bool:
+    return (
+        num_token_non_padded is not None
+        and num_token_non_padded.is_cuda
+        and num_token_non_padded.device == device
+        and num_token_non_padded.is_contiguous()
+        and num_token_non_padded.dtype in (torch.int32, torch.int64)
+        and num_token_non_padded.numel() == 1
+    )
+
+
+def _can_fold_lightop_deepep_padding(
+    *,
+    num_fused_shared_experts: int,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo],
+    num_token_non_padded: Optional[torch.Tensor],
+    device: torch.device,
+) -> bool:
+    return (
+        _is_hcu
+        and _lightop_gate_supports_int64
+        and _lightop_gate_supports_non_padded
+        and num_fused_shared_experts == 0
+        and (
+            expert_location_dispatch_info is None
+            or not is_expert_remapping_enabled()
+        )
+        and _should_skip_deepep_padded_tokens()
+        and not globals().get("_use_deepep_hip_pad_mask", False)
+        and get_global_experts_capturer() is None
+        and (
+            num_token_non_padded is None
+            or _is_valid_lightop_non_padded_tensor(num_token_non_padded, device)
+        )
+    )
+
+
 def biased_grouped_topk_gpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -2718,9 +2890,40 @@ def biased_grouped_topk_gpu(
             True,
             apply_routed_scaling_factor_on_output,
         )
-    elif _use_lightop or (
-        envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias
-    ):
+    elif (
+        lightop_support := _can_use_lightop_biased_grouped_gate(
+            gating_output,
+            correction_bias,
+            topk,
+            renormalize,
+            num_expert_group,
+            topk_group,
+            num_fused_shared_experts,
+            routed_scaling_factor,
+        )
+    )[0]:
+        _, supported_group1 = lightop_support
+        fold_deepep_padding = supported_group1 and _can_fold_lightop_deepep_padding(
+            num_fused_shared_experts=num_fused_shared_experts,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            num_token_non_padded=num_token_non_padded,
+            device=gating_output.device,
+        )
+        output_indices_int64 = fold_deepep_padding or (
+            _is_hcu
+            and _lightop_gate_supports_int64
+            and num_fused_shared_experts == 0
+            and supported_group1
+            and expert_location_dispatch_info is None
+            and (num_token_non_padded is None or not _use_lightop_topk_ids_postprocess)
+            and _should_skip_deepep_padded_tokens()
+            and get_global_experts_capturer() is None
+        )
+        gate_non_padded = (
+            num_token_non_padded
+            if fold_deepep_padding and num_token_non_padded is not None
+            else None
+        )
         topk_weights, topk_ids = torch.ops.sglang.hcu_moe_fused_gate(
             gating_output,
             correction_bias,
@@ -2729,7 +2932,9 @@ def biased_grouped_topk_gpu(
             topk,
             num_fused_shared_experts,
             routed_scaling_factor,
-            apply_routed_scaling_factor_on_output,
+            bool(apply_routed_scaling_factor_on_output),
+            output_indices_int64=output_indices_int64,
+            num_token_non_padded=gate_non_padded,
         )
         # LightOp already returns HCU expert IDs in its runtime layout. Applying
         # the generic EPLB remap here a second time breaks MiMo routing.
@@ -3070,6 +3275,7 @@ def _post_process_topk_ids(
     padded_rows_masked: bool = False,
     *,
     shared_experts_already_appended: bool = False,
+    gate_folded_deepep_padding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_fused_shared_experts = topk_config.num_fused_shared_experts
     use_per_rank_shared_slots = has_per_rank_fused_shared_slots(
@@ -3121,14 +3327,14 @@ def _post_process_topk_ids(
         _is_hcu and _is_mori_das_backend(moe_a2a_backend) and use_deep_gemm_moe
     )
     hcu_deepep_deepgemm = (
-        _is_hcu
-        and not skip_mori_das_padded_tokens
-        and moe_a2a_backend.is_deepep()
-        and use_deep_gemm_moe
+        not skip_mori_das_padded_tokens
+        and _should_skip_deepep_padded_tokens(moe_a2a_backend)
+    )
+    skip_deepep_padded_tokens = hcu_deepep_deepgemm and not globals().get(
+        "_use_deepep_hip_pad_mask", False
     )
     skip_negative_id_padding = (
-        (hcu_deepep_deepgemm and not globals().get("_use_deepep_hip_pad_mask", False))
-        or skip_mori_das_padded_tokens
+        skip_deepep_padded_tokens or skip_mori_das_padded_tokens
     )
     hip_negative_padding_postprocessed = False
     hip_fused_remap_and_pad = False
@@ -3258,7 +3464,9 @@ def _post_process_topk_ids(
             if lp_has_shared_cols:
                 recorder_topk_ids = dispatched_ids
             remap_info = None
-        if skip_negative_id_padding and not use_per_rank_shared_slots:
+        if gate_folded_deepep_padding and skip_deepep_padded_tokens:
+            hip_negative_padding_postprocessed = True
+        elif skip_negative_id_padding and not use_per_rank_shared_slots:
             # DeepEP and MoriDAS disable shared-expert fusion by default. On
             # that main HCU path no later operation can introduce another route,
             # so remap, padding mask, and dtype conversion share one compiled
@@ -3865,6 +4073,21 @@ def select_experts(
         # The override rewrote every row, including the router-masked ones.
         padded_rows_masked = False
 
+    gate_folded_deepep_padding = (
+        dynamic_expert_bias is None
+        and use_grouped_topk
+        and correction_bias is not None
+        and biased_grouped_topk is biased_grouped_topk_gpu
+        and not routing_overridden
+        and topk_ids.dtype == torch.int64
+        and _can_fold_lightop_deepep_padding(
+            num_fused_shared_experts=num_fused_shared_experts,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+            num_token_non_padded=num_token_non_padded,
+            device=router_logits.device,
+        )
+    )
+
     topk_ids, topk_weights, recorder_topk_ids = _post_process_topk_ids(
         topk_ids=topk_ids,
         topk_weights=topk_weights,
@@ -3874,6 +4097,7 @@ def select_experts(
         layer_id=layer_id,
         expert_location_dispatch_info=expert_location_dispatch_info,
         padded_rows_masked=padded_rows_masked,
+        gate_folded_deepep_padding=gate_folded_deepep_padding,
     )
     # if num_fused_shared_experts > 0 and _use_aiter:
     #     M, N = router_logits.shape

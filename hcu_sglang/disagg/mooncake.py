@@ -19,6 +19,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous, pack_int_lists
 from sglang.srt.runtime_context import get_memory
+from hcu_sglang.disagg.common_utils import TransferKVChunk
 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import match_transfer_entries
 from .protocol import (StateType, TransferInfo, KVArgsRegisterInfo, pack_string_list,
     pack_state_types, encode_v4_transfer_metadata, resolve_state_component_dst_index)
@@ -399,19 +400,51 @@ def requires_exact_state_index_match(self, st: StateType) -> bool:
     )
 
 
+def can_stream_dsa_for_req(
+    self, req: TransferInfo, peer: Optional[KVArgsRegisterInfo]
+) -> bool:
+    if (
+        not self.stream_dsa_index_k
+        or req.is_dummy
+        or peer is None
+        or peer.dst_dcp_size != 1
+        or req.decode_prefix_len
+        or req.dst_device_kv_indices is not None
+    ):
+        return False
+
+    src_types = self.kv_args.state_types
+    dst_types = peer.dst_state_types or src_types
+    dsa_components = [i for i, st in enumerate(dst_types) if st == StateType.DSA]
+    return len(dsa_components) == src_types.count(StateType.DSA) and all(
+        i < len(req.dst_state_indices)
+        and len(req.dst_state_indices[i]) == len(req.dst_kv_indices)
+        for i in dsa_components
+    )
+
+
 def maybe_send_extra(
     self,
     req: TransferInfo,
-    prefill_state_indices: List,
+    prefill_state_indices: Optional[List],
     executor: concurrent.futures.ThreadPoolExecutor,
     target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
+    *,
+    dsa_chunk: Optional[TransferKVChunk] = None,
 ):
     rc = 0
+    prefill_state_indices = prefill_state_indices or []
     state_types = getattr(self.kv_args, "state_types", [])
     for i, st in enumerate(state_types):
-        indices = (
-            prefill_state_indices[i] if i < len(prefill_state_indices) else None
-        )
+        state_chunk = dsa_chunk if st == StateType.DSA else None
+        if state_chunk is not None:
+            indices = state_chunk.prefill_kv_indices
+            if len(indices) == 0:
+                continue
+        else:
+            indices = (
+                prefill_state_indices[i] if i < len(prefill_state_indices) else None
+            )
         if indices is None:
             continue
         src_data_ptrs = self.kv_args.state_data_ptrs[i]
@@ -482,6 +515,8 @@ def maybe_send_extra(
             if dst_component_index < len(req.dst_state_indices)
             else []
         )
+        if state_chunk is not None:
+            dst_indices = dst_indices[state_chunk.index_slice]
 
         if st == StateType.MAMBA:
             if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(

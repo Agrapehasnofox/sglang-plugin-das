@@ -12,7 +12,12 @@ from hcu_sglang.disagg.hidden_state import (
     get_pd_hidden_capture_layer_ids,
     get_pd_hidden_req_state as pd_hidden_state,
 )
-from hcu_sglang.disagg.utils import DisaggregationMode
+from hcu_sglang.disagg.utils import (
+    DisaggregationMode,
+    all_reduce_cpu_flags,
+    consensus_align_queue_items,
+    poll_and_all_reduce_attn_cp_tp_group,
+)
 from hcu_sglang.utils.detection import is_hcu
 from sglang.srt.managers.schedule_batch import FINISH_ABORT
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
@@ -20,7 +25,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import DynamicGradMode
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.utils import GenerationBatchResult
 
@@ -387,6 +392,64 @@ def _pp_strip_pd_aux_hidden_from_proxy(
             tensors.pop(key, None)
 
 
+def get_rids(
+    self: Scheduler, req_queue: List[Req], is_send: bool, *poll_statuses_group
+):
+    req_queue = consensus_align_queue_items(
+        req_queue,
+        lambda req: req.rid if is_send else req.req.rid,
+        (self.attn_tp_cpu_group, self.attn_cp_cpu_group),
+    )
+    polls = poll_and_all_reduce_attn_cp_tp_group(
+        [req.disagg_kv_sender if is_send else req.kv_receiver for req in req_queue],
+        self.attn_cp_cpu_group,
+        self.attn_tp_cpu_group,
+    )
+    rids: List = []
+    for poll_statuses in poll_statuses_group:
+        rids.append(
+            [
+                req.rid if is_send else req.req.rid
+                for req, poll in zip(req_queue, polls)
+                if poll in poll_statuses
+            ]
+        )
+    return tuple(rids) if len(rids) > 1 else rids[0]
+
+
+def process_prealloc_queue(self: Scheduler, prealloc_rids: Optional[List[str]]):
+    retracted = bool(self.disagg_decode_prealloc_queue.retracted_queue)
+    if self.attn_tp_cpu_group.size() > 1:
+        retracted = all_reduce_cpu_flags(
+            [retracted], (self.attn_tp_cpu_group,), torch.distributed.ReduceOp.MAX
+        )[0]
+    if retracted:
+        return [[], []]
+
+    if prealloc_rids is not None:
+        (
+            good_consensus_prealloc_rids,
+            bad_consensus_prealloc_rids,
+        ) = prealloc_rids
+        good_reqs, failed_reqs = self.disagg_decode_prealloc_queue.pop_preallocated(
+            pp_good_rids=good_consensus_prealloc_rids,
+            pp_bad_rids=bad_consensus_prealloc_rids,
+        )
+        failed_rids = [req.req.rid for req in failed_reqs]
+        self.disagg_decode_prealloc_queue.locally_aborted_rids.difference_update(
+            bad_consensus_prealloc_rids
+        )
+        self.disagg_decode_prealloc_queue.locally_aborted_rids.difference_update(
+            failed_rids
+        )
+        self.disagg_decode_transfer_queue.extend(good_reqs)
+        return [
+            [req.req.rid for req in good_reqs],
+            failed_rids,
+        ]
+    return None
+
+
 def _owns_prefill_pp(scheduler):
     return (
         is_hcu()
@@ -397,6 +460,12 @@ def _owns_prefill_pp(scheduler):
 
 def _dispatch(implementation, original, scheduler, *args, **kwargs):
     if not _owns_prefill_pp(scheduler):
+        return original(scheduler, *args, **kwargs)
+    return implementation(scheduler, *args, **kwargs)
+
+
+def _dispatch_hcu(implementation, original, scheduler, *args, **kwargs):
+    if not is_hcu():
         return original(scheduler, *args, **kwargs)
     return implementation(scheduler, *args, **kwargs)
 
@@ -471,6 +540,15 @@ def register_hooks():
         HookRegistry.register(
             prefix + name,
             partial(_dispatch, globals()[name]),
+            HookType.AROUND,
+        )
+    for name in (
+        "get_rids",
+        "process_prealloc_queue",
+    ):
+        HookRegistry.register(
+            prefix + name,
+            partial(_dispatch_hcu, globals()[name]),
             HookType.AROUND,
         )
     HookRegistry.register(

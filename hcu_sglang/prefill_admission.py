@@ -28,9 +28,177 @@ class _PrefillAdmission:
     max_new_tokens: int
     is_chunked: bool
     replay_len: int
+    tail_absorbed: bool = False
+
+
+def prefill_tail_absorb_token_limit(chunk: int, max_tokens: Optional[int]) -> int:
+    from sglang.srt.environ import envs
+
+    return (
+        min(chunk + envs.SGLANG_PREFILL_TAIL_ABSORB_SLACK.get(), max_tokens or 0)
+        if chunk
+        else 0
+    )
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return -(-a // b)
 
 
 class PrefillAdder(N.PrefillAdder):
+    def __init__(
+        self,
+        page_size: int,
+        tree_cache,
+        token_to_kv_pool_allocator,
+        running_batch: ScheduleBatch,
+        new_token_ratio: float,
+        rem_input_tokens: int,
+        rem_chunk_tokens: Optional[int],
+        num_mixed_decode_tokens: int = 0,
+        priority_scheduling_preemption_threshold: int = 0,
+        max_prefill_bs: int = 0,
+        max_running_requests: Optional[int] = None,
+        prefill_max_requests: Optional[int] = None,
+        prefill_delayer_single_pass=None,
+        dllm_config=None,
+        waiting_queue_len: int = 0,
+        prefill_tile_block_m: int = 64,
+        tail_absorb_limit: Optional[int] = None,
+        min_split_tokens: Optional[int] = None,
+    ):
+        super().__init__(
+            page_size,
+            tree_cache,
+            token_to_kv_pool_allocator,
+            running_batch,
+            new_token_ratio,
+            rem_input_tokens,
+            rem_chunk_tokens,
+            num_mixed_decode_tokens,
+            priority_scheduling_preemption_threshold,
+            max_prefill_bs=max_prefill_bs,
+            max_running_requests=max_running_requests,
+            prefill_max_requests=prefill_max_requests,
+            prefill_delayer_single_pass=prefill_delayer_single_pass,
+            dllm_config=dllm_config,
+            waiting_queue_len=waiting_queue_len,
+            prefill_tile_block_m=prefill_tile_block_m,
+        )
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import (
+            get_disagg,
+            get_memory,
+            get_parallel,
+            get_schedule,
+            process_model_config,
+        )
+
+        if tail_absorb_limit is None:
+            if (
+                not num_mixed_decode_tokens
+                and envs.SGLANG_PREFILL_TAIL_ABSORB_SLACK.get() > 0
+                and get_disagg().disaggregation_mode == "prefill"
+            ):
+                p = get_parallel()
+                if p.pp_size == 1 and p.attn_dp_size == 1:
+                    archs = (
+                        getattr(
+                            getattr(process_model_config(), "hf_config", None),
+                            "architectures",
+                            None,
+                        )
+                        or ()
+                    )
+                    if "GlmMoeDsaForCausalLM" in archs:
+                        tail_absorb_limit = prefill_tail_absorb_token_limit(
+                            rem_chunk_tokens or 0, rem_input_tokens
+                        )
+                    else:
+                        tail_absorb_limit = 0
+                else:
+                    tail_absorb_limit = 0
+            else:
+                tail_absorb_limit = 0
+        else:
+            tail_absorb_limit = 0 if num_mixed_decode_tokens else tail_absorb_limit
+
+        if min_split_tokens is None:
+            raw_min_split = envs.SGLANG_PREFILL_MIN_SPLIT_TOKENS.get()
+            if raw_min_split > 0:
+                sched = get_schedule()
+                mem = get_memory()
+                priority_preemption = bool(
+                    getattr(sched, "enable_priority_scheduling", False)
+                    and not getattr(sched, "disable_priority_preemption", False)
+                )
+                if (
+                    priority_preemption
+                    or mem.enable_hierarchical_cache
+                    or mem.enable_unified_cache_external_linker
+                ):
+                    min_split_tokens = 0
+                else:
+                    min_split_tokens = raw_min_split
+            else:
+                min_split_tokens = 0
+
+        self.tail_absorb_limit = tail_absorb_limit
+        self.min_split_tokens = min_split_tokens
+        self.tail_absorbed = False
+
+    def _can_absorb_tail(self, req: Req, tokens: int, chunk: Optional[int]) -> bool:
+        if (
+            self.tail_absorb_limit <= 0
+            or self.can_run_list
+            or chunk is None
+            or self.is_hybrid_swa
+            or self.is_hybrid_ssm_cache
+            or self._mamba_slot_cost
+            or self.dllm_config is not None
+            or getattr(self.tree_cache, "buffer_pipeline", None) is not None
+            or getattr(self.tree_cache, "storage_prefetch_retries", None) is not None
+            or not 0 < chunk < tokens <= self.tail_absorb_limit
+        ):
+            return False
+        paged = self.ceil_paged_tokens(tokens)
+        slots = self._request_slot_reserve_for_req(req, extend_input_len=tokens)
+        output = min(req.sampling_params.max_new_tokens, N.CLIP_MAX_NEW_TOKENS)
+        available = min(self.cur_rem_tokens, self.rem_total_tokens - output - 1)
+        if (
+            paged > self.rem_input_tokens
+            or paged + self.per_req_token_overhead + slots > available
+        ):
+            return False
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+        from sglang.srt.layers.cp.utils import enable_cp_v2, get_cp_strategy
+        from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
+
+        execution, p = get_exec(), get_parallel()
+        features, moe = execution.features, execution.moe
+        target = moe.moe_a2a_backend
+        backends = {target, get_spec().speculative_moe_a2a_backend or target}
+        if backends - {"none", "deepep", "megamoe"} or (
+            "deepep" in backends and moe.deepep_mode == "low_latency"
+        ):
+            return False
+        if features.enable_return_indexer_topk or features.enable_return_routed_experts:
+            return False
+        padded = _ceil_div(tokens, p.attn_tp_size) * p.attn_tp_size
+        align = get_cp_padding_align_size()
+        cp = (
+            p.attn_cp_size
+            if enable_cp_v2() and get_cp_strategy() and tokens >= align
+            else 1
+        )
+        rank_tokens = _ceil_div(padded, cp * align) * align
+        return rank_tokens * cp <= self.tail_absorb_limit and (
+            "megamoe" not in backends
+            or rank_tokens
+            <= envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        )
     def _check_prefill_budget(
         self,
         req: Req,
@@ -207,6 +375,18 @@ class PrefillAdder(N.PrefillAdder):
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        absorb = (
+            not self.kv_shard_granule
+            and (
+                self.chunked_req_limit is None
+                or cand_extend_input_len <= self.chunked_req_limit
+            )
+            and self._can_absorb_tail(
+                req, cand_extend_input_len, self.rem_chunk_tokens
+            )
+        )
+        if absorb:
+            _rem_tokens = cand_extend_input_len
         _rem_tokens = self.memory_budget.fit_chunk(
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
@@ -236,6 +416,7 @@ class PrefillAdder(N.PrefillAdder):
         )
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
+        self.tail_absorbed = absorb and not truncated
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -255,7 +436,7 @@ class PrefillAdder(N.PrefillAdder):
         # Return if chunked prefill not finished
         return req if truncated else None
 
-    def add_one_req_ignore_eos(self, req: Req):
+    def add_one_req_ignore_eos(self, req: Req, has_chunked_req: bool = False):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         paged_input = (
             self.ceil_paged_tokens(cand_extend_input_len) + self.per_req_token_overhead
@@ -331,6 +512,19 @@ class PrefillAdder(N.PrefillAdder):
         ):
             return N.AddReqResult.OTHER
 
+        absorb = not has_chunked_req and self._can_absorb_tail(
+            req, cand_extend_input_len, self.rem_chunk_tokens
+        )
+        new_rem = (
+            (
+                cand_extend_input_len
+                if self.exact_chunk_fill
+                else self.ceil_paged_tokens(cand_extend_input_len)
+            )
+            if absorb
+            else self.rem_chunk_tokens
+        )
+
         if self.dllm_config is not None:
             if self.rem_dllm_tokens <= 0:
                 return N.AddReqResult.OTHER
@@ -340,10 +534,12 @@ class PrefillAdder(N.PrefillAdder):
             ) is not None:
                 return tile_stop
 
+            if absorb:
+                self.rem_chunk_tokens = new_rem
             self._add_dllm_req(req)
         elif (
-            self.rem_chunk_tokens is None  # chunked prefill is disabled
-            or cand_extend_input_len <= self.rem_chunk_tokens  # it is the last chunk
+            new_rem is None
+            or cand_extend_input_len <= new_rem
         ):
             if (
                 tile_stop := self._check_prefill_tile_budget(cand_extend_input_len)
@@ -356,6 +552,9 @@ class PrefillAdder(N.PrefillAdder):
                 extend_len=cand_extend_input_len,
             ):
                 return N.AddReqResult.OTHER
+            if absorb:
+                self.rem_chunk_tokens = new_rem
+            self.tail_absorbed = absorb
             req.extend_end = len(req.full_untruncated_fill_ids)
             self.can_run_list.append(req)
             self._update_prefill_budget(
@@ -367,11 +566,11 @@ class PrefillAdder(N.PrefillAdder):
                 request_slot_reserve=self._request_slot_reserve_for_req(req),
             )
         else:
-            if self.rem_chunk_tokens <= 0:
-                return N.AddReqResult.OTHER
-
-            # Chunked prefill
             trunc_len = self.rem_chunk_tokens
+            if trunc_len <= 0 or (
+                self.can_run_list and trunc_len < self.min_split_tokens
+            ):
+                return N.AddReqResult.OTHER
 
             if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
                 return tile_stop
@@ -410,11 +609,13 @@ class PrefillAdder(N.PrefillAdder):
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
+        if self.tail_absorbed:
+            return N.AddReqResult.OTHER
         if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
             return N.AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
-            return self.add_one_req_ignore_eos(req)
+            return self.add_one_req_ignore_eos(req, has_chunked_req)
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
@@ -555,6 +756,7 @@ class PrefillAdder(N.PrefillAdder):
                         max_new_tokens,
                         is_chunked,
                         self._replay_len(req, prefix_len),
+                        admission.tail_absorbed,
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -618,6 +820,12 @@ class PrefillAdder(N.PrefillAdder):
         if not can_admit:
             return N.AddReqResult.NO_TOKEN
 
+        tail_absorbed = not has_chunked_req and self._can_absorb_tail(
+            req, extend_len, chunk_tokens_limit
+        )
+        if tail_absorbed:
+            chunk_tokens_limit = chunk_fit_tokens
+
         # Without chunking, allow the first request even above the input cap.
         if (
             self.rem_chunk_tokens is None
@@ -663,7 +871,9 @@ class PrefillAdder(N.PrefillAdder):
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
-            if extend_len <= 0:
+            if extend_len <= 0 or (
+                self.can_run_list and extend_len < self.min_split_tokens
+            ):
                 return N.AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -673,13 +883,25 @@ class PrefillAdder(N.PrefillAdder):
             return verdict
 
         return _PrefillAdmission(
-            prefix_len, extend_len, max_new_tokens, is_chunked, replay_len
+            prefix_len,
+            extend_len,
+            max_new_tokens,
+            is_chunked,
+            replay_len,
+            tail_absorbed,
         )
 
     def _commit_prefill_admission(
         self, req: Req, admission: _PrefillAdmission, mamba_gap_reserve: int
     ) -> None:
         assert req.prefix_len == admission.prefix_len
+        if admission.tail_absorbed:
+            self.rem_chunk_tokens = (
+                admission.extend_len
+                if self.exact_chunk_fill
+                else self.ceil_paged_tokens(admission.extend_len)
+            ) + admission.replay_len
+            self.tail_absorbed = True
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
         self.can_run_list.append(req)
@@ -699,8 +921,72 @@ class PrefillAdder(N.PrefillAdder):
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
 
+def _around_max_prefill_buffer_tokens(original):
+    tokens = original()
+    if not is_hcu():
+        return tokens
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_PREFILL_TAIL_ABSORB_SLACK.get() <= 0:
+        return tokens
+    from sglang.srt.runtime_context import get_disagg, get_schedule
+
+    if get_disagg().disaggregation_mode != "prefill":
+        return tokens
+    schedule = get_schedule()
+    chunked = (
+        schedule.chunked_prefill_size
+        if schedule.chunked_prefill_size and schedule.chunked_prefill_size > 0
+        else 0
+    )
+    return max(
+        tokens,
+        prefill_tail_absorb_token_limit(chunked, schedule.max_prefill_tokens),
+    )
+
+
+def _around_overrides_max_prefill_buffer_tokens(original, server_args):
+    tokens = original(server_args)
+    if not is_hcu():
+        return tokens
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_PREFILL_TAIL_ABSORB_SLACK.get() <= 0:
+        return tokens
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+
+    cfg = resolving_view(server_args)
+    if cfg.disaggregation_mode != "prefill":
+        return tokens
+    chunked = (
+        cfg.chunked_prefill_size
+        if cfg.chunked_prefill_size and cfg.chunked_prefill_size > 0
+        else 0
+    )
+    return max(
+        tokens,
+        prefill_tail_absorb_token_limit(chunked, cfg.max_prefill_tokens),
+    )
+
+
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt import runtime_context
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if not hasattr(runtime_context, "prefill_tail_absorb_token_limit"):
+        runtime_context.prefill_tail_absorb_token_limit = (
+            prefill_tail_absorb_token_limit
+        )
     HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder", PrefillAdder, HookType.REPLACE)
+    HookRegistry.register(
+        "sglang.srt.runtime_context.max_prefill_buffer_tokens",
+        _around_max_prefill_buffer_tokens,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.arg_groups.overrides.max_prefill_buffer_tokens",
+        _around_overrides_max_prefill_buffer_tokens,
+        HookType.AROUND,
+    )

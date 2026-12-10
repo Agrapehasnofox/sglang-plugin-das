@@ -1423,6 +1423,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices_offset = torch.repeat_interleave(
                     cu_seqlens_k[:-1],
                     extend_seq_lens,
+                    output_size=sum(extend_seq_lens_cpu),
                 )
                 if (
                     self._hcu_kpool_sparse_prefill
@@ -2490,6 +2491,29 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention (MLA path)
         kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+
+        prefill_plan = getattr(
+            getattr(forward_batch, "spec_info", None), "prefill_plan", None
+        )
+        if prefill_plan is not None:
+            from dataclasses import replace
+
+            if prefill_plan.num_local_queries == 0:
+                return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+            q = prefill_plan.select_local(q)
+            if q_rope is not None:
+                q_rope = prefill_plan.select_local(q_rope)
+            metadata = replace(
+                metadata,
+                dsa_cache_seqlens_int32=prefill_plan.select_local(
+                    metadata.dsa_cache_seqlens_int32
+                ),
+                topk_indices_offset=(
+                    None
+                    if metadata.topk_indices_offset is None
+                    else prefill_plan.select_local(metadata.topk_indices_offset)
+                ),
+            )
 
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)

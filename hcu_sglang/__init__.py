@@ -263,4 +263,7 @@ def register() -> None:
     numa_utils.register_hooks()
     from hcu_sglang.speculative_vp import dspark as dspark_vp
     dspark_vp.register_hooks()
+    from hcu_sglang import draft_prefill_plan, glm53_prefill_cp
+    draft_prefill_plan.register_hooks()
+    glm53_prefill_cp.register_hooks()
     logger.info("[hcu_sglang] optimization hooks registered")

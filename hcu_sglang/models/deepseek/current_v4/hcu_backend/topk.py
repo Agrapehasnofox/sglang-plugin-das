@@ -16,6 +16,10 @@ def _jit_topk_v1_module():
 
 @cache_once
 def _jit_topk_v2_module():
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Cannot JIT-compile topk_v2 during CUDA/HIP graph capture; warm up before capture."
+        )
     from sglang.kernels.jit.utils.occupancy import NoSchedulableClustersError, get_max_active_clusters
     args = make_cpp_args(is_arch_support_pdl())
     extra_cuda_cflags = []
@@ -30,6 +34,7 @@ def _jit_topk_v2_module():
     wrappers = [('topk_transform_paged', f'{kernel}::transform_paged'), ('topk_transform_ragged', f'{kernel}::transform_ragged'), ('topk_plan', f'{kernel}::plan'), ('topk_transform_kpool', f'{kernel}::transform_kpool'), ('topk_transform_kpool_ragged', f'{kernel}::transform_kpool_ragged')]
     if is_hip_runtime():
         wrappers.append(('topk_transform_packed', f'{kernel}::transform_packed'))
+        wrappers.append(('topk_transform_ragged_hcu', f'{kernel}::transform_ragged_hcu'))
     return around_load_jit(
         load_jit,
         make_name('topk_v2'),
@@ -135,6 +140,38 @@ def topk_transform_ragged_v2(scores: torch.Tensor, seq_lens: torch.Tensor, *, ou
         return
     module = _jit_topk_v2_module()
     module.topk_transform_ragged(scores, seq_lens, row_starts, out_offsets, out_indices)
+
+
+def topk_transform_ragged_hcu(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    out_offsets: torch.Tensor,
+    row_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    num_rows = scores.shape[0]
+    out = scores.new_empty((num_rows, 2048), dtype=torch.int32)
+    if num_rows == 0:
+        return out
+
+    from lightop import fast_topk_transform_ragged_fused
+
+    with torch.cuda.device(scores.device):
+        module = _jit_topk_v2_module()
+        module.topk_transform_ragged_hcu(scores, seq_lens, row_starts, out_offsets, out)
+        spill = out[:, 0].eq(-2)
+        fallback = fast_topk_transform_ragged_fused(
+            scores if scores.is_contiguous() else scores.contiguous(),
+            torch.where(spill, seq_lens, 0),
+            torch.where(spill, out_offsets, 0),
+            2048,
+            row_starts=(
+                torch.zeros_like(seq_lens)
+                if row_starts is None
+                else torch.where(spill, row_starts, 0)
+            ),
+        )
+        return torch.where(spill[:, None], fallback, out)
 
 def topk_transform_paged_v2(scores: torch.Tensor, seq_lens: torch.Tensor, page_tables: Optional[torch.Tensor], out_page_indices: torch.Tensor, page_size: int, metadata: torch.Tensor, out_raw_indices: Optional[torch.Tensor]=None) -> None:
     """Fused top-k + optional page-table transform (DeepSeek-V4 top-k v2 kernel).

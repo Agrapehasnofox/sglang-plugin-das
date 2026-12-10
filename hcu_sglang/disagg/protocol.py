@@ -157,6 +157,7 @@ class TransferInfo:
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
     spec_metadata: Optional[dict] = None
+    stream_dsa_index_k: bool = dataclasses.field(default=False, init=False)
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 

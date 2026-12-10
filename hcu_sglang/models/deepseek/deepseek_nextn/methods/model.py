@@ -23,6 +23,7 @@ import hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils as C
 import hcu_sglang.models.deepseek.current_v4.hcu_backend.compat as H
 import sglang.srt.layers.moe.utils as M
 import sglang.srt.layers.cp.utils as P
+from hcu_sglang.draft_prefill_plan import get_draft_prefill_plan
 from hcu_sglang.models.deepseek.deepseek_nextn.methods.index_share import (
     localize_initial_ifb_seed,
     use_native_draft_topk_seed,
@@ -256,8 +257,12 @@ def forward(
             )
 
             maybe_prefetch_dsa_full_kv(forward_batch, 0)
+        prefill_plan = get_draft_prefill_plan(forward_batch)
+        cp_v2_active = enable_cp_v2() and P.is_cp_active(forward_batch)
         N.residual_batch.start(forward_batch)
         index_topk_share = N.IndexTopKShareState.from_mtp_carry(forward_batch)
+        seed_rows_gathered = False
+        topk_already_gathered = False
         with N.get_global_expert_distribution_recorder().disable_this_region():
             (hidden_states, topk_indices) = self.decoder(
                 positions,
@@ -268,9 +273,19 @@ def forward(
             )
         hidden_states = N.residual_batch.complete_output(hidden_states, forward_batch)
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = N.residual_batch.final_norm(
-                hidden_states, forward_batch, self.shared_head.norm
-            )
+            if prefill_plan is not None:
+                hidden_states = N.residual_batch.final_norm(
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    skip_empty=True,
+                )
+            else:
+                hidden_states = N.residual_batch.final_norm(
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                )
 
             if use_platform_cp:
                 local_num_tokens = hidden_states.shape[0]
@@ -288,9 +303,68 @@ def forward(
                         forward_batch,
                         N.torch.cuda.current_stream(),
                     )
-        index_topk_share.update(topk_indices)
-        index_topk_share.publish()
-        if topk_indices is not None:
+                    topk_already_gathered = True
+            elif (
+                H.is_hcu()
+                and cp_v2_active
+                and prefill_plan is None
+                and index_topk_share.should_publish
+                and topk_indices is not None
+            ):
+                if getattr(index_topk_share, "consumes_only_seed_rows", False):
+                    topk_indices = index_topk_share.gather_cp_seed_rows(topk_indices)
+                    seed_rows_gathered = True
+                else:
+                    topk_indices = P.cp_gather_after_forward(
+                        topk_indices, forward_batch
+                    )
+                topk_already_gathered = True
+        if (
+            prefill_plan is not None
+            and index_topk_share.should_publish
+            and topk_indices is not None
+        ):
+            if prefill_plan.num_queries > 0:
+                from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+                    TopkTransformMethod,
+                )
+                from sglang.srt.model_executor.forward_context import get_attn_backend
+
+                backend = get_attn_backend()
+                if (
+                    getattr(backend, "use_fused_topk", False)
+                    and backend.get_topk_transform_method(forward_batch.forward_mode)
+                    == TopkTransformMethod.RAGGED
+                    and backend.forward_metadata.topk_indices_offset is not None
+                ):
+                    bases = prefill_plan.select_local(
+                        backend.forward_metadata.topk_indices_offset
+                    )
+                    topk_indices = N.torch.where(
+                        topk_indices >= 0, topk_indices - bases[:, None], topk_indices
+                    )
+                    forward_batch.spec_info.dsa_seed_topk_request_relative = True
+                topk_indices = prefill_plan.scatter_requests(
+                    prefill_plan.gather(topk_indices), fill_value=-1
+                )
+                seed_rows_gathered = True
+            else:
+                topk_indices = None
+            topk_already_gathered = True
+        if H.is_hcu() and topk_already_gathered:
+            index_topk_share.update(topk_indices, already_gathered=True)
+        else:
+            index_topk_share.update(topk_indices)
+        if H.is_hcu() and seed_rows_gathered:
+            index_topk_share.publish(seed_rows_gathered=True)
+        else:
+            index_topk_share.publish()
+        if (
+            topk_indices is not None
+            and not getattr(
+                forward_batch.spec_info, "dsa_seed_topk_request_relative", False
+            )
+        ):
             localize_initial_ifb_seed(
                 forward_batch, legacy_seed=self.hcu_native_draft_topk_seed
             )

@@ -55,6 +55,8 @@ from sglang.srt.mem_cache.memory_pool import (
     unwrap_write_loc,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.nvtx_utils import profile_method
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
@@ -73,16 +75,16 @@ class MainKVPagePlan:
 
     history_page_ids: torch.Tensor
     all_page_ids: torch.Tensor
+    compact_order: bool = False
+    num_pool_pages: Optional[int] = None
 
 
-def _build_unique_physical_pages(
+def _build_physical_pages(
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
     sequence_lens: Sequence[int],
     page_size: int,
 ) -> torch.Tensor:
-    """Collect one physical page ID per logical page and remove duplicates."""
-
     if page_size <= 0:
         raise ValueError(f"page_size must be positive, got {page_size}")
     if req_to_token.ndim != 2:
@@ -121,7 +123,9 @@ def _build_unique_physical_pages(
         )
 
     device = req_to_token.device
-    page_counts_tensor = torch.tensor(page_counts, dtype=torch.long, device=device)
+    page_counts_tensor = torch.tensor(
+        page_counts, dtype=torch.long, pin_memory=is_pin_memory_available(device)
+    ).to(device, non_blocking=True)
     request_rows = torch.repeat_interleave(
         req_pool_indices[:batch_size].to(device=device, dtype=torch.long),
         page_counts_tensor,
@@ -138,11 +142,78 @@ def _build_unique_physical_pages(
         - repeated_page_starts
     )
     physical_page_starts = req_to_token[request_rows, logical_pages * page_size]
-    physical_pages = torch.div(
-        physical_page_starts, page_size, rounding_mode="floor"
-    ).to(torch.long)
-    # Physical page 0 is the pool's padded/dummy page, never request history.
-    return torch.unique(physical_pages[physical_pages > 0], sorted=True).contiguous()
+    return torch.div(physical_page_starts, page_size, rounding_mode="floor").to(
+        torch.long
+    )
+
+
+@profile_method("layersplit_dedup_main_kv_pages")
+def _compact_main_kv_pages(
+    history_pages: torch.Tensor,
+    current_pages: torch.Tensor,
+    num_pool_pages: int,
+    *,
+    reject_nonpositive: bool = False,
+) -> MainKVPagePlan:
+    device = history_pages.device
+    pages = torch.cat((history_pages, current_pages))
+    if pages.numel() == 0:
+        return MainKVPagePlan(
+            pages, pages, compact_order=True, num_pool_pages=num_pool_pages
+        )
+
+    out_of_bounds = pages >= num_pool_pages
+    valid = (pages > 0) & ~out_of_bounds
+    keys = torch.where(valid, pages, 0) * 2
+    keys[history_pages.numel() :].add_(1)
+    sorted_keys = keys.sort().values
+    sorted_pages = sorted_keys // 2
+    first = sorted_pages > 0
+    first[1:] &= sorted_pages[1:] != sorted_pages[:-1]
+    history = first & (sorted_keys % 2 == 0)
+    current_only = first & ~history
+    history_slots = history.cumsum(0, dtype=torch.int64)
+    current_slots = current_only.cumsum(0, dtype=torch.int64)
+    num_history = history_slots[-1]
+    num_all = num_history + current_slots[-1]
+    if reject_nonpositive:
+        out_of_bounds = ~valid
+
+    count = pages.numel()
+    discard_slots = torch.arange(count, 2 * count, device=device)
+    slots = torch.where(
+        history,
+        history_slots - 1,
+        torch.where(current_only, num_history + current_slots - 1, discard_slots),
+    )
+    compact = torch.empty(2 * count, dtype=torch.long, device=device)
+    compact.scatter_(0, slots, sorted_pages)
+    metadata = torch.stack((num_history, num_all, out_of_bounds.any().long()))
+    if is_pin_memory_available(device):
+        host_metadata = torch.empty(3, dtype=torch.int64, pin_memory=True)
+        host_metadata.copy_(metadata, non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(device))
+        ready.synchronize()
+    else:
+        host_metadata = metadata.cpu()
+    history_count, total_count, has_oob = host_metadata.tolist()
+    if has_oob:
+        raise RuntimeError(
+            "LayerSplit compact Main-KV page plan contains an out-of-range "
+            f"entry, valid_range=[1, {num_pool_pages})"
+        )
+    if total_count > num_pool_pages - 1:
+        raise RuntimeError(
+            "LayerSplit compact Main-KV layout exceeds the remote buffer: "
+            f"pages={total_count}, capacity_pages={num_pool_pages - 1}"
+        )
+    return MainKVPagePlan(
+        compact[:history_count],
+        compact[:total_count],
+        compact_order=True,
+        num_pool_pages=num_pool_pages,
+    )
 
 
 def build_main_kv_page_plan(
@@ -151,29 +222,24 @@ def build_main_kv_page_plan(
     prefix_lens: Sequence[int],
     current_locs: torch.Tensor,
     page_size: int,
+    num_pool_pages: Optional[int] = None,
 ) -> MainKVPagePlan:
     """Build the deterministic, CP-global compact layout for one batch."""
 
-    history_page_ids = _build_unique_physical_pages(
+    history_page_ids = _build_physical_pages(
         req_to_token,
         req_pool_indices,
         prefix_lens,
         page_size,
     )
-    current_locs = current_locs.reshape(-1)
-    valid_current_locs = current_locs[current_locs >= 0]
-    current_page_ids = torch.unique(
-        torch.div(valid_current_locs, page_size, rounding_mode="floor").to(torch.long),
-        sorted=True,
-    )
-    current_page_ids = current_page_ids[current_page_ids > 0]
-    all_page_ids = torch.unique(
-        torch.cat((history_page_ids, current_page_ids)), sorted=True
-    ).contiguous()
-    return MainKVPagePlan(
-        history_page_ids=history_page_ids,
-        all_page_ids=all_page_ids,
-    )
+    current_page_ids = torch.div(
+        current_locs.reshape(-1), page_size, rounding_mode="floor"
+    ).to(torch.long)
+    if num_pool_pages is None:
+        max_history = int(history_page_ids.max().item()) if history_page_ids.numel() else 0
+        max_current = int(current_page_ids.max().item()) if current_page_ids.numel() else 0
+        num_pool_pages = max(max_history, max_current, 0) + 2
+    return _compact_main_kv_pages(history_page_ids, current_page_ids, num_pool_pages)
 
 
 class LayerSplitIndexKeyCache(IndexKeyCache):
@@ -955,6 +1021,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 # Keep this device-side to avoid a synchronous scalar H2D.
                 self.physical_to_compact_main_kv_page[0:1].zero_()
                 self._active_main_kv_page_plan: Optional[MainKVPagePlan] = None
+                self._active_main_kv_source_page_plan: Optional[MainKVPagePlan] = None
                 self._compact_index_k_enabled = False
                 self._active_main_kv_batch_marker: Optional[
                     weakref.ReferenceType[Any]
@@ -997,6 +1064,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         del self.physical_to_compact_main_kv_page
         del self._active_main_kv_compact_page_ids
         self._active_main_kv_page_plan = None
+        self._active_main_kv_source_page_plan = None
         self._active_main_kv_batch_marker = None
         self._compact_index_k_enabled = False
         self._clear_index_k_buffers()
@@ -1099,15 +1167,15 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     ):
         self._set_main_kv_rows(layer.layer_id, loc_info, self._write_mla_kv_buffer, cache_k_nope, cache_k_rope)
 
-    def set_packed_mla_kv_buffer(self, layer, loc_info, packed_kv):
-        self._set_main_kv_rows(layer.layer_id, loc_info, self._write_packed_mla_kv_buffer, packed_kv)
+    def set_packed_mla_kv_buffer(self, layer, loc_info, packed_kv, *, cp_size: int = 1):
+        self._set_main_kv_rows(layer.layer_id, loc_info, self._write_packed_mla_kv_buffer, packed_kv, cp_size)
 
-    def _write_packed_mla_kv_buffer(self, buffer, loc, packed_kv):
+    def _write_packed_mla_kv_buffer(self, buffer, loc, packed_kv, cp_size: int = 1):
         from hcu_sglang.layers.attention.current_dsa.packed_kv_store import store_interleaved_packed_kv
 
-        assert self.dsa_kv_cache_store_fp8 and packed_kv.shape[0] == loc.numel()
+        assert self.dsa_kv_cache_store_fp8
         cache = buffer.view(torch.uint8).view(-1, self.kv_cache_dim)
-        store_interleaved_packed_kv(packed_kv, loc, cache, 1, packed_kv.shape[0])
+        store_interleaved_packed_kv(packed_kv, loc, cache, cp_size, packed_kv.shape[0] // cp_size)
 
     def _set_main_kv_rows(self, layer_id, loc_info, write, *values):
         self._acquire_main_kv_scratch()
@@ -1152,7 +1220,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         if (
             self._active_main_kv_batch_marker is not None
             and self._active_main_kv_batch_marker() is batch_marker
-            and self._active_main_kv_page_plan is page_plan
+            and self._active_main_kv_source_page_plan is page_plan
             and self._compact_index_k_enabled == compact_index_k_enabled
         ):
             return
@@ -1171,6 +1239,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.physical_to_compact_main_kv_page[0:1].zero_()
         self._active_main_kv_batch_marker = None
         self._active_main_kv_page_plan = None
+        self._active_main_kv_source_page_plan = None
         self._compact_index_k_enabled = False
         self._active_main_kv_compact_page_ids = torch.empty(
             0, dtype=torch.long, device=self.device
@@ -1179,61 +1248,31 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self._active_main_kv_batch_marker = weakref.ref(batch_marker)
             return
 
-        history_page_ids = page_plan.history_page_ids.to(
-            device=self.device, dtype=torch.long
-        ).contiguous()
-        all_page_ids = page_plan.all_page_ids.to(
-            device=self.device, dtype=torch.long
-        ).contiguous()
-        for name, page_ids in (
-            ("history_page_ids", history_page_ids),
-            ("all_page_ids", all_page_ids),
-        ):
-            if page_ids.numel() == 0:
-                continue
-            invalid_page_ids = page_ids[
-                (page_ids <= 0) | (page_ids >= self.num_pool_pages)
-            ]
-            if invalid_page_ids.numel() != 0:
-                raise RuntimeError(
-                    "LayerSplit compact Main-KV page plan contains an out-of-range "
-                    f"{name} entry: page_id={int(invalid_page_ids[0].item())}, "
-                    f"valid_range=[1, {self.num_pool_pages})"
-                )
-        if all_page_ids.numel() > self.num_pool_pages - 1:
-            raise RuntimeError(
-                "LayerSplit compact Main-KV layout exceeds the remote buffer: "
-                f"pages={all_page_ids.numel()}, "
-                f"capacity_pages={self.num_pool_pages - 1}"
+        active_plan = (
+            page_plan
+            if (
+                page_plan.compact_order
+                and page_plan.num_pool_pages == self.num_pool_pages
+                and page_plan.all_page_ids.device == self.device
+                and page_plan.all_page_ids.dtype == torch.long
             )
-
-        history_compact_ids = torch.arange(
-            1,
-            history_page_ids.numel() + 1,
-            dtype=torch.int32,
-            device=self.device,
+            else _compact_main_kv_pages(
+                page_plan.history_page_ids.to(device=self.device, dtype=torch.long),
+                page_plan.all_page_ids.to(device=self.device, dtype=torch.long),
+                self.num_pool_pages,
+                reject_nonpositive=True,
+            )
+        )
+        compact_page_ids = active_plan.all_page_ids
+        compact_ids = torch.arange(
+            1, compact_page_ids.numel() + 1, dtype=torch.int32, device=self.device
         )
         self.physical_to_compact_main_kv_page.index_copy_(
-            0, history_page_ids, history_compact_ids
+            0, compact_page_ids, compact_ids
         )
-
-        current_only_mask = (
-            self.physical_to_compact_main_kv_page.index_select(0, all_page_ids) < 0
-        )
-        current_only_page_ids = all_page_ids[current_only_mask]
-        current_compact_ids = torch.arange(
-            history_page_ids.numel() + 1,
-            history_page_ids.numel() + current_only_page_ids.numel() + 1,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.physical_to_compact_main_kv_page.index_copy_(
-            0, current_only_page_ids, current_compact_ids
-        )
-        self._active_main_kv_compact_page_ids = torch.cat(
-            (history_page_ids, current_only_page_ids)
-        ).contiguous()
-        self._active_main_kv_page_plan = page_plan
+        self._active_main_kv_compact_page_ids = compact_page_ids
+        self._active_main_kv_page_plan = active_plan
+        self._active_main_kv_source_page_plan = page_plan
         self._compact_index_k_enabled = compact_index_k_enabled
         self._active_main_kv_batch_marker = weakref.ref(batch_marker)
 
@@ -1645,6 +1684,7 @@ def register_hooks():
 
     native.MainKVPagePlan = MainKVPagePlan
     native.build_main_kv_page_plan = build_main_kv_page_plan
-    native._build_unique_physical_pages = _build_unique_physical_pages
+    native._build_physical_pages = _build_physical_pages
+    native._compact_main_kv_pages = _compact_main_kv_pages
     HookRegistry.register('sglang.srt.mem_cache.dsa_cache_layer_split.LayerSplitIndexKeyCache', LayerSplitIndexKeyCache, HookType.REPLACE)
     HookRegistry.register('sglang.srt.mem_cache.dsa_cache_layer_split.LayerSplitDSATokenToKVPool', LayerSplitDSATokenToKVPool, HookType.REPLACE)

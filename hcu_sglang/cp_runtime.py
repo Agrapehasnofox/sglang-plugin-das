@@ -15,7 +15,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any, Optional
+from itertools import accumulate
+import math
+from typing import TYPE_CHECKING, Any, List, Optional
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -24,6 +35,39 @@ from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.cp_token_counts import (
     enable_cp_v2, normalize_dp_cp_token_counts, get_cp_v2_physical_token_count,
 )
+
+_UNPACK_DTYPES = {
+    torch.int8,
+    torch.uint8,
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+    torch.int32,
+}
+
+
+if triton is not None:
+
+    @triton.jit
+    def _unpack_interleaved(
+        gathered,
+        output,
+        rows,
+        rank_rows,
+        WIDTH: tl.constexpr,
+        CP: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        row = offset // WIDTH
+        src_row = (row % CP) * rank_rows + row // CP
+        value = tl.load(
+            gathered + src_row * WIDTH + offset % WIDTH, row < rows, other=0
+        )
+        tl.store(output + offset, value, row < rows)
+
+else:
+    _unpack_interleaved = None
 
 
 def is_glm_dsa_cache_layer_split_enabled(model_runner: "ModelRunner") -> bool:
@@ -200,6 +244,10 @@ def prepare_cp_forward(forward_batch) -> None:
 
 
 
+def cp_last_token_rows(forward_batch) -> list[int]:
+    return [end - 1 for end in accumulate(forward_batch.extend_seq_lens_cpu)]
+
+
 def cp_materialize_global_token_order(
     x: Any, forward_batch, stream: Optional[Any] = None
 ):
@@ -225,14 +273,16 @@ def cp_shard_model_inputs(
     complete_position_ids: Any,
     forward_batch,
     complete_input_ids: Optional[Any] = None,
+    *,
+    input_embeds_cp_sharded: bool = False,
 ):
     """Restore the shared batch so logits processing keeps full-batch metadata."""
     assert is_cp_active(forward_batch)
-    sharded_hidden_states = (
-        C.cp_shard_hidden_states(complete_hidden_states, forward_batch)
-        if complete_hidden_states is not None
-        else None
-    )
+    sharded_hidden_states = complete_hidden_states
+    if complete_hidden_states is not None and not input_embeds_cp_sharded:
+        sharded_hidden_states = C.cp_shard_hidden_states(
+            complete_hidden_states, forward_batch
+        )
     sharded_positions = C.cp_shard_position_ids(complete_position_ids, forward_batch)
     model_input_ids = (
         C.cp_shard_hidden_states(complete_input_ids, forward_batch)
@@ -252,8 +302,14 @@ def cp_shard_model_inputs(
     spec_hidden_states_backup = None
     if (
         spec_hidden_states is not None
+        and not getattr(forward_batch, "eagle_hidden_is_cp_sharded", False)
         and complete_hidden_states is not None
-        and spec_hidden_states.shape[0] == complete_hidden_states.shape[0]
+        and spec_hidden_states.shape[0]
+        == (
+            forward_batch.input_ids
+            if input_embeds_cp_sharded
+            else complete_hidden_states
+        ).shape[0]
     ):
         spec_hidden_states_backup = spec_hidden_states
         spec_info.hidden_states = C.cp_shard_hidden_states(
@@ -389,6 +445,175 @@ def _restore_cp_local_dp_state(forward_batch, state) -> None:
 
 
 
+def _interleave_gather_packed_kv_rank_major(self, x: torch.Tensor, forward_batch) -> torch.Tensor:
+    return self._gather_interleaved_tensor(x, forward_batch, rank_major=True)
+
+
+def _interleave_gather_interleaved_tensor(
+    self, x: Any, forward_batch, *, rank_major: bool = False
+) -> Any:
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if metadata is None:
+        raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
+
+    group = C.get_parallel().attn_cp_group
+    total_tokens = int(metadata.total_seq_lens)
+    if total_tokens < 0:
+        raise RuntimeError(
+            f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
+        )
+
+    logical_rank_lens = (
+        metadata.per_rank_logical_token or metadata.per_rank_actual_token
+    )
+    local_logical_len = logical_rank_lens[self.cp_rank]
+    if x.shape[0] < local_logical_len:
+        raise RuntimeError(
+            "Interleave CP gather received an unexpected local token count: "
+            f"rank={self.cp_rank}, got={x.shape[0]}, "
+            f"expected_at_least={local_logical_len}, "
+            f"total={total_tokens}, cp_size={self.cp_size}."
+        )
+
+    physical_rank_len = max(metadata.per_rank_actual_token)
+    if physical_rank_len == 0:
+        return x.new_empty((0, *x.shape[1:]))
+
+    if (
+        x.shape[0] == physical_rank_len
+        and x.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and x.data_ptr() % 16 == 0
+    ):
+        padded_x = x
+    else:
+        padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
+        padded_x[:local_logical_len] = x[:local_logical_len]
+
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        use_symmetric_memory,
+    )
+    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+    with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+        gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
+    group.all_gather_into_tensor(gathered, padded_x.contiguous())
+
+    if rank_major:
+        return gathered
+
+    if metadata.gather_index is not None:
+        return gathered.index_select(0, metadata.gather_index)
+
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+
+    if (
+        _unpack_interleaved is not None
+        and x.is_cuda
+        and is_hcu()
+        and x.dtype in _UNPACK_DTYPES
+        and 0 < gathered.numel() < 2**31
+        and total_tokens > 0
+        and not torch.compiler.is_compiling()
+        and not get_is_capture_mode()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        width = math.prod(x.shape[1:])
+        output = x.new_empty((total_tokens, *x.shape[1:]))
+        _unpack_interleaved[(triton.cdiv(total_tokens * width, 1024),)](
+            gathered,
+            output,
+            total_tokens,
+            physical_rank_len,
+            width,
+            self.cp_size,
+            1024,
+        )
+        return output
+
+    actual = metadata.per_rank_actual_token
+    if total_tokens == self.cp_size * physical_rank_len and all(
+        int(n) == physical_rank_len for n in actual
+    ):
+        return (
+            gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
+            .transpose(0, 1)
+            .reshape(total_tokens, *x.shape[1:])
+        )
+
+    flat_indices = torch.arange(total_tokens, device=x.device)
+    gather_indices = (
+        flat_indices % self.cp_size
+    ) * physical_rank_len + flat_indices // self.cp_size
+    return gathered.index_select(0, gather_indices)
+
+
+def _interleave_gather_rows(
+    self, x: torch.Tensor, global_row_indices: List[int], *, row_bases=None
+) -> torch.Tensor:
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        use_symmetric_memory,
+    )
+    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+    if not global_row_indices:
+        return x.new_empty((0, *x.shape[1:]))
+    local_rows = [[] for _ in range(self.cp_size)]
+    for index in global_row_indices:
+        rank, row = index % self.cp_size, index // self.cp_size
+        local_rows[rank].append(row)
+
+    group = C.get_parallel().attn_cp_group
+    max_picked = max(map(len, local_rows))
+    rows = local_rows[self.cp_rank]
+    local = x.new_zeros((max_picked, *x.shape[1:]))
+    if rows:
+        src = slice(rows[0], rows[0] + 1) if len(rows) == 1 else rows
+        selected = x[src]
+        if row_bases is not None:
+            selected = torch.where(
+                selected >= 0, selected - row_bases[src, None], selected
+            )
+        local[: len(rows)].copy_(selected)
+    with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
+        gathered = x.new_empty((self.cp_size * max_picked, *x.shape[1:]))
+    group.all_gather_into_tensor(gathered, local)
+
+    if len(global_row_indices) == 1:
+        offset = (global_row_indices[0] % self.cp_size) * max_picked
+        return gathered[offset : offset + 1]
+    offsets = [rank * max_picked for rank in range(self.cp_size)]
+    order = []
+    for index in global_row_indices:
+        rank = index % self.cp_size
+        order.append(offsets[rank])
+        offsets[rank] += 1
+    return gathered[order]
+
+
+def _around_gather_interleaved_tensor(
+    original, self, x, forward_batch, *, rank_major: bool = False, chunk_large_output: bool = False
+):
+    if not is_hcu() and not rank_major:
+        if chunk_large_output:
+            return original(self, x, forward_batch, chunk_large_output=chunk_large_output)
+        return original(self, x, forward_batch)
+    if chunk_large_output and not rank_major:
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if (
+            metadata is not None
+            and x.ndim == 2
+            and metadata.gather_index is None
+            and int(metadata.total_seq_lens) * x.shape[1] * x.element_size() >= 512 * 1024 * 1024
+        ):
+            return original(self, x, forward_batch, chunk_large_output=True)
+    return _interleave_gather_interleaved_tensor(
+        self, x, forward_batch, rank_major=rank_major
+    )
+
+
 def _dispatch(implementation):
     def wrapper(original, *args, **kwargs):
         if not is_hcu():
@@ -400,8 +625,12 @@ def _dispatch(implementation):
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.interleave import (
+        InterleaveCPStrategy as HcuInterleaveCPStrategy,
+    )
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    for name in ('_enter_cp_local_dp_state', '_restore_cp_local_dp_state', 'cp_local_dp_state', 'cp_materialize_global_token_order', 'cp_shard_model_inputs', 'cp_v2_dp_token_counts_for_strategy', 'enable_cp_v2', 'get_cp_v2_physical_token_count', 'get_glm_dsa_layer_split_effective_num_layers', 'is_cp_active', 'is_glm_dsa_cache_layer_split_enabled', 'is_mla_prefill_cp_enabled', 'mla_use_prefill_cp', 'normalize_dp_cp_token_counts', 'prepare_cp_forward'):
+    for name in ('_enter_cp_local_dp_state', '_restore_cp_local_dp_state', 'cp_last_token_rows', 'cp_local_dp_state', 'cp_materialize_global_token_order', 'cp_shard_model_inputs', 'cp_v2_dp_token_counts_for_strategy', 'enable_cp_v2', 'get_cp_v2_physical_token_count', 'get_glm_dsa_layer_split_effective_num_layers', 'is_cp_active', 'is_glm_dsa_cache_layer_split_enabled', 'is_mla_prefill_cp_enabled', 'mla_use_prefill_cp', 'normalize_dp_cp_token_counts', 'prepare_cp_forward'):
         implementation = globals()[name]
         if hasattr(C, name):
             HookRegistry.register('sglang.srt.layers.cp.utils.' + name,
@@ -409,3 +638,11 @@ def register_hooks():
         else:
             setattr(C, name, implementation)
     C.is_cp_v2_active = is_cp_active
+    HookRegistry.register(
+        "sglang.srt.layers.cp.interleave.InterleaveCPStrategy._gather_interleaved_tensor",
+        _around_gather_interleaved_tensor,
+        HookType.AROUND,
+    )
+    for strategy_cls in (InterleaveCPStrategy, HcuInterleaveCPStrategy):
+        strategy_cls.gather_packed_kv_rank_major = _interleave_gather_packed_kv_rank_major
+        strategy_cls.gather_rows = _interleave_gather_rows

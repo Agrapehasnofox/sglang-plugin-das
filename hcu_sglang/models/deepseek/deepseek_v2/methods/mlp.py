@@ -20,9 +20,34 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+from functools import lru_cache
+
+from hcu_sglang.layers.glm53_decode import lightop_int8_norm_quant_enabled
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt import utils as U
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.runtime_context import get_forward
 import sglang.srt.models.deepseek_v2 as N0
+
+
+@lru_cache(maxsize=1)
+def _get_lightop_int8_silu_mul_quant():
+    try:
+        from lightop.fuse_silu_mul_quant import fuse_silu_mul_quant
+
+        return fuse_silu_mul_quant
+    except ImportError:
+        try:
+            from lightop.activation import fuse_silu_mul_quant
+
+            return fuse_silu_mul_quant
+        except (ImportError, AttributeError, OSError) as exc:
+            N0.logger.warning("LightOp INT8 SiLU-mul-quant unavailable: %s", exc)
+            return None
+    except (AttributeError, OSError) as exc:
+        N0.logger.warning("LightOp INT8 SiLU-mul-quant unavailable: %s", exc)
+        return None
 
 
 def forward(
@@ -31,14 +56,22 @@ def forward(
     forward_batch=None,
     gemm_output_zero_allocator: N0.BumpAllocator = None,
     input_quant_args: N0.Optional[N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]] = None,
-    gateup_pre_quant: N0.Optional[N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]] = None,
+    gateup_pre_quant: N0.Optional[
+        N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]
+        | tuple[N0.torch.Tensor, N0.torch.Tensor, N0.torch.dtype]
+    ] = None,
 ):
     if (
-        getattr(self, "_lightop_norm_input", False)
-        and N0.envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-        and isinstance(x, tuple)
+        isinstance(x, tuple)
         and len(x) == 3
         and isinstance(x[2], N0.torch.Tensor)
+        and (
+            (x[0].dtype == N0.torch.int8 and lightop_int8_norm_quant_enabled())
+            or (
+                getattr(self, "_lightop_norm_input", False)
+                and N0.envs.SGLANG_LIGHTOP_NORM_QUANT.get()
+            )
+        )
     ):
         quant, scale, x = x
         if gateup_pre_quant is None:
@@ -222,6 +255,52 @@ def forward(
             x = gate_up.new_empty((M, N // 2))
             N0.silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
     else:
+        if (
+            C._is_hcu
+            and (
+                N0.envs.SGLANG_GLM_INT8_SILU_QUANT.get()
+                or U.get_bool_env_var("SGLANG_HCU_FUSED_SILU_QUANT")
+            )
+            and isinstance(self.act_fn, N0.SiluAndMul)
+            and not N0.torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
+            and not N0.get_exec().deterministic.enable_deterministic_inference
+            and get_fused_op_backend() is None
+            and (self.act_fn._forward_method or self.act_fn.dispatch_forward())
+            == self.act_fn.forward_cuda
+            and gate_up.is_cuda
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and gate_up.shape[1] > 0
+            and gate_up.shape[1] % 32 == 0
+            and (gate_up.shape[1] <= 32768 or gate_up.shape[1] % 64 == 0)
+            and gate_up.dtype == N0.torch.bfloat16
+            and gate_up.is_contiguous()
+        ):
+            from hcu_sglang.layers.quantization.compressed_int8 import (
+                supports_lightop_int8_input_quant,
+            )
+            from sglang.srt.layers.linear import get_group_rank_size
+
+            down_proj = self.down_proj
+            _, down_tp_size = get_group_rank_size(down_proj.tp_group)
+            if (
+                supports_lightop_int8_input_quant(down_proj)
+                and not get_forward().sp_active
+                and (down_proj.input_is_parallel or down_tp_size == 1)
+                and (not down_proj.reduce_results or down_tp_size == 1)
+                and not down_proj.use_decode_attn_tp
+                and (silu_quant := _get_lightop_int8_silu_mul_quant()) is not None
+            ):
+                q_act, scale_act = silu_quant(gate_up)
+                quantized = (q_act, scale_act, gate_up.dtype)
+                if down_proj.input_is_parallel:
+                    return down_proj(quantized)[0]
+                return down_proj.quant_method.apply(
+                    down_proj,
+                    quantized,
+                    bias=None if down_proj.skip_bias_add else down_proj.bias,
+                )
         x = self.act_fn(gate_up)
     x, _ = self.down_proj(x)
     return x

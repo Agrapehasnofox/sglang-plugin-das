@@ -43,6 +43,7 @@ def register_hooks():
     # New subclass overrides have no original attribute to resolve as a target.
     upstream_mooncake.MooncakeKVManager._send_hcu_kda_state = mooncake.send_hcu_kda_state
     upstream_mooncake.MooncakeKVManager._should_skip_cp_replicated_state_transfer = mooncake.should_skip_cp_replicated_state_transfer
+    upstream_mooncake.MooncakeKVManager._can_stream_dsa_for_req = mooncake.can_stream_dsa_for_req
     HookRegistry.register("sglang.srt.disaggregation.mooncake.conn.MooncakeKVReceiver._register_kv_args",
         mooncake.register_kv_args, HookType.REPLACE)
     from . import transport_common, transport_mooncake

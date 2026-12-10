@@ -14,8 +14,11 @@ import torch
 from sglang.srt.environ import envs
 from hcu_sglang.utils.detection import is_hcu
 
-_HCU_ROPE_MAX_THREADS = 256
 _GLM53_ROPE_AOT_SHA256 = "07752f007a0ab720538514eb084e82297136c1d9ec9ac87353b6471766804e57"
+
+
+def _hcu_rope_max_threads() -> int:
+    return envs.SGLANG_HCU_ROPE_MAX_THREADS.get()
 
 
 def _glm53_fp8_model(config):
@@ -125,11 +128,11 @@ def _use_glm53_fp8_aot_rope(layer, positions, query, key, offsets, fused):
         and positions.device == query.device == key.device == cache.device
     )
 
-def _max_q_heads_within_launch_bound(rot_dim: int) -> int:
+def _max_q_heads_within_launch_bound(rot_dim: int, max_threads: int) -> int:
     if rot_dim <= 0:
         return 1
-    heads = max(1, (_HCU_ROPE_MAX_THREADS * 2) // rot_dim)
-    while heads > 1 and heads * rot_dim // 2 > _HCU_ROPE_MAX_THREADS:
+    heads = max(1, (max_threads * 2) // rot_dim)
+    while heads > 1 and heads * rot_dim // 2 > max_threads:
         heads -= 1
     return heads
 
@@ -152,14 +155,15 @@ def _launch_rotary_embedding(
     if num_tokens == 0:
         return
     rot_dim = int(cos_sin_cache.shape[-1])
+    max_threads = _hcu_rope_max_threads()
     nq = query.numel() // num_tokens // head_size
     nk = 0 if key is None else key.numel() // num_tokens // head_size
-    if nq * rot_dim // 2 <= _HCU_ROPE_MAX_THREADS:
+    if nq * rot_dim // 2 <= max_threads:
         fn(positions, query, key, head_size, cos_sin_cache, is_neox)
         return
 
-    max_q_heads = _max_q_heads_within_launch_bound(rot_dim)
-    if max_q_heads * rot_dim // 2 > _HCU_ROPE_MAX_THREADS:
+    max_q_heads = _max_q_heads_within_launch_bound(rot_dim, max_threads)
+    if max_q_heads * rot_dim // 2 > max_threads:
         fn(positions, query, key, head_size, cos_sin_cache, is_neox)
         return
 

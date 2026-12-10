@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
@@ -68,8 +69,10 @@ from hcu_sglang.disagg.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     _is_fake_transfer,
+    all_reduce_cpu_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    consensus_align_queue_items,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
@@ -1319,7 +1322,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # allocate memory
         resumed_reqs = []
-        indices_to_remove = set()
+        resumed_rids = set()
         swa_allocatable_tokens = None
         if self._uses_swa_reservation():
             full_allocatable_tokens, swa_allocatable_tokens = (
@@ -1330,37 +1333,75 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 count_retracted=False
             )
 
-        for i, req in enumerate(self.retracted_queue):
+        groups = (
+            (self.gloo_group,)
+            if self.pp_size <= 1 and self.gloo_group.size() > 1
+            else ()
+        )
+        queue = self.retracted_queue
+        if groups:
+            queue = consensus_align_queue_items(queue, lambda req: req.rid, groups)
+            if rids_to_check is None:
+                consensus_rids = {req.rid for req in queue}
+                for entry in self.retracted_queue:
+                    if entry.rid in consensus_rids:
+                        continue
+                    if entry.kv.retraction_backup is not None:
+                        discard_kv_cache_backup(
+                            entry,
+                            self.tree_cache,
+                            get_disagg().disaggregation_decode_retraction_backup,
+                        )
+                    if entry.kv.holds_kv or entry.kv.holds_mamba:
+                        release_kv_cache(entry, self.tree_cache, checkpoint=False)
+                    if not entry.finished():
+                        prepare_abort(
+                            entry,
+                            "Decode retraction backup unavailable on another rank",
+                            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                        self.scheduler.output_streamer.stream_output(
+                            [entry], entry.return_logprob
+                        )
+                self.retracted_queue = queue
+
+        for req in queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
 
-            if self.req_to_token_pool.available_size() <= 0:
-                break
-
-            if not ensure_mamba_capacity(
-                self.req_to_token_pool, [req], self.tree_cache
-            ):
-                break
-
             full_required, swa_required = self._prealloc_required_tokens(req)
-            if not self._prealloc_reservation_fits(
-                full_required,
-                swa_required,
-                full_allocatable_tokens=full_allocatable_tokens,
-                swa_allocatable_tokens=swa_allocatable_tokens,
-            ):
+            fits = (
+                self.req_to_token_pool.available_size() > 0
+                and ensure_mamba_capacity(
+                    self.req_to_token_pool, [req], self.tree_cache
+                )
+                and self._prealloc_reservation_fits(
+                    full_required,
+                    swa_required,
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    swa_allocatable_tokens=swa_allocatable_tokens,
+                )
+            )
+            if groups:
+                fits = all_reduce_cpu_flags([fits], groups, dist.ReduceOp.MIN)[0]
+            if not fits:
                 break
 
             if self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim():
                 full_len, swa_len = self._prealloc_kv_lens(req)
-                if (
+                reclaim_ok = (
                     self._reclaim_swa_tail_capacity(swa_len, req.rid, full_len=full_len)
-                    is not None
-                ):
+                    is None
+                )
+                if groups:
+                    reclaim_ok = all_reduce_cpu_flags(
+                        [reclaim_ok], groups, dist.ReduceOp.MIN
+                    )[0]
+                if not reclaim_ok:
                     break
 
             resumed_reqs.append(req)
-            indices_to_remove.add(i)
+            resumed_rids.add(req.rid)
             req.is_retracted = False
             self._pre_alloc(req)
             full_allocatable_tokens = self._allocatable_token_budgets(
@@ -1382,9 +1423,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
         self.retracted_queue = [
-            entry
-            for i, entry in enumerate(self.retracted_queue)
-            if i not in indices_to_remove
+            entry for entry in self.retracted_queue if entry.rid not in resumed_rids
         ]
 
         return resumed_reqs
@@ -1414,25 +1453,41 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
-    ) -> None:
-        if not self.queue:
-            return
+    ) -> List[DecodeRequest]:
+        queue = self.queue
+        if self.pp_size <= 1 and self.gloo_group.size() > 1:
+            queue = consensus_align_queue_items(
+                queue, lambda dr: dr.req.rid, (self.gloo_group,)
+            )
+        if not queue:
+            return queue
 
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
         if self.pp_size > 1:
             polls = poll_and_all_reduce_pp(
-                (decode_req.req.rid for decode_req in self.queue),
+                (decode_req.req.rid for decode_req in queue),
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
             )
         else:
+            needs_poll = any(
+                not dr.waiting_for_input
+                or dr.kv_receiver.conclude_state == KVPoll.Failed
+                for dr in queue
+            )
+            if self.gloo_group.size() > 1:
+                needs_poll = all_reduce_cpu_flags(
+                    [needs_poll], (self.gloo_group,), dist.ReduceOp.MAX
+                )[0]
+            if not needs_poll:
+                return queue
             polls = poll_and_all_reduce(
-                [decode_req.kv_receiver for decode_req in self.queue], self.gloo_group
+                [decode_req.kv_receiver for decode_req in queue], self.gloo_group
             )
 
-        for decode_req, poll in zip(self.queue, polls):
+        for decode_req, poll in zip(queue, polls):
             if poll is None:
                 continue
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1465,6 +1520,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+
+        return queue
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
@@ -1680,6 +1737,195 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _reserve_pd_hidden_prealloc(
+        self, decode_req, origin_input_len, total_prefix_len
+    ):
+        allocated_hidden_indices = None
+        hidden_state = None
+        pd_hidden_dst_indices = None
+        pd_hidden_dst_indices_by_pp = None
+        pd_hidden_pp_slices = None
+        pd_hidden_start = total_prefix_len
+        pd_hidden_len = origin_input_len - total_prefix_len
+        state_types = self.kv_manager.kv_args.state_types
+        if (
+            self.scheduler.spec_algorithm.is_dspark()
+            and not _is_fake_transfer(decode_req.req)
+            and StateType.PD_HIDDEN in state_types
+            and pd_hidden_len > 0
+        ):
+            dspark_pool = getattr(self.metadata_buffers, "pd_hidden_pool", None)
+            if dspark_pool is None:
+                message = (
+                    "PD decode requires a hidden row pool for hidden metadata "
+                    "transfer, but none was initialized."
+                )
+                return KVPoll.Failed, message, None
+
+            model_runner = self.scheduler.tp_worker.model_runner
+            spec_aux_config = getattr(model_runner, "spec_aux_config", None)
+            target_layer_ids = (
+                getattr(model_runner, "dflash_or_dspark_target_layer_ids", None)
+                or getattr(spec_aux_config, "dflash_target_layer_ids", None)
+                or []
+            )
+            target_layer_ids = [int(x) for x in target_layer_ids]
+            if not target_layer_ids:
+                message = (
+                    "PD decode could not infer target layer ids for hidden transfer."
+                )
+                return KVPoll.Failed, message, None
+
+            target_pp_ranks = list(
+                getattr(decode_req.kv_receiver, "target_pp_ranks", None) or [0]
+            )
+            pp_size = max(target_pp_ranks) + 1 if target_pp_ranks else 1
+            pp_slices = {}
+            slice_start = 0
+            for pp_rank in range(pp_size):
+                pp_start, pp_end = get_pp_indices(
+                    self.scheduler.model_config.num_hidden_layers,
+                    pp_rank,
+                    pp_size,
+                )
+                local_layer_ids = [
+                    layer_id
+                    for layer_id in target_layer_ids
+                    if pp_start <= layer_id < pp_end
+                ]
+                slice_len = len(local_layer_ids) * int(
+                    self.scheduler.model_config.hidden_size
+                )
+                pp_slices[pp_rank] = {
+                    "pp_rank": int(pp_rank),
+                    "layer_ids": [int(x) for x in local_layer_ids],
+                    "slice_start": int(slice_start),
+                    "slice_len": int(slice_len),
+                    "dst_indices": [],
+                }
+                slice_start += slice_len
+            if slice_start != len(target_layer_ids) * int(
+                self.scheduler.model_config.hidden_size
+            ):
+                message = (
+                    "PD hidden PP slice layout does not cover all target layers: "
+                    f"target_layer_ids={target_layer_ids}, pp_size={pp_size}"
+                )
+                return KVPoll.Failed, message, None
+
+            non_empty_slices = [
+                (int(pp_rank), pp_slice)
+                for pp_rank, pp_slice in pp_slices.items()
+                if int(pp_slice.get("slice_len", 0)) > 0
+            ]
+            full_hidden_size = int(dspark_pool.hidden_size)
+            fixed_pool_supported = (
+                len(non_empty_slices) == 1
+                and int(non_empty_slices[0][1].get("slice_start", 0)) == 0
+                and int(non_empty_slices[0][1].get("slice_len", 0)) == full_hidden_size
+            )
+            if not fixed_pool_supported:
+                message = (
+                    "PD fixed decode hidden row pool requires the current "
+                    "PP layout to have exactly one non-empty slice covering the "
+                    "full hidden width. Split target layers across PP ranks are "
+                    "not supported yet: "
+                    f"rid={decode_req.req.rid}, pp_slices={pp_slices}"
+                )
+                return KVPoll.Failed, message, None
+
+            pd_hidden_streaming = (
+                not _is_hcu
+                and self.kv_manager.supports_pd_hidden_streaming()
+                and hasattr(self.scheduler.draft_worker, "inject_pd_hidden_chunk")
+            )
+            pd_hidden_window_rows = (
+                min(pd_hidden_len, dspark_pool.size)
+                if pd_hidden_streaming
+                else pd_hidden_len
+            )
+            if not pd_hidden_streaming and pd_hidden_window_rows > dspark_pool.size:
+                message = (
+                    "PD hidden rows exceed decode hidden pool capacity: "
+                    f"rid={decode_req.req.rid}, required_rows={pd_hidden_window_rows}, "
+                    f"pool_size={dspark_pool.size}. "
+                    "Increase SGLANG_PD_HIDDEN_RECV_POOL_TOKENS."
+                )
+                return KVPoll.Failed, message, None
+            if pd_hidden_window_rows <= 0:
+                message = (
+                    "PD decode hidden receive pool has no streaming rows: "
+                    f"rid={decode_req.req.rid}, hidden_len={pd_hidden_len}, "
+                    f"pool_size={dspark_pool.size}. Increase "
+                    "SGLANG_PD_HIDDEN_RECV_POOL_TOKENS."
+                )
+                return KVPoll.Failed, message, None
+            allocated_hidden_indices = dspark_pool.alloc(pd_hidden_window_rows)
+            if allocated_hidden_indices is None:
+                now = time.monotonic()
+                if now - self._last_pd_hidden_recv_credit_warning_time > 30:
+                    logger.warning(
+                        "PD decode hidden pool blocked prealloc: "
+                        "rid=%s window_rows=%d hidden_len=%d free_rows=%d pool_rows=%d "
+                        "prealloc_queue=%d transfer_queue=%d",
+                        decode_req.req.rid,
+                        pd_hidden_window_rows,
+                        pd_hidden_len,
+                        dspark_pool.available_size(),
+                        dspark_pool.size,
+                        len(self.queue),
+                        len(self.transfer_queue.queue),
+                    )
+                    self._last_pd_hidden_recv_credit_warning_time = now
+                return KVPoll.WaitingForInput, None, None
+
+            pd_hidden_dst_indices_by_pp = {}
+            for pp_rank, pp_slice in pp_slices.items():
+                if int(pp_slice.get("slice_len", 0)) <= 0:
+                    pp_slice["dst_indices"] = []
+                    pd_hidden_dst_indices_by_pp[int(pp_rank)] = []
+                    continue
+                pp_slice["dst_indices"] = [int(x) for x in allocated_hidden_indices]
+                pd_hidden_dst_indices_by_pp[int(pp_rank)] = [
+                    int(x) for x in allocated_hidden_indices
+                ]
+            pd_hidden_pp_slices = pp_slices
+            hidden_end = int(pd_hidden_start + pd_hidden_len)
+            hidden_state = (
+                PDHiddenRequestState.streaming_state(int(pd_hidden_start), hidden_end)
+                if pd_hidden_streaming
+                else PDHiddenRequestState.full(int(pd_hidden_start), hidden_end)
+            )
+            if pp_size == 1:
+                pd_hidden_dst_indices = pd_hidden_dst_indices_by_pp.get(0)
+
+        return (
+            KVPoll.Success,
+            None,
+            (
+                allocated_hidden_indices,
+                hidden_state,
+                pd_hidden_dst_indices,
+                pd_hidden_dst_indices_by_pp,
+                pd_hidden_pp_slices,
+                pd_hidden_start,
+            ),
+        )
+
+    def _fail_preallocation(self, decode_req, message=None, status=None):
+        req = decode_req.req
+        if message is not None:
+            logger.error(message)
+            prepare_abort(req, message, status_code=status)
+        if not getattr(req, "finished_output", False):
+            self.scheduler.output_streamer.stream_output([req], req.return_logprob)
+        if decode_req.kv_receiver is not None:
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+        transfer_queue = getattr(self, "transfer_queue", None)
+        if transfer_queue is not None:
+            transfer_queue._release_pd_hidden_rows(decode_req)
+
     def pop_preallocated(
         self,
         rids_to_check: Optional[List[str]] = None,
@@ -1694,14 +1940,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("rids_to_check cannot be used in PP mode")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
+        if self.scheduler.enable_priority_scheduling:
+            priority_sign = (
+                1 if self.scheduler.schedule_low_priority_values_first else -1
+            )
+            self.queue.sort(key=lambda r: r.req.priority * priority_sign)
+        queue = self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
+        groups = (self.gloo_group,) if self.gloo_group.size() > 1 else ()
         if is_pp_mode:
             rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
+        if rids_to_check is not None:
+            queue = [dr for dr in queue if dr.req.rid in rids_to_check]
+            if groups:
+                queue = consensus_align_queue_items(
+                    queue, lambda dr: dr.req.rid, groups
+                )
 
         failed_reqs = []
         preallocated_reqs = []
         num_device_preallocated = 0
-        indices_to_remove = set()
+        removed_rids = set()
 
         # We need to make sure that the sum of inflight tokens and allocatable tokens is greater than maximum input+output length of each inflight request
         # Otherwise it is possible for one request running decode out of memory, while all other requests are in the transfer queue that cannot be retracted.
@@ -1730,31 +1988,28 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
         full_allocatable_tokens -= reserved_restore_tokens
-        # Sort by priority before any index-based bookkeeping so that both the
-        # abort-scan loop and the preallocation loop operate on the same order.
-        if self.scheduler.enable_priority_scheduling:
-            priority_sign = (
-                1 if self.scheduler.schedule_low_priority_values_first else -1
-            )
-            self.queue.sort(key=lambda r: r.req.priority * priority_sign)
 
-        # First, remove all failed requests from the queue
-        for i, decode_req in enumerate(self.queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
-            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-                if not getattr(decode_req.req, "finished_output", False):
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req],
-                        decode_req.req.return_logprob,
-                    )
-                decode_req.kv_receiver.clear()
-                decode_req.kv_receiver = None
-                transfer_queue = getattr(self, "transfer_queue", None)
-                if transfer_queue is not None:
-                    transfer_queue._release_pd_hidden_rows(decode_req)
+        aborted = [
+            isinstance(dr.req.finished_reason, FINISH_ABORT)
+            or dr.req.rid in self.locally_aborted_rids
+            for dr in queue
+        ]
+        waiting = [dr.waiting_for_input for dr in queue]
+        if groups:
+            aborted = all_reduce_cpu_flags(aborted, groups, dist.ReduceOp.MAX)
+            waiting = all_reduce_cpu_flags(waiting, groups, dist.ReduceOp.MIN)
+        for decode_req, failed in zip(queue, aborted):
+            if failed:
+                message = (
+                    None
+                    if isinstance(decode_req.req.finished_reason, FINISH_ABORT)
+                    else "Decode handshake failed on another decode rank"
+                )
+                self._fail_preallocation(
+                    decode_req, message, HTTPStatus.INTERNAL_SERVER_ERROR
+                )
                 failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
+                removed_rids.add(decode_req.req.rid)
 
         # DecodeRequest is shared between self.queue and self.pending_reqs;
         # drop failed reqs from both
@@ -1797,51 +2052,64 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
         # Then, preallocate the remaining requests if possible
-        for i, decode_req in enumerate(self.queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+        for decode_req, ready in zip(queue, waiting):
+            if decode_req.req.rid in removed_rids or not ready:
                 continue
 
-            if i in indices_to_remove:
-                continue
-
-            if not decode_req.waiting_for_input:
-                continue
-
-            if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+            metadata_available = (
+                self.req_to_metadata_buffer_idx_allocator.available_size() > 0
+            )
+            if groups:
+                metadata_available = all_reduce_cpu_flags(
+                    [metadata_available], groups, dist.ReduceOp.MIN
+                )[0]
+            if not metadata_available:
                 break
 
-            if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
-                decode_req.req, running_loras
-            ):
-                continue
+            if self.scheduler.enable_lora:
+                lora_ready = self.scheduler.can_schedule_lora_req(
+                    decode_req.req, running_loras
+                )
+                if groups:
+                    lora_ready = all_reduce_cpu_flags(
+                        [lora_ready], groups, dist.ReduceOp.MIN
+                    )[0]
+                if not lora_ready:
+                    continue
 
-            if (
+            use_host_receive = (
                 get_disagg().disaggregation_decode_host_receive_threshold < 1
                 and not decode_req.is_rebootstrap
                 and not _is_fake_transfer(decode_req.req)
                 and decode_req.kv_receiver.supports_host_destination
                 and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
                 >= get_disagg().disaggregation_decode_host_receive_threshold
-            ):
-                if not self._pre_alloc_host(decode_req):
+            )
+            if groups and get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                use_host_receive = all_reduce_cpu_flags(
+                    [use_host_receive], groups, dist.ReduceOp.MIN
+                )[0]
+            if use_host_receive:
+                if not self._pre_alloc_host(decode_req, groups=groups):
                     break
                 preallocated_reqs.append(decode_req)
-                indices_to_remove.add(i)
+                removed_rids.add(decode_req.req.rid)
                 if self.scheduler.enable_lora:
                     running_loras.add(decode_req.req.lora_id)
                 continue
 
-            if self.req_to_token_pool.available_size() <= 0:
-                break
-
-            # Reserve enough Mamba capacity for radix COW and tracking buffers
-            # before prefix matching can bind state or lock cached entries.
-            if not ensure_mamba_capacity(
-                self.req_to_token_pool, [decode_req.req], self.tree_cache
-            ):
-                break
-
-            if hisparse_req_budget <= 0:
+            slots_available = (
+                self.req_to_token_pool.available_size() > 0
+                and ensure_mamba_capacity(
+                    self.req_to_token_pool, [decode_req.req], self.tree_cache
+                )
+                and hisparse_req_budget > 0
+            )
+            if groups:
+                slots_available = all_reduce_cpu_flags(
+                    [slots_available], groups, dist.ReduceOp.MIN
+                )[0]
+            if not slots_available:
                 break
 
             # Memory estimation: don't add if the projected memory cannot be met
@@ -1852,6 +2120,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
             )
+            wait_for_prompt = False
             if use_decode_radix_cache:
                 # Match prefix against decode's radix cache.
                 prefix_match = self._match_prefix_and_lock(decode_req.req)
@@ -1891,14 +2160,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     prefix_indices = prefix_indices[:prefix_len]
                     total_prefix_len = min(total_prefix_len, prefix_len)
 
-                if self._should_wait_for_dsv4_inflight_prompt(
+                wait_for_prompt = self._should_wait_for_dsv4_inflight_prompt(
                     decode_req.req,
                     prefix_len=prefix_len,
                     preallocated_reqs=preallocated_reqs,
-                ):
-                    if locked_prefix_len > 0:
-                        self._release_decode_radix_match(decode_req.req)
-                    continue
+                )
 
                 decode_req.req.kv.cache_protected_len = prefix_len
                 if locked_prefix_len > 0 and prefix_len == 0:
@@ -1932,6 +2198,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=self._pre_alloc_fill_len(decode_req.req), prefix_len=0
                 )
 
+            if groups:
+                wait_for_prompt = all_reduce_cpu_flags(
+                    [wait_for_prompt], groups, dist.ReduceOp.MAX
+                )[0]
+            if wait_for_prompt:
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self._release_decode_radix_match(decode_req.req)
+                continue
+
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
             )
@@ -1951,266 +2226,79 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif swa_allocatable_tokens is not None:
                 swa_required_for_admission = full_required_for_admission
 
-            if not self._prealloc_reservation_fits(
+            fits = self._prealloc_reservation_fits(
                 full_required_for_admission,
                 swa_required_for_admission,
                 full_allocatable_tokens=full_allocatable_tokens,
                 swa_allocatable_tokens=swa_allocatable_tokens,
-            ):
+            )
+            if groups:
+                fits = all_reduce_cpu_flags([fits], groups, dist.ReduceOp.MIN)[0]
+            if not fits:
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                    self.tree_cache.unlock(decode_req.req.lock)
-                    decode_req.req.lock = None
+                    self._release_decode_radix_match(decode_req.req)
                 break
 
-            if swa_allocatable_tokens is not None:
-                reclaim_error = self._reclaim_swa_tail_capacity(
+            reclaim_error = (
+                self._reclaim_swa_tail_capacity(
                     swa_len,
                     decode_req.req.rid,
                     full_len=required_alloc_tokens,
                 )
-                if reclaim_error is not None:
-                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                        self.tree_cache.unlock(decode_req.req.lock)
-                        decode_req.req.lock = None
-                    logger.error(reclaim_error)
-                    prepare_abort(
-                        decode_req.req,
-                        reclaim_error,
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
+                if swa_allocatable_tokens is not None
+                else None
+            )
+            reclaim_failed = reclaim_error is not None
+            if groups and swa_allocatable_tokens is not None:
+                reclaim_failed = all_reduce_cpu_flags(
+                    [reclaim_failed], groups, dist.ReduceOp.MAX
+                )[0]
+            if reclaim_failed:
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self._release_decode_radix_match(decode_req.req)
+                self._fail_preallocation(
+                    decode_req,
+                    reclaim_error
+                    or "SWA capacity reclaim failed on another decode rank",
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                failed_reqs.append(decode_req)
+                removed_rids.add(decode_req.req.rid)
+                continue
 
-            pd_hidden_dst_indices = None
-            pd_hidden_dst_indices_by_pp = None
-            pd_hidden_pp_slices = None
-            pd_hidden_start = total_prefix_len
+            status, error, hidden_reservation = self._reserve_pd_hidden_prealloc(
+                decode_req, origin_input_len, total_prefix_len
+            )
+            agreed = status
+            if groups:
+                agreed = all_reduce_cpu_flags([status], groups, dist.ReduceOp.MIN)[0]
+            if agreed != KVPoll.Success:
+                if hidden_reservation is not None and hidden_reservation[0] is not None:
+                    self.metadata_buffers.pd_hidden_pool.free(hidden_reservation[0])
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self._release_decode_radix_match(decode_req.req)
+                if agreed == KVPoll.Failed:
+                    self._fail_preallocation(
+                        decode_req,
+                        error
+                        or "PD hidden preallocation failed on another decode rank",
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                    failed_reqs.append(decode_req)
+                    removed_rids.add(decode_req.req.rid)
+                continue
+
             pd_hidden_len = origin_input_len - total_prefix_len
-            state_types = self.kv_manager.kv_args.state_types
-            if (
-                self.scheduler.spec_algorithm.is_dspark()
-                and not _is_fake_transfer(decode_req.req)
-                and StateType.PD_HIDDEN in state_types
-                and pd_hidden_len > 0
-            ):
-                dspark_pool = getattr(self.metadata_buffers, "pd_hidden_pool", None)
-                if dspark_pool is None:
-                    message = (
-                        "PD decode requires a hidden row pool for hidden metadata "
-                        "transfer, but none was initialized."
-                    )
-                    logger.error(message)
-                    prepare_abort(
-                        decode_req.req,
-                        message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-
-                model_runner = self.scheduler.tp_worker.model_runner
-                spec_aux_config = getattr(model_runner, "spec_aux_config", None)
-                target_layer_ids = (
-                    getattr(model_runner, "dflash_or_dspark_target_layer_ids", None)
-                    or getattr(spec_aux_config, "dflash_target_layer_ids", None)
-                    or []
-                )
-                target_layer_ids = [int(x) for x in target_layer_ids]
-                if not target_layer_ids:
-                    message = (
-                        "PD decode could not infer target layer ids for hidden "
-                        "hidden transfer."
-                    )
-                    logger.error(message)
-                    prepare_abort(
-                        decode_req.req,
-                        message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-
-                target_pp_ranks = list(
-                    getattr(decode_req.kv_receiver, "target_pp_ranks", None) or [0]
-                )
-                pp_size = max(target_pp_ranks) + 1 if target_pp_ranks else 1
-                pp_slices = {}
-                slice_start = 0
-                for pp_rank in range(pp_size):
-                    pp_start, pp_end = get_pp_indices(
-                        self.scheduler.model_config.num_hidden_layers,
-                        pp_rank,
-                        pp_size,
-                    )
-                    local_layer_ids = [
-                        layer_id
-                        for layer_id in target_layer_ids
-                        if pp_start <= layer_id < pp_end
-                    ]
-                    slice_len = len(local_layer_ids) * int(
-                        self.scheduler.model_config.hidden_size
-                    )
-                    pp_slices[pp_rank] = {
-                        "pp_rank": int(pp_rank),
-                        "layer_ids": [int(x) for x in local_layer_ids],
-                        "slice_start": int(slice_start),
-                        "slice_len": int(slice_len),
-                        "dst_indices": [],
-                    }
-                    slice_start += slice_len
-                if slice_start != len(target_layer_ids) * int(
-                    self.scheduler.model_config.hidden_size
-                ):
-                    message = (
-                        "PD hidden PP slice layout does not cover all target layers: "
-                        f"target_layer_ids={target_layer_ids}, pp_size={pp_size}"
-                    )
-                    logger.error(message)
-                    prepare_abort(
-                        decode_req.req,
-                        message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-
-                non_empty_slices = [
-                    (int(pp_rank), pp_slice)
-                    for pp_rank, pp_slice in pp_slices.items()
-                    if int(pp_slice.get("slice_len", 0)) > 0
-                ]
-                full_hidden_size = int(dspark_pool.hidden_size)
-                fixed_pool_supported = (
-                    len(non_empty_slices) == 1
-                    and int(non_empty_slices[0][1].get("slice_start", 0)) == 0
-                    and int(non_empty_slices[0][1].get("slice_len", 0))
-                    == full_hidden_size
-                )
-                if not fixed_pool_supported:
-                    message = (
-                        "PD fixed decode hidden row pool requires the current "
-                        "PP layout to have exactly one non-empty slice covering the "
-                        "full hidden width. Split target layers across PP ranks are "
-                        "not supported yet: "
-                        f"rid={decode_req.req.rid}, pp_slices={pp_slices}"
-                    )
-                    logger.error(message)
-                    prepare_abort(
-                        decode_req.req,
-                        message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-
-                pd_hidden_streaming = (
-                    not _is_hcu
-                    and self.kv_manager.supports_pd_hidden_streaming()
-                    and hasattr(self.scheduler.draft_worker, "inject_pd_hidden_chunk")
-                )
-                # Mooncake's streaming READY/ACK protocol is not available on
-                # HCU yet.  Keep the upstream streaming path on CUDA, and use
-                # the existing full hidden-row transfer representation on HCU.
-                # The full rows are injected into the draft cache after the KV
-                # receiver reports success (see _inject_full_pd_hidden).
-                pd_hidden_window_rows = (
-                    min(pd_hidden_len, dspark_pool.size)
-                    if pd_hidden_streaming
-                    else pd_hidden_len
-                )
-                if pd_hidden_window_rows <= 0:
-                    message = (
-                        "PD decode hidden receive pool has no streaming rows: "
-                        f"rid={decode_req.req.rid}, hidden_len={pd_hidden_len}, "
-                        f"pool_size={dspark_pool.size}. Increase "
-                        "SGLANG_PD_HIDDEN_RECV_POOL_TOKENS."
-                    )
-                    logger.error(message)
-                    prepare_abort(
-                        decode_req.req,
-                        message,
-                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
-                allocated_hidden_indices = dspark_pool.alloc(pd_hidden_window_rows)
-                if allocated_hidden_indices is None:
-                    if prefix_len > 0:
-                        self.tree_cache.dec_lock_ref(decode_req.req.last_node)
-                    now = time.monotonic()
-                    if now - self._last_pd_hidden_recv_credit_warning_time > 30:
-                        logger.warning(
-                            "PD decode hidden pool blocked prealloc: "
-                            "rid=%s window_rows=%d hidden_len=%d free_rows=%d pool_rows=%d "
-                            "prealloc_queue=%d transfer_queue=%d",
-                            decode_req.req.rid,
-                            pd_hidden_window_rows,
-                            pd_hidden_len,
-                            dspark_pool.available_size(),
-                            dspark_pool.size,
-                            len(self.queue),
-                            len(self.transfer_queue.queue),
-                        )
-                        self._last_pd_hidden_recv_credit_warning_time = now
-                    continue
-
-                pd_hidden_dst_indices_by_pp = {}
-                for pp_rank, pp_slice in pp_slices.items():
-                    if int(pp_slice.get("slice_len", 0)) <= 0:
-                        pp_slice["dst_indices"] = []
-                        pd_hidden_dst_indices_by_pp[int(pp_rank)] = []
-                        continue
-                    pp_slice["dst_indices"] = [int(x) for x in allocated_hidden_indices]
-                    pd_hidden_dst_indices_by_pp[int(pp_rank)] = [
-                        int(x) for x in allocated_hidden_indices
-                    ]
-                pd_hidden_pp_slices = pp_slices
-                hidden_end = int(pd_hidden_start + pd_hidden_len)
-                decode_req.pd_hidden_state = (
-                    PDHiddenRequestState.streaming_state(
-                        int(pd_hidden_start), hidden_end
-                    )
-                    if pd_hidden_streaming
-                    else PDHiddenRequestState.full(int(pd_hidden_start), hidden_end)
-                )
-                if pp_size == 1:
-                    pd_hidden_dst_indices = pd_hidden_dst_indices_by_pp.get(0)
+            (
+                _,
+                hidden_state,
+                pd_hidden_dst_indices,
+                pd_hidden_dst_indices_by_pp,
+                pd_hidden_pp_slices,
+                pd_hidden_start,
+            ) = hidden_reservation
+            if hidden_state is not None:
+                decode_req.pd_hidden_state = hidden_state
 
             dst_kv_indices = self._pre_alloc(
                 decode_req.req,
@@ -2440,7 +2528,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         )
                     ),
                     "decode_radix_cache_enabled": bool(
-                        self.scheduler.server_args.disaggregation_decode_enable_radix_cache
+                        get_disagg().disaggregation_decode_enable_radix_cache
                     ),
                     "hidden_start": int(pd_hidden_start),
                     "hidden_len": int(pd_hidden_len),
@@ -2520,7 +2608,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             num_device_preallocated += 1
             preallocated_reqs.append(decode_req)
-            indices_to_remove.add(i)
+            removed_rids.add(decode_req.req.rid)
             if self.scheduler.enable_lora:
                 running_loras.add(decode_req.req.lora_id)
 
@@ -2534,8 +2622,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     release_kv_cache(decode_req.req, self.tree_cache, checkpoint=False)
 
         self.queue = [
-            entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
+            entry for entry in self.queue if entry.req.rid not in removed_rids
         ]
+        if not is_pp_mode:
+            self.locally_aborted_rids.difference_update(removed_rids)
 
         return preallocated_reqs, failed_reqs
 
@@ -2572,7 +2662,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._num_published_destinations += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
-    def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
+    def _pre_alloc_host(self, decode_req: DecodeRequest, groups=None) -> bool:
         seq_len = len(decode_req.req.origin_input_ids)
         page_size = self.host_pool.page_size
         num_tokens = ceil_align(seq_len, page_size)
@@ -2582,9 +2672,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.tree_cache.disable
         ):
             self.tree_cache.evict_host(required_tokens)
-        if self.host_pool.available_size() < required_tokens:
-            return False
+        host_indices = (
+            self.host_pool.alloc(num_tokens)
+            if self.host_pool.available_size() >= required_tokens
+            else None
+        )
         swa_num_tokens = 0
+        swa_host_indices = None
+        swa_ok = True
         if self.host_swa_pool is not None:
             window_start = page_align_floor(
                 max(0, seq_len - self.scheduler.sliding_window_size), page_size
@@ -2595,19 +2690,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 entry = self.tree_cache.host_pool_group.get_entry(PoolName.SWA)
                 if entry.host_evict_fn is not None:
                     entry.host_evict_fn(required_swa_tokens)
-            if self.host_swa_pool.available_size() < required_swa_tokens:
-                return False
-        host_indices = self.host_pool.alloc(num_tokens)
-        if host_indices is None:
+            if self.host_swa_pool.available_size() >= required_swa_tokens:
+                swa_host_indices = self.host_swa_pool.alloc(swa_num_tokens)
+            swa_ok = swa_host_indices is not None
+        ok = host_indices is not None and swa_ok
+        if groups:
+            ok = all_reduce_cpu_flags([ok], groups, dist.ReduceOp.MIN)[0]
+        if not ok:
+            if swa_host_indices is not None:
+                self.host_swa_pool.free(swa_host_indices)
+            if host_indices is not None:
+                self.host_pool.free(host_indices)
             return False
         indices_by_pool = {PoolName.KV: host_indices}
         transfers = []
         state_indices = None
         if self.host_swa_pool is not None:
-            swa_host_indices = self.host_swa_pool.alloc(swa_num_tokens)
-            if swa_host_indices is None:
-                self.host_pool.free(host_indices)
-                return False
             indices_by_pool[PoolName.SWA] = swa_host_indices
             transfers.append(
                 PoolTransfer(name=PoolName.SWA, host_indices=swa_host_indices)
@@ -3286,7 +3384,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def is_commit_ready(self, decode_req: DecodeRequest) -> bool:
         """Validate metadata before this PP rank votes for transfer success."""
-        if decode_req.kv_receiver is None:
+        rid = decode_req.req.rid
+        if decode_req.kv_receiver is None or rid in self.locally_aborted_rids:
             return False
         if _is_fake_transfer(decode_req.req):
             return True
@@ -3304,29 +3403,44 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
         if actual_room == expected_room:
+            hidden_state = decode_req.pd_hidden_state
+            if (
+                hidden_state.enabled
+                and not hidden_state.streaming
+                and not hidden_state.kv_request_done()
+            ):
+                try:
+                    self._inject_full_pd_hidden(decode_req)
+                except Exception as e:
+                    self.kv_manager.record_failure(
+                        expected_room,
+                        f"PD full hidden injection failed: rid={rid}, error={e}",
+                    )
+                    self.kv_manager.update_status(expected_room, KVPoll.Failed)
+                    self.locally_aborted_rids.add(rid)
+                    return False
+                hidden_state.mark_kv_done()
             return True
 
-        rid = decode_req.req.rid
-        if rid not in self.locally_aborted_rids:
-            self.locally_aborted_rids.add(rid)
-            logger.error(
-                "V2 metadata room mismatch before PP consensus: rid=%s "
-                "expected_room=%s actual_room=%s metadata_buffer_index=%s "
-                "tp_rank=%s",
+        self.locally_aborted_rids.add(rid)
+        logger.error(
+            "V2 metadata room mismatch before PP consensus: rid=%s "
+            "expected_room=%s actual_room=%s metadata_buffer_index=%s "
+            "tp_rank=%s",
+            rid,
+            expected_room,
+            actual_room,
+            idx,
+            self.tp_rank,
+        )
+        try:
+            decode_req.kv_receiver.abort()
+        except Exception as e:
+            logger.warning(
+                "kv_receiver.abort failed for V2 metadata mismatch rid=%s: %s",
                 rid,
-                expected_room,
-                actual_room,
-                idx,
-                self.tp_rank,
+                e,
             )
-            try:
-                decode_req.kv_receiver.abort()
-            except Exception as e:
-                logger.warning(
-                    "kv_receiver.abort failed for V2 metadata mismatch rid=%s: %s",
-                    rid,
-                    e,
-                )
         return False
 
     def filter_commit_ready_rids(self, rids: List[str]) -> List[str]:
@@ -3336,7 +3450,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             for decode_req in self.queue
             if decode_req.req.rid in rid_set and self.is_commit_ready(decode_req)
         }
-        return [rid for rid in rids if rid in ready]
+        votes = all_reduce_cpu_flags(
+            [
+                (
+                    KVPoll.Success
+                    if rid in ready
+                    else (
+                        KVPoll.Failed
+                        if rid in self.locally_aborted_rids
+                        else KVPoll.Transferring
+                    )
+                )
+                for rid in rids
+            ],
+            (self.gloo_group, self.scheduler.attn_cp_cpu_group),
+            dist.ReduceOp.MIN,
+        )
+        failed = {rid for rid, vote in zip(rids, votes) if vote == KVPoll.Failed}
+        if failed:
+            self.locally_aborted_rids.update(failed)
+            for decode_req in self.queue:
+                if decode_req.req.rid in failed and decode_req.kv_receiver is not None:
+                    decode_req.kv_receiver.conclude_state = KVPoll.Failed
+        return [rid for rid, vote in zip(rids, votes) if vote == KVPoll.Success]
 
     def _free_metadata_buffer(self, decode_req: DecodeRequest) -> None:
         if (
@@ -3360,11 +3496,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     ) -> None:
         rid = decode_req.req.rid
         receiver = decode_req.kv_receiver
-        if receiver is not None:
-            try:
-                receiver.abort()
-            except Exception as e:
-                logger.warning("kv_receiver.abort failed for rid=%s: %s", rid, e)
         if stream_error:
             error_message = (
                 f"{error_prefix} for request rank={self.tp_rank} {rid=} "
@@ -3389,21 +3520,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.scheduler.output_streamer.stream_output(
                 [decode_req.req], decode_req.req.return_logprob
             )
-            if self.scheduler.enable_hisparse:
-                self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
             if self.scheduler.metrics_reporter.enable_metrics:
                 self.scheduler.metrics_collector.increment_transfer_failed_reqs()
+        defer_release = self._abort_receiver_if_writing(decode_req)
         self._clean_hicache_prefetch_resources(decode_req)
-        if (
-            stream_error
-            and self.enable_deferred_kv_release
-            and receiver is not None
-            and receiver.abort_notified
-        ):
+        if defer_release:
             self._defer_release(decode_req)
-            if receiver is not None:
-                decode_req.kv_receiver = None
             return
+        if self.scheduler.enable_hisparse:
+            self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
         if receiver is not None:
             try:
                 receiver.clear()
@@ -3411,8 +3536,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 pass
             decode_req.kv_receiver = None
         req = decode_req.req
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if (
+            req.kv.holds_kv
+            or req.kv.holds_mamba
+            or (self.enable_host_receive and decode_req.host_staged)
+        ):
+            self._release_request(decode_req)
         self._release_pd_hidden_rows(decode_req)
         self._free_metadata_buffer(decode_req)
 
@@ -3545,57 +3674,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             output_topk_index,
             output_hidden_states,
             output_dsa_topk_indices,
-            output_bootstrap_room,
-        ) = metadata[:14]
-        # Validate bootstrap_room to detect context corruption
-        actual_room = output_bootstrap_room[0].item()
-        expected_room = (
-            decode_req.req.bootstrap_room
-            if decode_req.req.bootstrap_room is not None
-            else 0
-        )
-
-        if _is_fake_transfer(decode_req.req):
-            pass
-        elif actual_room == 0:
-            # Should never happen: _poll_with_metadata_gate already confirmed
-            # readiness on all TP ranks. Abort deterministically to avoid
-            # cross-rank queue divergence.
-            logger.error(
-                f"Metadata unexpectedly not ready after readiness gate: "
-                f"request {decode_req.req.rid}, bootstrap_room={expected_room}, "
-                f"metadata_buffer_index={idx}"
-            )
-            prepare_abort(
-                decode_req.req,
-                "Metadata unexpectedly not ready after readiness gate "
-                "(bootstrap_room=0)",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-            decode_req.kv_receiver.clear()
-            decode_req.kv_receiver = None
-            self._release_pd_hidden_rows(decode_req)
-            return
-        elif actual_room != expected_room:
-            # Real corruption detected (mismatch)
-            # Abort the request and remove from the queue
-            error_msg = (
-                f"Context corruption detected: Request {decode_req.req.rid} "
-                f"(bootstrap_room={expected_room}) received metadata from "
-                f"bootstrap_room={actual_room}. "
-                f"Metadata buffer index: {idx}. "
-                f"This indicates metadata buffer index collision."
-            )
-            logger.error(error_msg)
-            prepare_abort(
-                decode_req.req,
-                "Metadata corruption detected - bootstrap_room mismatch",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-            decode_req.kv_receiver.clear()
-            decode_req.kv_receiver = None
-            self._release_pd_hidden_rows(decode_req)
-            return
+        ) = metadata[:13]
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
@@ -3698,26 +3777,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
 
-    def _pollers(self) -> list:
+    def _pollers(self, queue=None) -> list:
+        target = self.queue if queue is None else queue
         if self.scheduler.enable_decode_hicache:
-            return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
-        return [dr.kv_receiver for dr in self.queue]
+            return [HiCacheRestoreGatedKVReceiver(dr) for dr in target]
+        return [dr.kv_receiver for dr in target]
 
-    def _poll_with_metadata_gate(self) -> List[int]:
+    def _poll_with_metadata_gate(self, queue=None) -> List[int]:
+        target = self.queue if queue is None else queue
         return poll_and_all_reduce(
-            self._pollers(),
+            self._pollers(target),
             self.gloo_group,
-            decode_reqs=self.queue,
+            decode_reqs=target,
             metadata_buffers=self.metadata_buffers,
         )
 
-    def _poll_with_staging(self) -> list:
+    def _poll_with_staging(self, queue=None) -> list:
+        target = self.queue if queue is None else queue
         return poll_and_all_reduce_with_staging(
-            self.queue,
+            target,
             self.staging_handler,
             self.gloo_group,
             metadata_buffers=self.metadata_buffers,
-            pollers=self._pollers(),
+            pollers=self._pollers(target),
         )
 
     def _drain_pd_hidden_ready_chunks(self, decode_req: DecodeRequest) -> None:
@@ -3817,7 +3899,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
         indices = decode_req.pd_hidden_dst_indices
         if indices is None and decode_req.pd_hidden_dst_indices_by_pp:
-            indices = next(iter(decode_req.pd_hidden_dst_indices_by_pp.values()))
+            indices = next(
+                (
+                    rows
+                    for rows in decode_req.pd_hidden_dst_indices_by_pp.values()
+                    if rows
+                ),
+                None,
+            )
         if not indices:
             return
         pool = getattr(self.metadata_buffers, "pd_hidden_pool", None)
@@ -3863,53 +3952,134 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if self.enable_host_receive and decode_req.host_staged:
             decode_req.kv_receiver.abort()
 
+    def _abort_receiver_if_writing(self, decode_req: DecodeRequest) -> bool:
+        receiver = decode_req.kv_receiver
+        if receiver is None:
+            return False
+        requires_host_drain = (
+            self.enable_host_receive and decode_req.host_staged
+        )
+        if requires_host_drain:
+            self._abort_failed_transfer(decode_req)
+            return True
+        state = receiver.conclude_state
+        hidden = decode_req.pd_hidden_state
+        abort_receiver = state not in (KVPoll.Failed, KVPoll.Success) or (
+            state == KVPoll.Success
+            and hidden.enabled
+            and hidden.streaming
+            and not hidden.hidden_request_done()
+        )
+        deferrable = (
+            self.enable_deferred_kv_release
+            and hasattr(receiver, "abort_notified")
+            and receiver.kv_mgr.enable_deferred_decode_kv_release
+        )
+        if abort_receiver:
+            if deferrable and not receiver.abort_notified:
+                receiver.ensure_abort_notified(force_arm=True)
+            try:
+                receiver.abort()
+            except Exception as e:
+                logger.warning(
+                    "Decode receiver abort failed for rid=%s: %s",
+                    decode_req.req.rid,
+                    e,
+                )
+        elif deferrable and not receiver.abort_notified:
+            receiver.ensure_abort_notified(force_arm=True)
+        return bool(deferrable and receiver.abort_notified)
+
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
-        if not self.queue:
+        groups = (self.gloo_group,)
+        queue = consensus_align_queue_items(self.queue, lambda dr: dr.req.rid, groups)
+        if not queue:
             return []
+        selected = set(rids_to_check) if rids_to_check is not None else None
 
         if self.scheduler.enable_decode_hicache:
-            self._process_hicache_local_restores(
-                [
-                    decode_req
-                    for decode_req in self.queue
-                    if rids_to_check is None or decode_req.req.rid in rids_to_check
-                ]
-            )
+            self._process_hicache_local_restores(queue)
 
         if self.enable_staging:
-            polls = self._poll_with_staging()
+            polls = self._poll_with_staging(queue)
         else:
-            polls = self._poll_with_metadata_gate()
+            polls = self._poll_with_metadata_gate(queue)
 
-        transferred_reqs = []
-        indices_to_remove = set()
-        # Queue-removed but held for deferred release; excluded from the metadata
-        # teardown below.
-        deferred_indices = set()
-        for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
+        local_status = []
+        for decode_req, poll in zip(queue, polls):
             try:
                 self._consume_pd_hidden_acked_chunks(decode_req)
                 self._drain_pd_hidden_ready_chunks(decode_req)
+                restore = decode_req.hicache_restore_status
+                req = decode_req.req
+                if (
+                    restore == HiCacheRestoreResult.FAILED
+                    or isinstance(req.finished_reason, FINISH_ABORT)
+                    or req.rid in self.locally_aborted_rids
+                ):
+                    poll = KVPoll.Failed
+                elif poll == KVPoll.Success:
+                    if (
+                        self.scheduler.enable_decode_hicache
+                        and restore == HiCacheRestoreResult.PENDING
+                    ):
+                        poll = KVPoll.Transferring
+                    elif selected is None or req.rid in selected:
+                        if (
+                            self.enable_host_receive
+                            and decode_req.host_staged
+                            and not self.scheduler.disagg_decode_prealloc_queue.allocate_host_staged(
+                                decode_req
+                            )
+                        ):
+                            poll = KVPoll.Transferring
+                        else:
+                            if not _is_fake_transfer(req):
+                                actual_room = self.metadata_buffers.bootstrap_room[
+                                    decode_req.metadata_buffer_index, 0
+                                ].item()
+                                if (
+                                    actual_room != (req.bootstrap_room or 0)
+                                    or actual_room == 0
+                                ):
+                                    raise ValueError(
+                                        f"Decode metadata room mismatch: expected {req.bootstrap_room}, got {actual_room}"
+                                    )
+                            hidden_state = decode_req.pd_hidden_state
+                            if not hidden_state.kv_request_done():
+                                if hidden_state.enabled and not hidden_state.streaming:
+                                    self._inject_full_pd_hidden(decode_req)
+                                hidden_state.mark_kv_done()
+                            if not hidden_state.request_done():
+                                poll = KVPoll.Transferring
             except Exception as e:
                 error_message = (
-                    "PD hidden decode transfer failed while draining chunks: "
+                    "Decode transfer could not finish: "
                     f"rid={decode_req.req.rid}, room={decode_req.req.bootstrap_room}, "
                     f"error={e}"
                 )
                 self.kv_manager.record_failure(
-                    decode_req.req.bootstrap_room,
-                    error_message,
+                    decode_req.req.bootstrap_room, error_message
                 )
                 self.kv_manager.update_status(
-                    decode_req.req.bootstrap_room,
-                    KVPoll.Failed,
+                    decode_req.req.bootstrap_room, KVPoll.Failed
                 )
                 poll = KVPoll.Failed
+            local_status.append(poll)
 
+        agreed = all_reduce_cpu_flags(local_status, groups, dist.ReduceOp.MIN)
+        transferred_reqs = []
+        removed_rids = set()
+        for decode_req, poll in zip(queue, agreed):
+            if selected is not None and decode_req.req.rid not in selected:
+                if poll == KVPoll.Failed:
+                    self.locally_aborted_rids.add(decode_req.req.rid)
+                    if decode_req.kv_receiver is not None:
+                        self._abort_receiver_if_writing(decode_req)
+                        decode_req.kv_receiver.conclude_state = KVPoll.Failed
+                continue
             if poll == KVPoll.Failed:
-                self._abort_failed_transfer(decode_req)
+                receiver = decode_req.kv_receiver
                 error_message = (
                     f"Decode transfer failed for request rank={self.tp_rank} "
                     f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
@@ -3917,7 +4087,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 is_propagated = False
                 failure_reason = "KV transfer failed"
                 try:
-                    decode_req.kv_receiver.failure_exception()
+                    receiver.failure_exception()
                 except Exception as e:
                     error_message += f" with exception {e}"
                     is_propagated = getattr(e, "is_from_another_rank", False)
@@ -3926,6 +4096,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     is_propagated = False
                     failure_reason = "HiCache restore failed"
                     error_message += " (HiCache local restore failed on this rank)"
+                defer_release = self._abort_receiver_if_writing(decode_req)
                 self._clean_hicache_prefetch_resources(decode_req)
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
@@ -3941,82 +4112,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     [decode_req.req],
                     decode_req.req.return_logprob,
                 )
-                if self.scheduler.enable_hisparse:
-                    self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
-                requires_host_drain = (
-                    self.enable_host_receive and decode_req.host_staged
-                )
-                deferrable = (
-                    self.enable_deferred_kv_release
-                    and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
-                )
-                if deferrable and not decode_req.kv_receiver.abort_notified:
-                    # A failure decode did not initiate (prefill fault, transport
-                    # error, hicache restore failure) can still have sibling-rank
-                    # writes in flight toward these pages. force_arm: a partial
-                    # send_metadata leaves init_time None though earlier ranks
-                    # already hold destinations; this path always reaches
-                    # _do_release, which clears the tracker.
-                    decode_req.kv_receiver.ensure_abort_notified(force_arm=True)
-                if requires_host_drain or (
-                    deferrable and decode_req.kv_receiver.abort_notified
-                ):
-                    # Host pages always await a drain ack. A receiver that could
-                    # not notify (metadata never published, so no prefill holds
-                    # its destination info) has nothing in flight and releases
-                    # immediately below.
+                if defer_release:
                     self._defer_release(decode_req)
-                    deferred_indices.add(i)
-                    indices_to_remove.add(i)
                 else:
-                    # release pre-allocated kv cache, but don't insert into the tree since it's failed
-                    self._release_request(decode_req)
-                    self._release_pd_hidden_rows(decode_req)
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    indices_to_remove.add(i)
-                self._record_transfer_failure(failure_reason)
-                continue
-            elif poll == KVPoll.Success:
-                if self.enable_host_receive and decode_req.host_staged:
-                    if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-                        self.scheduler.output_streamer.stream_output(
-                            [decode_req.req], decode_req.req.return_logprob
-                        )
-                        self._release_request(decode_req)
-                        decode_req.kv_receiver.clear()
-                        decode_req.kv_receiver = None
-                        indices_to_remove.add(i)
-                        continue
-                    if not self.scheduler.disagg_decode_prealloc_queue.allocate_host_staged(
-                        decode_req
-                    ):
-                        continue
-                hidden_state = decode_req.pd_hidden_state
-                hidden_state.mark_kv_done()
-                if hidden_state.enabled and not hidden_state.streaming:
-                    self._inject_full_pd_hidden(decode_req)
-                if not hidden_state.request_done():
-                    continue
-                self._commit_transfer_to_req(decode_req)
-                indices_to_remove.add(i)
-                # Check if request was aborted due to corruption
-                if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req],
-                        decode_req.req.return_logprob,
-                    )
                     if self.scheduler.enable_hisparse:
                         self.scheduler.hisparse_coordinator.request_finished(
                             decode_req.req
                         )
-                    self._clean_hicache_prefetch_resources(decode_req)
                     self._release_request(decode_req)
-                    self._record_transfer_failure(
-                        decode_req.req.finished_reason.message
-                    )
-                else:
-                    transferred_reqs.append(decode_req.req)
+                    if decode_req.kv_receiver is not None:
+                        decode_req.kv_receiver.clear()
+                        decode_req.kv_receiver = None
+                    self._release_completed_transfer_buffers(decode_req)
+                removed_rids.add(decode_req.req.rid)
+                self._record_transfer_failure(failure_reason)
+            elif poll == KVPoll.Success:
+                self._commit_transfer_to_req(decode_req)
+                removed_rids.add(decode_req.req.rid)
+                self._release_completed_transfer_buffers(decode_req)
+                transferred_reqs.append(decode_req.req)
             elif poll in [
                 KVPoll.Bootstrapping,
                 KVPoll.WaitingForInput,
@@ -4026,29 +4140,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
-        for i in indices_to_remove:
-            if i in deferred_indices:
-                # Held for deferred release; metadata buffer freed at resolve time.
-                continue
-            if self.enable_staging and self.staging_handler.is_staging_room(
-                self.queue[i].req.bootstrap_room
-            ):
-                self.staging_handler.unregister_decode_req(
-                    self.queue[i].req.bootstrap_room
-                )
-            idx = self.queue[i].metadata_buffer_index
-            assert idx != -1
-            # Reset so the next owner sees actual_room == 0 ("not yet written")
-            # instead of the stale value, avoiding a false-positive mismatch.
-            self.metadata_buffers.bootstrap_room[idx] = 0
-            self.req_to_metadata_buffer_idx_allocator.free(idx)
-            self._release_pd_hidden_rows(self.queue[i])
-
-        self.queue = [
-            entry for i, entry in enumerate(self.queue) if i not in indices_to_remove
-        ]
-
+        self.queue = [dr for dr in self.queue if dr.req.rid not in removed_rids]
+        self.locally_aborted_rids.difference_update(removed_rids)
         return transferred_reqs
+
+    def _release_completed_transfer_buffers(self, decode_req: DecodeRequest) -> None:
+        room = decode_req.req.bootstrap_room
+        if self.enable_staging and self.staging_handler.is_staging_room(room):
+            self.staging_handler.unregister_decode_req(room)
+        idx = decode_req.metadata_buffer_index
+        assert idx != -1
+        self.metadata_buffers.bootstrap_room[idx] = 0
+        self.req_to_metadata_buffer_idx_allocator.free(idx)
+        self._release_pd_hidden_rows(decode_req)
 
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         start_time = time.monotonic()
@@ -4074,10 +4178,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         room = decode_req.req.bootstrap_room
         if self.enable_staging and self.staging_handler.is_staging_room(room):
             self.staging_handler.unregister_decode_req(room)
+        if self.scheduler.enable_hisparse:
+            self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
         # release pre-allocated kv cache, but don't insert into the tree since it's failed
         self._release_request(decode_req)
         self.metadata_buffers.bootstrap_room[idx] = 0
         self.req_to_metadata_buffer_idx_allocator.free(idx)
+        self._release_pd_hidden_rows(decode_req)
         if not (self.enable_host_receive and decode_req.host_staged):
             decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
         decode_req.kv_receiver.clear()
@@ -4512,11 +4619,14 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Try to resume retracted requests if there is enough space for another
             # `num_reserved_decode_tokens` decode steps.
-            resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs()
+            prealloc_queue = self.disagg_decode_prealloc_queue
+            resumed_reqs = prealloc_queue.resume_retracted_reqs()
             self.waiting_queue.extend(resumed_reqs)
-            if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
-                # still retracted requests pending: do not allocate new ones
-                return
+            retracted = bool(prealloc_queue.retracted_queue)
+            if prealloc_queue.gloo_group.size() > 1:
+                retracted = all_reduce_cpu_flags(
+                    [retracted], (prealloc_queue.gloo_group,), dist.ReduceOp.MAX
+                )[0]
 
             if not hasattr(self, "polling_count"):
                 self.polling_count = 0
@@ -4527,8 +4637,11 @@ class SchedulerDisaggregationDecodeMixin:
             self.polling_count = (self.polling_count + 1) % self.polling_interval
 
             if self.polling_count % self.polling_interval == 0:
-                if get_disagg().disaggregation_decode_host_receive_threshold == 1:
-                    req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
+                if (
+                    not retracted
+                    and get_disagg().disaggregation_decode_host_receive_threshold == 1
+                ):
+                    req_conns, _ = prealloc_queue.pop_preallocated()
                     self.disagg_decode_transfer_queue.extend(req_conns)
                 transferred_reqs = (
                     self.disagg_decode_transfer_queue.pop_transferred()
@@ -4538,9 +4651,12 @@ class SchedulerDisaggregationDecodeMixin:
                         # Direct-to-host: KV data already in host pool, skip staging
                         self.hisparse_coordinator.admit_request_direct(req)
                 self.waiting_queue.extend(transferred_reqs)
-                if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                if (
+                    not retracted
+                    and get_disagg().disaggregation_decode_host_receive_threshold < 1
+                ):
                     # Give completed host transfers device space before new arrivals.
-                    req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
+                    req_conns, _ = prealloc_queue.pop_preallocated()
                     self.disagg_decode_transfer_queue.extend(req_conns)
         finally:
             elapsed_ms = (time.monotonic() - pd_t0) * 1000.0
@@ -4584,6 +4700,10 @@ _METHODS["DecodePreallocQueue._match_prefix_and_lock"] = DecodePreallocQueue._ma
 _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"] = DecodePreallocQueue._create_receiver_and_enqueue
 _METHODS["DecodePreallocQueue._consume_prefill_rank_query"] = DecodePreallocQueue._consume_prefill_rank_query
 _METHODS["DecodePreallocQueue._resolve_pending_reqs"] = DecodePreallocQueue._resolve_pending_reqs
+_METHODS["DecodePreallocQueue.resume_retracted_reqs"] = DecodePreallocQueue.resume_retracted_reqs
+_METHODS["DecodePreallocQueue._update_handshake_waiters"] = DecodePreallocQueue._update_handshake_waiters
+_METHODS["DecodePreallocQueue._reserve_pd_hidden_prealloc"] = DecodePreallocQueue._reserve_pd_hidden_prealloc
+_METHODS["DecodePreallocQueue._fail_preallocation"] = DecodePreallocQueue._fail_preallocation
 _METHODS["DecodePreallocQueue.pop_preallocated"] = DecodePreallocQueue.pop_preallocated
 _METHODS["DecodePreallocQueue._send_kv_metadata"] = DecodePreallocQueue._send_kv_metadata
 _METHODS["DecodePreallocQueue._pre_alloc"] = DecodePreallocQueue._pre_alloc
@@ -4599,9 +4719,17 @@ _METHODS["DecodeTransferQueue.abort_matching"] = DecodeTransferQueue.abort_match
 _METHODS["DecodeTransferQueue._release_pd_hidden_rows"] = DecodeTransferQueue._release_pd_hidden_rows
 _METHODS["DecodeTransferQueue._consume_pd_hidden_acked_chunks"] = DecodeTransferQueue._consume_pd_hidden_acked_chunks
 _METHODS["DecodeTransferQueue._commit_transfer_to_req"] = DecodeTransferQueue._commit_transfer_to_req
+_METHODS["DecodeTransferQueue._pollers"] = DecodeTransferQueue._pollers
+_METHODS["DecodeTransferQueue._poll_with_metadata_gate"] = DecodeTransferQueue._poll_with_metadata_gate
+_METHODS["DecodeTransferQueue._poll_with_staging"] = DecodeTransferQueue._poll_with_staging
 _METHODS["DecodeTransferQueue._drain_pd_hidden_ready_chunks"] = DecodeTransferQueue._drain_pd_hidden_ready_chunks
 _METHODS["DecodeTransferQueue._inject_full_pd_hidden"] = DecodeTransferQueue._inject_full_pd_hidden
+_METHODS["DecodeTransferQueue._abort_failed_transfer"] = DecodeTransferQueue._abort_failed_transfer
+_METHODS["DecodeTransferQueue._abort_receiver_if_writing"] = DecodeTransferQueue._abort_receiver_if_writing
 _METHODS["DecodeTransferQueue.pop_transferred"] = DecodeTransferQueue.pop_transferred
+_METHODS["DecodeTransferQueue._release_completed_transfer_buffers"] = DecodeTransferQueue._release_completed_transfer_buffers
+_METHODS["DecodeTransferQueue._defer_release"] = DecodeTransferQueue._defer_release
+_METHODS["DecodeTransferQueue._do_release"] = DecodeTransferQueue._do_release
 _METHODS["DecodeTransferQueue.release_memory_occupation"] = DecodeTransferQueue.release_memory_occupation
 DecodeTransferQueue = _NATIVE.DecodeTransferQueue
 _METHODS["SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode"] = SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode
@@ -4641,12 +4769,20 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._match_prefix_and_lock", _METHODS["DecodePreallocQueue._match_prefix_and_lock"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._create_receiver_and_enqueue", _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._resolve_pending_reqs", _METHODS["DecodePreallocQueue._resolve_pending_reqs"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.resume_retracted_reqs", _METHODS["DecodePreallocQueue.resume_retracted_reqs"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._update_handshake_waiters", _METHODS["DecodePreallocQueue._update_handshake_waiters"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.pop_preallocated", _METHODS["DecodePreallocQueue.pop_preallocated"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._send_kv_metadata", _METHODS["DecodePreallocQueue._send_kv_metadata"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._pre_alloc", _METHODS["DecodePreallocQueue._pre_alloc"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.__init__", _METHODS["DecodeTransferQueue.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._commit_transfer_to_req", _METHODS["DecodeTransferQueue._commit_transfer_to_req"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._pollers", _METHODS["DecodeTransferQueue._pollers"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._poll_with_metadata_gate", _METHODS["DecodeTransferQueue._poll_with_metadata_gate"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._poll_with_staging", _METHODS["DecodeTransferQueue._poll_with_staging"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._abort_failed_transfer", _METHODS["DecodeTransferQueue._abort_failed_transfer"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.pop_transferred", _METHODS["DecodeTransferQueue.pop_transferred"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._defer_release", _METHODS["DecodeTransferQueue._defer_release"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._do_release", _METHODS["DecodeTransferQueue._do_release"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.release_memory_occupation", _METHODS["DecodeTransferQueue.release_memory_occupation"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode", _METHODS["SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode", _METHODS["SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode"], HookType.REPLACE)
@@ -4665,6 +4801,8 @@ def register_hooks():
     _NATIVE.DecodePreallocQueue._abort_one_prealloc = _METHODS["DecodePreallocQueue._abort_one_prealloc"]
     _NATIVE.DecodePreallocQueue.drop_by_rids = _METHODS["DecodePreallocQueue.drop_by_rids"]
     _NATIVE.DecodePreallocQueue.abort_matching = _METHODS["DecodePreallocQueue.abort_matching"]
+    _NATIVE.DecodePreallocQueue._reserve_pd_hidden_prealloc = _METHODS["DecodePreallocQueue._reserve_pd_hidden_prealloc"]
+    _NATIVE.DecodePreallocQueue._fail_preallocation = _METHODS["DecodePreallocQueue._fail_preallocation"]
     _NATIVE.DecodeTransferQueue.is_commit_ready = _METHODS["DecodeTransferQueue.is_commit_ready"]
     _NATIVE.DecodeTransferQueue.filter_commit_ready_rids = _METHODS["DecodeTransferQueue.filter_commit_ready_rids"]
     _NATIVE.DecodeTransferQueue._free_metadata_buffer = _METHODS["DecodeTransferQueue._free_metadata_buffer"]
@@ -4675,6 +4813,8 @@ def register_hooks():
     _NATIVE.DecodeTransferQueue._consume_pd_hidden_acked_chunks = _METHODS["DecodeTransferQueue._consume_pd_hidden_acked_chunks"]
     _NATIVE.DecodeTransferQueue._drain_pd_hidden_ready_chunks = _METHODS["DecodeTransferQueue._drain_pd_hidden_ready_chunks"]
     _NATIVE.DecodeTransferQueue._inject_full_pd_hidden = _METHODS["DecodeTransferQueue._inject_full_pd_hidden"]
+    _NATIVE.DecodeTransferQueue._abort_receiver_if_writing = _METHODS["DecodeTransferQueue._abort_receiver_if_writing"]
+    _NATIVE.DecodeTransferQueue._release_completed_transfer_buffers = _METHODS["DecodeTransferQueue._release_completed_transfer_buffers"]
     _NATIVE._matches_abort_rid = _matches_abort_rid
     HookRegistry.register("sglang.srt.disaggregation.decode.alloc_for_decode_prealloc_hisparse", alloc_for_decode_prealloc_hisparse, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.alloc_for_decode_prealloc", alloc_for_decode_prealloc, HookType.REPLACE)

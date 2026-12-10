@@ -331,12 +331,22 @@ def prepare_qkv_latent(
     input_quant_args: N0.Optional[N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]] = None,
 ):
     assert self.q_lora_rank is not None
+    from hcu_sglang.layers.glm53_decode import lightop_int8_norm_quant_enabled
+
     if (
-        self._lightop_glm_fusions
-        and N0.envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-        and isinstance(hidden_states, tuple)
+        isinstance(hidden_states, tuple)
         and len(hidden_states) == 3
         and isinstance(hidden_states[2], N0.torch.Tensor)
+        and (
+            (
+                hidden_states[0].dtype == N0.torch.int8
+                and lightop_int8_norm_quant_enabled()
+            )
+            or (
+                self._lightop_glm_fusions
+                and N0.envs.SGLANG_LIGHTOP_NORM_QUANT.get()
+            )
+        )
     ):
         quant, scale, bf16 = hidden_states
         return self.fused_qkv_a_proj_with_mqa((quant, scale, bf16.dtype))[0]
@@ -366,6 +376,24 @@ def prepare_qkv_latent(
             backend=self.fused_a_gemm_backend,
         )
     return self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
+
+
+def q_b_proj_forward(self, q_lora) -> N0.torch.Tensor:
+    if isinstance(q_lora, tuple):
+        q = self.q_b_proj(q_lora)[0]
+        return q.view(-1, self.num_local_heads, self.qk_head_dim)
+    if self._use_min_latency_q_b_gemm is None:
+        self._use_min_latency_q_b_gemm = (
+            self._q_b_proj_verified_shape
+            and N0.fused_a_gemm_weight_eligible(self.q_b_proj)
+        )
+    if self._use_min_latency_q_b_gemm:
+        q = N0.linear_with_fused_a_gemm(
+            self.q_b_proj, q_lora, backend=self.fused_a_gemm_backend
+        )
+    else:
+        q = self.q_b_proj(q_lora)[0]
+    return q.view(-1, self.num_local_heads, self.qk_head_dim)
 
 
 def forward_absorb_prepare(
@@ -432,10 +460,14 @@ def forward_absorb_prepare(
             and not N1.is_kv_b_lora_active(self)
             and not N1._ENABLE_DSA_Q8KV8_BORN_FP8_Q
             and llama_4_scaling is None
+            and not N1.torch.compiler.is_compiling()
         ):
+            from sglang.kernels.fused_op import get_fused_op_backend
             from hcu_sglang.layers.attention.current_dsa.glm53_fp8_kv_producer import use_fused_kv_producer
 
-            kv_fusion = use_fused_kv_producer(self, forward_batch, positions, latent_cache)
+            kv_fusion = get_fused_op_backend() is None and use_fused_kv_producer(
+                self, forward_batch, positions, latent_cache
+            )
 
         # overlap qk norm
         if self.alt_stream is not None and get_is_capture_mode():
@@ -884,6 +916,15 @@ def forward_absorb_core(
             save_kv_cache=save_kv_cache,
             **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
         )
+
+    prefill_plan = getattr(
+        getattr(forward_batch, "spec_info", None), "prefill_plan", None
+    )
+    if prefill_plan is not None and prefill_plan.num_local_queries == 0:
+        output = attn_output.new_empty((0, self.hidden_size))
+        if self.next_skip_topk is None:
+            return output
+        return output, topk_indices if self.next_skip_topk else None
 
     # correct attn_output with respect to lse from other ranks
     if self.is_dcp_mla_decode_phase(forward_batch):

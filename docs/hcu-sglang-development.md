@@ -66,6 +66,7 @@
 - [2026-12-08 Qwen4-35B 前向单流开关](#2026-12-08-qwen4-35b-前向单流开关)
 - [2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22](#2026-12-09-glm-53-flash-fp8-同步-releasesglang_v0522)
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
+- [2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步](#2026-12-10-glm-53-w4a8-21-笔全链路优化与-pdcp-修复同步)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -7773,3 +7774,15 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 将 GLM-5.3-Flash Channel FP8 分支线性变基至最新 `release/sglang_v0.5.22`（`a76be7a`），保留上游 `#230`、`#231`、`#233`、`#234`、`#235` 的全部改动与当前仓库 `architecture.html` 基线快照约定。同步修复 [prefill.py](../hcu_sglang/disagg/prefill.py) 在途请求超 60 秒未清理告警日志中的 `self.ps.tp_rank` 属性误用，统一改用 `get_parallel().tp_rank`，与同文件其余告警日志读取方式一致。
 
 实际验证覆盖 HCU 节点上 GLM-5.3-Flash Channel FP8 的 IFB 8 卡调用对齐、Decode Full CUDA Graph 捕获与重放、性能对比、GSM8K 全集与 GPQA 精度验收，以及 EPD 分离（含真图多模态）功能与性能对照；本次变基与日志修复在本地完成 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`git diff --check` 及质量/合规/安全门禁复核，未在变基后重复启动远端 GPU 服务。
+
+## 2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步
+
+以 `release/sglang_v0.5.22` 的 `61e6930` 为基线（原迁移以 `a76be7a` 起步，已先后 rebase 保留 `#236` 的 `_process_deferred_reqs` 兼容修复与 `#138` 的 GLM-5.3-Flash Channel FP8 运行时支持），将上游优化分支的 21 笔 GLM-5.3 W4A8 优化与修复同步至 `hcu_sglang`（其中组 1 `5e7c914` 与组 2 `c783b42` 已在 `0.5.22` 对齐并跳过，`PR #75` 暂不合入）。全部实现保持零 `hcu_ops` 依赖（Decode / Verify / Draft Extend 融合走纯 LightOp），并通过 HCU 与 GLM-5.3 模型开关做 opt-in 作用域隔离。
+
+- **W4A8 MoE 与重叠**：[DeepEP W4A8 缓存复用](../hcu_sglang/layers/moe/deepep_w4a8.py)按 `(device, stream, dtype)` 复用 `gateup` 与 `down_output` masked 工作区；[MegaMoE 运行时](../hcu_sglang/layers/moe/mega_moe.py)与 [DeepSeek MoE 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py)同步 `SGLANG_HCU_W4A8_SHARED_OVERLAP`、`SGLANG_HCU_SHARED_COMBINE_OVERLAP`、`SGLANG_HCU_COMBINE_OVERLAP_SMS` 及 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`。
+- **PD 分离与共识可靠性**：[分离工具](../hcu_sglang/disagg/utils.py)、[Prefill 队列与调度](../hcu_sglang/disagg/prefill.py)、[Decode 调度](../hcu_sglang/disagg/decode.py)、[调度混入](../hcu_sglang/disagg/scheduler.py)、[PP 协作](../hcu_sglang/disagg/pp.py)、[Mooncake 连接与传输](../hcu_sglang/disagg/mooncake.py)及 [Mooncake 传输器](../hcu_sglang/disagg/transport_mooncake.py)同步 Gloo 队列对齐 `consensus_align_queue_items` / `all_reduce_cpu_flags`、两阶段 bootstrap 预留回滚提交、`kv_write_done_event` 与 `source_event` 流水线传递、NextN 草稿窄 D2H 拷贝、`SGLANG_DISAGG_CP0_ONLY_AUX`、`SGLANG_DISAGG_STREAM_DSA_INDEX_K` 与 `can_omit_final_dsa_state`。
+- **LayerSplit 页表去重与直写**：[DSA 层切分缓存池](../hcu_sglang/mem_cache/dsa_cache_layer_split.py)与 [FP8 KV 生产者](../hcu_sglang/layers/attention/current_dsa/glm53_fp8_kv_producer.py)同步历史页优先的固定形状紧凑页表 `_compact_main_kv_pages` 与 `SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE`，并同步更新 [DSA 计划回归](../tests/runtime/dsa_plan_fix.py)对 `all_page_ids` 的紧凑顺序预期。
+- **Ragged TopK v2 与纯 LightOp 融合**：[TopK v2 内核](../hcu_sglang/jit_overlay/csrc/deepseek_v4/topk_v2.cuh)、[TopK 实现头](../hcu_sglang/jit_overlay/include/sgl_kernel/deepseek_v4/topk_impl.cuh)、[DSA TopK 封装](../hcu_sglang/layers/attention/dsa_topk.py)与 [Indexer](../hcu_sglang/layers/attention/current_dsa/indexer.py)补齐 `topk_transform_ragged_hcu` 与 `D_out` 对齐；[路由后处理](../hcu_sglang/layers/moe/topk_source.py)、[GLM-5.3 Decode 融合](../hcu_sglang/layers/glm53_decode.py)、[RoPE 封装](../hcu_sglang/layers/rotary.py)、[INT8 量化方案](../hcu_sglang/layers/quantization/compressed_int8.py)、[W4A8 量化方案](../hcu_sglang/layers/quantization/slimquant_w4a8.py)、[DeepSeek MLP 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/mlp.py)、[DeepSeek Attention 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py)及[环境变量表](../hcu_sglang/environ.py)同步 `moe_fused_gate` 动态 `num_token_non_padded` 探测、`SGLANG_GLM_INT8_NORM_QUANT` / `SGLANG_GLM_INT8_SILU_QUANT`、`SGLANG_HCU_ROPE_MAX_THREADS` 与默认 `SGLANG_LIGHTOP_FUSION_PHASES="verify,draft_decode,draft_extend"`。
+- **Prefill CP 瘦身与分段规划**：新增 [Prefill CP 瘦身](../hcu_sglang/glm53_prefill_cp.py)与 [草稿尾行规划](../hcu_sglang/draft_prefill_plan.py)并在 [插件入口](../hcu_sglang/__init__.py)注册；联动 [CP 运行时](../hcu_sglang/cp_runtime.py)、[Prefill 输出](../hcu_sglang/prefill_output.py)、[准入拆分](../hcu_sglang/prefill_admission.py)及 [NextN 模型方法](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)启用 `SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE`、`SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD`、`SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS` 与 `SGLANG_PREFILL_MIN_SPLIT_TOKENS` / `SGLANG_PREFILL_TAIL_ABSORB_SLACK`。
+
+当前完成本机 Python 3.12 环境下的 `ci/l0_gate.py`、`ruff`、`py_compile`、`git diff --check`、共识契约测试、HCU 模拟 Hook 注册与 `GenerationBatchResult` dataclass 字段检验，以及对应 CPU 单元测试。HCU `0.5.22` 容器内的超节点 1P8/1D16 与 3P1D 端到端实机推理、CUDA Graph 重放及数据集精度门禁待上机验证。

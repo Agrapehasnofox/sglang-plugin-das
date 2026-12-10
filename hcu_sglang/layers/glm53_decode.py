@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -37,7 +38,9 @@ def hcu_gemm():
 @lru_cache(maxsize=1)
 def fusion_phases():
     phases = frozenset(
-        p.strip() for p in envs.SGLANG_LIGHTOP_FUSION_PHASES.get().split(",")
+        p.strip()
+        for p in envs.SGLANG_LIGHTOP_FUSION_PHASES.get().split(",")
+        if p.strip()
     )
     if not phases <= {"verify", "draft_decode", "draft_extend"}:
         raise ValueError("Unknown SGLANG_LIGHTOP_FUSION_PHASES value")
@@ -323,6 +326,32 @@ def around_v_bmm(original, attn, attn_output):
     return original(attn, attn_output)
 
 
+def lightop_int8_norm_quant_enabled() -> bool:
+    from sglang.srt.utils import get_bool_env_var
+
+    return is_hcu() and (
+        envs.SGLANG_GLM_INT8_NORM_QUANT.get()
+        or get_bool_env_var("SGLANG_HCU_FUSED_INT8_NORM_QUANT")
+    )
+
+
+@lru_cache(maxsize=1)
+def int8_norm_quant_provider():
+    try:
+        from lightop import rmsnorm
+
+        getattr(rmsnorm.op, "rms_norm_dynamic_per_token_quant_sglang")
+        fn = rmsnorm.rms_norm_dynamic_per_token_quant_sglang
+        params = inspect.signature(fn).parameters
+        if "norm_output" not in params or "residual_output" not in params:
+            logger.warning("LightOp INT8 norm quant missing v2 output parameters")
+            return None
+        return fn
+    except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
+        logger.warning("LightOp INT8 norm quant unavailable: %s", exc)
+        return None
+
+
 @lru_cache(maxsize=1)
 def norm_quant_provider():
     try:
@@ -337,17 +366,22 @@ def norm_quant_provider():
         return None, ()
 
 
-def norm_quant(norm, x, residual=None, post_residual_addition=None):
+def _uses_hip_forward(norm) -> bool:
+    from sglang.kernels.fused_op import get_fused_op_backend
+
+    if torch.compiler.is_compiling() or get_fused_op_backend() is not None:
+        return False
+    method = norm._forward_method or norm.dispatch_forward()
+    return getattr(method, "__name__", "") in ("forward_hip", "forward_cuda")
+
+
+def _can_use_lightop_quant_base(norm, x, residual=None, post_residual_addition=None):
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.runtime_context import get_exec
 
-    function, widths = norm_quant_provider()
     compatible = (
-        function is not None
-        and getattr(norm._forward_method, "__name__", "")
-        in ("forward_hip", "forward_cuda")
-        and not torch.compiler.is_compiling()
-        and not is_batch_invariant_mode_enabled()
+        not is_batch_invariant_mode_enabled()
+        and _uses_hip_forward(norm)
         and not get_exec().deterministic.enable_deterministic_inference
         and post_residual_addition is None
         and not getattr(x, "_sglang_needs_allreduce_fusion", False)
@@ -360,8 +394,6 @@ def norm_quant(norm, x, residual=None, post_residual_addition=None):
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.shape[0] > 0
-        and x.shape[1] in widths
-        and x.is_contiguous()
         and x.data_ptr() % 16 == 0
         and norm.weight.dtype == x.dtype
         and norm.weight.device == x.device
@@ -369,8 +401,8 @@ def norm_quant(norm, x, residual=None, post_residual_addition=None):
         and norm.weight.shape == (x.shape[1],)
         and norm.weight.data_ptr() % 16 == 0
     )
-    if residual is not None:
-        compatible = compatible and (
+    if compatible and residual is not None:
+        compatible = (
             residual.dtype == x.dtype
             and residual.device == x.device
             and residual.shape == x.shape
@@ -378,6 +410,17 @@ def norm_quant(norm, x, residual=None, post_residual_addition=None):
             and residual.data_ptr() % 16 == 0
             and residual.data_ptr() != x.data_ptr()
         )
+    return compatible
+
+
+def norm_quant(norm, x, residual=None, post_residual_addition=None):
+    function, widths = norm_quant_provider()
+    compatible = (
+        function is not None
+        and _can_use_lightop_quant_base(norm, x, residual, post_residual_addition)
+        and x.shape[1] in widths
+        and x.is_contiguous()
+    )
     if not compatible:
         return (
             (norm(x), x)
@@ -396,6 +439,37 @@ def norm_quant(norm, x, residual=None, post_residual_addition=None):
     return (quant, scale, out), (x if residual is None else residual)
 
 
+def int8_norm_quant(norm, x, residual=None, post_residual_addition=None):
+    compatible = (
+        lightop_int8_norm_quant_enabled()
+        and _can_use_lightop_quant_base(norm, x, residual, post_residual_addition)
+        and 0 < x.shape[1] <= 8192
+        and x.shape[1] % 16 == 0
+        and (residual is None or x.is_contiguous())
+    )
+    function = int8_norm_quant_provider() if compatible else None
+    if function is None:
+        return (
+            (norm(x), x)
+            if residual is None
+            else norm(x, residual, post_residual_addition)
+        )
+    x_in = x.contiguous() if residual is None else x
+    out = torch.empty_like(x_in)
+    residual_out = x if residual is None else torch.empty_like(x)
+    quant, scale = function(
+        x_in,
+        norm.weight,
+        norm.variance_epsilon,
+        quant_dtype=torch.int8,
+        residual=residual,
+        update_input=False,
+        norm_output=out,
+        residual_output=residual_out if residual is not None else None,
+    )
+    return (quant, scale, out), residual_out
+
+
 class LightopNorm:
     def __init__(self, norm):
         self.norm = norm
@@ -412,22 +486,70 @@ class LightopNorm:
         return output if residual is None else (output, residual_out)
 
 
+class LightopInt8Norm:
+    def __init__(self, norm):
+        self.norm = norm
+
+    def __getattr__(self, name):
+        return getattr(self.norm, name)
+
+    def __call__(self, x, residual=None, post_residual_addition=None, **kwargs):
+        if kwargs:
+            return self.norm(x, residual, post_residual_addition, **kwargs)
+        output, residual_out = int8_norm_quant(
+            self.norm, x, residual, post_residual_addition
+        )
+        return output if residual is None else (output, residual_out)
+
+
 def prepare_norm_stage(stage, batch):
     attn = getattr(stage, "_hcu_decode_attn", None)
     linear = getattr(stage, "_hcu_decode_consumer", None)
-    if (
-        attn is None
-        or not envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-        or not phase_enabled(attn, batch)
-    ):
+    mlp = getattr(stage, "_hcu_decode_mlp", None)
+    if attn is None or batch is None:
         return stage
+    from hcu_sglang.cp_runtime import mla_use_prefill_cp
     from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
     from sglang.srt.layers.layer_boundary.adapters.attention import get_attn_tp_context
-    from hcu_sglang.cp_runtime import mla_use_prefill_cp
     from sglang.srt.models.deepseek_common.attention_forward_methods import (
         AttnForwardMethod,
     )
+    from sglang.srt.runtime_context import get_forward
 
+    if lightop_int8_norm_quant_enabled() and not torch.compiler.is_compiling():
+        from hcu_sglang.layers.quantization.compressed_int8 import (
+            supports_lightop_int8_input_quant,
+        )
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+        int8_linear = linear
+        if (
+            mlp is not None
+            and isinstance(mlp, DeepseekV2MoE)
+            and mlp.num_fused_shared_experts == 0
+            and not get_moe_a2a_backend().is_megamoe()
+        ):
+            int8_linear = getattr(
+                getattr(mlp, "shared_experts", None), "gate_up_proj", None
+            )
+        if (
+            not get_attn_tp_context().input_scattered
+            and not get_forward().sp_active
+            and getattr(getattr(int8_linear, "weight", None), "dtype", None)
+            == torch.int8
+            and attn.dispatch_attn_forward_method(batch) == AttnForwardMethod.MLA_ROCM
+            and not dsa_use_prefill_cp(batch)
+            and not mla_use_prefill_cp(batch)
+            and supports_lightop_int8_input_quant(int8_linear)
+        ):
+            invocation = copy(stage)
+            invocation.plan = copy(stage.plan)
+            invocation.plan.norm = LightopInt8Norm(stage.norm)
+            return invocation
+
+    if not envs.SGLANG_LIGHTOP_NORM_QUANT.get() or not phase_enabled(attn, batch):
+        return stage
     if (
         not attn.use_dsa
         or get_attn_tp_context().input_scattered
@@ -445,7 +567,10 @@ def prepare_norm_stage(stage, batch):
 
 def mark_decoder(layer):
     attn = layer.self_attn
-    if not getattr(attn, "_lightop_glm_fusions", False):
+    if not (
+        getattr(attn, "_lightop_glm_fusions", False)
+        or lightop_int8_norm_quant_enabled()
+    ):
         return
     if hasattr(layer, "attn_boundary"):
         layer.attn_boundary._hcu_decode_attn = attn
@@ -454,6 +579,7 @@ def mark_decoder(layer):
         )
     if hasattr(layer, "ffn_boundary"):
         layer.ffn_boundary._hcu_decode_attn = attn
+        layer.ffn_boundary._hcu_decode_mlp = layer.mlp
         layer.ffn_boundary._hcu_decode_consumer = getattr(
             layer.mlp, "gate_up_proj", None
         )
@@ -465,11 +591,19 @@ def mark_decoder(layer):
 
 def around_forward_prepare(original, attn, positions, hidden_states, *args, **kwargs):
     if (
-        getattr(attn, "_lightop_glm_fusions", False)
-        and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
-        and isinstance(hidden_states, tuple)
+        isinstance(hidden_states, tuple)
         and len(hidden_states) == 3
         and isinstance(hidden_states[2], torch.Tensor)
+        and (
+            (
+                hidden_states[0].dtype == torch.int8
+                and lightop_int8_norm_quant_enabled()
+            )
+            or (
+                getattr(attn, "_lightop_glm_fusions", False)
+                and envs.SGLANG_LIGHTOP_NORM_QUANT.get()
+            )
+        )
     ):
         hidden_states = hidden_states[2]
     return original(attn, positions, hidden_states, *args, **kwargs)
@@ -488,6 +622,7 @@ def around_attn_dispatch(original, attn, batch):
     from sglang.srt.models.deepseek_common.attention_forward_methods import (
         AttnForwardMethod,
     )
+    from sglang.srt.runtime_context import get_forward
     from sglang.srt.runtime_context import get_parallel
 
     mode = effective_forward_mode(batch)
@@ -538,6 +673,50 @@ def around_rocm_core(
     token = _fused_query.set(query)
     try:
         with absorb_bmm_scope(batch), o_proj_scope(attn, batch):
+            prefill_plan = getattr(
+                getattr(batch, "spec_info", None), "prefill_plan", None
+            )
+            if prefill_plan is not None and prefill_plan.num_local_queries == 0:
+                from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_rocm import (
+                    FORWARD_ABSORB_CORE_ATTENTION_BACKENDS,
+                )
+
+                extra_args = (
+                    dict(topk_indices=topk_indices)
+                    if topk_indices is not None
+                    else {}
+                )
+                if (
+                    query is not None
+                    or attn.current_attention_backend
+                    in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+                ):
+                    attn_output = attn.attn_mqa(
+                        q_nope_out,
+                        k_nope,
+                        k_nope,
+                        batch,
+                        q_rope=q_pe,
+                        k_rope=k_pe,
+                        **extra_args,
+                    )
+                else:
+                    q = torch.cat([q_nope_out, q_pe], dim=-1)
+                    k = torch.cat([k_nope, k_pe], dim=-1)
+                    if llama_4_scaling is not None:
+                        q *= llama_4_scaling
+                    attn_output = attn.attn_mqa(
+                        q,
+                        k,
+                        k_nope,
+                        batch,
+                        save_kv_cache=True,
+                        **extra_args,
+                    )
+                output = attn_output.new_empty((0, attn.hidden_size))
+                if attn.next_skip_topk is None:
+                    return output
+                return output, topk_indices if attn.next_skip_topk else None
             return original(
                 attn,
                 q_pe,
@@ -603,6 +782,89 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
     return original(processor, hidden_states, lm_head, embedding_bias)
 
 
+def _forward_decoder_with_prefill_plan(
+    layer,
+    positions,
+    hidden_states,
+    forward_batch,
+    zero_allocator,
+    gemm_output_zero_allocator=None,
+    llama_4_scaling=None,
+    prev_topk_indices=None,
+    captured_last_layer_outputs=None,
+    next_full_attention_layer_id=None,
+):
+    from dataclasses import replace
+    from sglang.srt.layers.layer_boundary.adapters.attention import (
+        get_attn_tp_context,
+    )
+    from sglang.srt.models.deepseek_v2 import (
+        DeepseekV2MLP,
+        maybe_prefetch_next_full_attention_kv,
+    )
+
+    prefill_plan = getattr(
+        getattr(forward_batch, "spec_info", None), "prefill_plan", None
+    )
+    orig_forward_batch = forward_batch
+    hidden_states = layer.attn_boundary.prepare(
+        hidden_states,
+        forward_batch,
+        capture_gathered=captured_last_layer_outputs,
+        quant_format=layer._resolve_gfx95_quant_format(),
+    )
+    with layer.self_attn.maybe_use_decode_attn_tp(forward_batch):
+        hidden_states = layer.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+            llama_4_scaling=llama_4_scaling,
+            input_on_attn_tp_slices=layer.attn_boundary.input_on_attn_tp_slices,
+            prev_topk_indices=prev_topk_indices,
+        )
+    if isinstance(hidden_states, tuple):
+        hidden_states, topk_indices = hidden_states
+    else:
+        topk_indices = None
+    get_attn_tp_context().clear_attn_inputs()
+
+    forward_batch.residual_stream.residual = prefill_plan.select_local(
+        forward_batch.residual_stream.residual
+    )
+    if prefill_plan.num_queries == 0:
+        hidden_states = layer.attn_boundary.finish(hidden_states, forward_batch)
+        return (hidden_states, topk_indices)
+    if forward_batch.num_token_non_padded is not None:
+        forward_batch = replace(
+            forward_batch,
+            num_token_non_padded=torch.full_like(
+                forward_batch.num_token_non_padded,
+                prefill_plan.num_local_queries,
+            ),
+        )
+
+    maybe_prefetch_next_full_attention_kv(
+        forward_batch, next_full_attention_layer_id
+    )
+
+    hidden_states = layer.attn_boundary.finish(hidden_states, forward_batch)
+    hidden_states = layer.ffn_boundary.prepare(hidden_states, forward_batch)
+
+    if isinstance(layer.mlp, DeepseekV2MLP):
+        gemm_output_zero_allocator = None
+
+    with layer.ffn_boundary.exit(forward_batch) as ffn_exit:
+        hidden_states = layer.mlp(
+            hidden_states,
+            forward_batch,
+            gemm_output_zero_allocator,
+        )
+    hidden_states = ffn_exit.finish(hidden_states)
+    orig_forward_batch.residual_stream = forward_batch.residual_stream
+    return (hidden_states, topk_indices)
+
+
 def around_decoder_forward(original, layer, *args, **kwargs):
     if getattr(layer.self_attn, "_hcu_glm_gemm", False) and not getattr(
         layer, "_hcu_layouts_checked", False
@@ -623,6 +885,12 @@ def around_decoder_forward(original, layer, *args, **kwargs):
                     and weight.is_contiguous()
                 ):
                     weight.data = weight.data.t().contiguous().t()
+    forward_batch = kwargs.get("forward_batch", args[2] if len(args) > 2 else None)
+    prefill_plan = getattr(
+        getattr(forward_batch, "spec_info", None), "prefill_plan", None
+    )
+    if prefill_plan is not None:
+        return _forward_decoder_with_prefill_plan(layer, *args, **kwargs)
     return original(layer, *args, **kwargs)
 
 

@@ -102,6 +102,21 @@ def __init__(
         routed_quant_stream = None
     self.alt_stream = alt_stream
     self.routed_quant_stream = routed_quant_stream
+    self._hcu_shared_ov_stream = None
+    if C._is_hcu and N0.envs.SGLANG_HCU_SHARED_COMBINE_OVERLAP.get():
+        if alt_stream is not None:
+            self._hcu_shared_ov_stream = alt_stream
+        else:
+            _dev_idx = N0.torch.cuda.current_device()
+            if not hasattr(N0.DeepseekV2MoE, "_hcu_shared_ov_streams"):
+                N0.DeepseekV2MoE._hcu_shared_ov_streams = {}
+            if _dev_idx not in N0.DeepseekV2MoE._hcu_shared_ov_streams:
+                N0.DeepseekV2MoE._hcu_shared_ov_streams[_dev_idx] = (
+                    N0.torch.cuda.Stream()
+                )
+            self._hcu_shared_ov_stream = N0.DeepseekV2MoE._hcu_shared_ov_streams[
+                _dev_idx
+            ]
     self.is_nextn = is_nextn
     self.is_deepseek_v4 = is_deepseek_v4
     n_hash_layers = getattr(config, "num_hash_layers", 0)
@@ -448,9 +463,21 @@ def forward(
     the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
     pieces with the selected finalize kernel, for
     a boundary that owns reduction and the replicated shared add."""
+    from hcu_sglang.layers.glm53_decode import lightop_int8_norm_quant_enabled
     from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
 
-    if should_use_mega_moe(self, hidden_states):
+    shared_pre_quant = None
+    if (
+        isinstance(hidden_states, tuple)
+        and len(hidden_states) == 3
+        and isinstance(hidden_states[2], N0.torch.Tensor)
+        and hidden_states[0].dtype == N0.torch.int8
+        and lightop_int8_norm_quant_enabled()
+    ):
+        quant, scale, hidden_states = hidden_states
+        shared_pre_quant = (quant, scale, hidden_states.dtype)
+
+    if should_use_mega_moe(self, hidden_states, forward_batch):
         if N0.is_in_breakable_cuda_graph():
             # MegaMoE drives rank-coupled symmetric-buffer collectives whose
             # token count and expert routing change per batch, so capturing
@@ -514,6 +541,7 @@ def forward(
                 use_vision_topk=use_vision_topk,
                 return_moe_output=return_moe_output,
                 leave_output_sum=leave_output_sum,
+                shared_pre_quant=shared_pre_quant,
             )
         else:
             return self.forward_normal(
@@ -526,6 +554,7 @@ def forward(
                 use_vision_topk=use_vision_topk,
                 return_moe_output=return_moe_output,
                 leave_output_sum=leave_output_sum,
+                shared_pre_quant=shared_pre_quant,
             )
     else:
         from hcu_sglang.environ import glm_prefill_k1_indirect_enabled
@@ -551,10 +580,16 @@ def forward(
 
                     scopes.enter_context(prefill_scope(self, forward_batch, hidden_states))
                 return self.forward_deepep(
-                    hidden_states, forward_batch, input_ids_global=input_ids_global
+                    hidden_states,
+                    forward_batch,
+                    input_ids_global=input_ids_global,
+                    shared_pre_quant=shared_pre_quant,
                 )
         return self.forward_deepep(
-            hidden_states, forward_batch, input_ids_global=input_ids_global
+            hidden_states,
+            forward_batch,
+            input_ids_global=input_ids_global,
+            shared_pre_quant=shared_pre_quant,
         )
 
 
@@ -569,6 +604,7 @@ def forward_normal(
     use_vision_topk: bool = False,
     return_moe_output: bool = False,
     leave_output_sum: bool = False,
+    shared_pre_quant=None,
 ) -> N0.Union[N0.torch.Tensor, N0.MoEOutput]:
     if hasattr(self, "shared_experts") and N0.use_intel_amx_backend(
         self.shared_experts.gate_up_proj
@@ -584,6 +620,7 @@ def forward_normal(
     # hidden in the decoder layer (before the dp gather) and added after the
     # reduce_scatterv. When set, never compute/add it here (on the global buffer).
     shared_output = None
+    shared_gateup_pre_quant = shared_pre_quant
     if hidden_states.shape[0] > 0:
         # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
         # the shared expert also runs here on the same tensor.
@@ -592,6 +629,8 @@ def forward_normal(
             if skip_shared_experts
             else self._maybe_quant_moe_input_once(hidden_states)
         )
+        if pre_quant_input is not None:
+            shared_gateup_pre_quant = pre_quant_input
         if (
             not defer_shared
             and not self._fuse_shared_experts_inside_sbo
@@ -600,7 +639,7 @@ def forward_normal(
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
-                pre_quant_input=pre_quant_input,
+                pre_quant_input=shared_gateup_pre_quant,
             )
         # router_logits: (num_tokens, n_experts)
         if N0._is_hip:
@@ -653,8 +692,13 @@ def forward_normal(
             self.alt_stream.wait_stream(N0.torch.cuda.current_stream())
             with N0.torch.cuda.stream(self.alt_stream):
                 shared_output = self._forward_shared_experts(
-                    hidden_states, gemm_output_zero_allocator
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=shared_pre_quant,
                 )
+                if shared_pre_quant is not None:
+                    shared_pre_quant[0].record_stream(self.alt_stream)
+                    shared_pre_quant[1].record_stream(self.alt_stream)
 
             pre_combine_hook_handle.remove()
 
@@ -703,7 +747,7 @@ def forward_normal(
         shared_output = self._forward_shared_experts(
             hidden_states,
             gemm_output_zero_allocator,
-            pre_quant_input=pre_quant_input,
+            pre_quant_input=shared_gateup_pre_quant,
         )
 
     if return_moe_output or leave_output_sum:
@@ -788,6 +832,7 @@ def forward_deepep(
     hidden_states: N0.torch.Tensor,
     forward_batch: N0.ForwardBatch,
     input_ids_global: N0.Optional[N0.torch.Tensor] = None,
+    shared_pre_quant=None,
 ) -> N0.torch.Tensor:
     if (
         C._is_hcu
@@ -811,6 +856,22 @@ def forward_deepep(
     sbo_overlap_combine_flag = (
         sbo_enabled_flag and N0.SboFlags.enable_combine_shared_two_stream_overlap()
     )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        is_in_tc_piecewise_cuda_graph,
+    )
+
+    _hcu_combine_overlap = (
+        C._is_hcu
+        and getattr(self, "_hcu_shared_ov_stream", None) is not None
+        and N0.get_moe_a2a_backend().is_deepep()
+        and not sbo_enabled_flag
+        and self.num_fused_shared_experts == 0
+        and hidden_states.shape[0] > 0
+        and not N0.is_in_breakable_cuda_graph()
+        and not is_in_tc_piecewise_cuda_graph()
+        and N0.get_is_capture_mode()
+        and not N0.envs.SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO.get()
+    )
 
     if hidden_states.shape[0] > 0:
         use_vision_topk = _batch_uses_vl_routing(self.gate, forward_batch)
@@ -832,7 +893,11 @@ def forward_deepep(
             fused_topk_output.router_logits if fused_topk_output is not None
             else self.gate(hidden_states, forward_batch=forward_batch)
         )
-        if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+        if (
+            not sbo_enabled_flag
+            and self.num_fused_shared_experts == 0
+            and not _hcu_combine_overlap
+        ):
             w4a8 = (
                 getattr(getattr(self.experts, "quant_method", None), "hcu_w4a8_hipc", False)
                 or getattr(self.experts, "_hcu_slimquant_w4a8_contiguous_hipc", False)
@@ -849,9 +914,14 @@ def forward_deepep(
             if launch_stream is not None:
                 launch_stream.wait_stream(N0.torch.cuda.current_stream())
                 with N0.torch.cuda.stream(launch_stream):
-                    shared_output = self._forward_shared_experts(hidden_states)
+                    shared_output = self._forward_shared_experts(
+                        hidden_states, pre_quant_input=shared_pre_quant
+                    )
                     if prefill_stream is not None:
                         hidden_states.record_stream(launch_stream)
+                    if shared_pre_quant is not None:
+                        shared_pre_quant[0].record_stream(launch_stream)
+                        shared_pre_quant[1].record_stream(launch_stream)
                     shared_output.record_stream(launch_stream)
                     shared_event = launch_stream.record_event()
                 if N0.is_in_breakable_cuda_graph():
@@ -862,7 +932,9 @@ def forward_deepep(
                     # allocator recycles shared_output across the break.
                     N0.torch.cuda.current_stream().wait_event(shared_event)
             elif prefill_stream is None:
-                shared_output = self._forward_shared_experts(hidden_states)
+                shared_output = self._forward_shared_experts(
+                    hidden_states, pre_quant_input=shared_pre_quant
+                )
         topk_kwargs = (
             {"input_ids": input_ids_global}
             if getattr(self, "is_hash", False)
@@ -897,7 +969,9 @@ def forward_deepep(
 
         def _deepep_dispatch_hook(dispatcher: N0.BaseDispatcher):
             nonlocal shared_output
-            shared_output = self._forward_shared_experts(hidden_states)
+            shared_output = self._forward_shared_experts(
+                hidden_states, pre_quant_input=shared_pre_quant
+            )
             for handle in deepep_dispatch_hook_handle:
                 handle.remove()
 
@@ -971,7 +1045,9 @@ def forward_deepep(
             with N0.deep_gemm_wrapper.configure_deep_gemm_num_sms(
                 dispatcher.meta_overlap_args["compute_num_sms"]
             ):
-                shared_output = self._forward_shared_experts(hidden_states)
+                shared_output = self._forward_shared_experts(
+                    hidden_states, pre_quant_input=shared_pre_quant
+                )
 
             pre_combine_hook_handle.remove()
 
@@ -1044,8 +1120,13 @@ def forward_deepep(
             quant_ready = N0.torch.cuda.current_stream().record_event()
             prefill_stream.wait_event(quant_ready)
             with N0.torch.cuda.stream(prefill_stream):
-                shared_output = self._forward_shared_experts(hidden_states)
+                shared_output = self._forward_shared_experts(
+                    hidden_states, pre_quant_input=shared_pre_quant
+                )
                 hidden_states.record_stream(prefill_stream)
+                if shared_pre_quant is not None:
+                    shared_pre_quant[0].record_stream(prefill_stream)
+                    shared_pre_quant[1].record_stream(prefill_stream)
                 shared_output.record_stream(prefill_stream)
                 shared_event = prefill_stream.record_event()
             if (
@@ -1058,6 +1139,45 @@ def forward_deepep(
         prefill_dispatch_hooks = self.experts.dispatcher.register_deepep_dispatch_hook(
             _launch_prefill_shared
         )
+    hcu_combine_hooks = ()
+    if _hcu_combine_overlap:
+        _ov_stream = self._hcu_shared_ov_stream
+        _hcu_ov_sm_cap = N0.envs.SGLANG_HCU_COMBINE_OVERLAP_SMS.get()
+        if _hcu_ov_sm_cap <= 0:
+            _hcu_ov_sm_cap = None
+
+        def _hcu_pre_combine_hook(
+            dispatcher: N0.BaseDispatcher, combine_input: N0.CombineInput
+        ):
+            nonlocal shared_output
+            _ov_stream.wait_stream(N0.torch.cuda.current_stream())
+            with N0.torch.cuda.stream(_ov_stream):
+                with N0.deep_gemm_wrapper.configure_deep_gemm_num_sms(_hcu_ov_sm_cap):
+                    shared_output = self._forward_shared_experts(
+                        hidden_states, pre_quant_input=shared_pre_quant
+                    )
+                hidden_states.record_stream(_ov_stream)
+                if shared_pre_quant is not None:
+                    shared_pre_quant[0].record_stream(_ov_stream)
+                    shared_pre_quant[1].record_stream(_ov_stream)
+                if shared_output is not None:
+                    shared_output.record_stream(_ov_stream)
+
+        def _hcu_post_combine_hook(
+            dispatcher: N0.BaseDispatcher, out_hidden_states: N0.torch.Tensor
+        ):
+            N0.torch.cuda.current_stream().wait_stream(_ov_stream)
+            if shared_output is not None:
+                shared_output.record_stream(N0.torch.cuda.current_stream())
+
+        hcu_combine_hooks = (
+            self.experts.dispatcher.register_pre_combine_hook(
+                _hcu_pre_combine_hook
+            ),
+            self.experts.dispatcher.register_post_combine_hook(
+                _hcu_post_combine_hook
+            ),
+        )
     try:
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
@@ -1066,8 +1186,12 @@ def forward_deepep(
     finally:
         for handle in prefill_dispatch_hooks:
             handle.remove()
+        for hook in hcu_combine_hooks:
+            hook.remove()
     if prefill_stream is not None and shared_event is None:
-        shared_output = self._forward_shared_experts(hidden_states)
+        shared_output = self._forward_shared_experts(
+            hidden_states, pre_quant_input=shared_pre_quant
+        )
 
     if shared_event is not None and not N0.is_in_breakable_cuda_graph():
         current_stream = N0.torch.cuda.current_stream()
@@ -1103,6 +1227,7 @@ def forward_normal_dual_stream(
     use_vision_topk: bool = False,
     return_moe_output: bool = False,
     leave_output_sum: bool = False,
+    shared_pre_quant=None,
 ) -> N0.Union[N0.torch.Tensor, N0.MoEOutput]:
     # Note(kpham-sgl): issue order satisfies 3 constraints:
     # - no stream explosion: main (routed) issued before alt block -> capture reuses 1 alt stream;
@@ -1227,8 +1352,13 @@ def forward_normal_dual_stream(
         shared_output = self._forward_shared_experts(
             hidden_states,
             gemm_output_zero_allocator,
-            pre_quant_input=pre_quant_input,
+            pre_quant_input=(
+                pre_quant_input if pre_quant_input is not None else shared_pre_quant
+            ),
         )
+        if shared_pre_quant is not None and pre_quant_input is None:
+            shared_pre_quant[0].record_stream(self.alt_stream)
+            shared_pre_quant[1].record_stream(self.alt_stream)
 
     # The routed-input pre-quant was already joined inside the routed MoE apply.
     current_stream.wait_stream(self.alt_stream)

@@ -40,6 +40,7 @@ def should_remap_pd_dsa_seed_to_local_slots() -> bool:
         (U.is_cuda() or U.is_hip())
         and U.envs.SGLANG_DSA_FUSE_TOPK.get()
         and U.get_disagg().disaggregation_mode == "decode"
+        and not U.get_disagg().disaggregation_decode_enable_radix_cache
         and not U.get_memory().enable_hisparse
         and not U.get_parallel().dcp_enabled
     )
@@ -257,6 +258,7 @@ def maybe_configure_main_kv_page_plan(forward_batch: "ForwardBatch") -> None:
                         prefix_lens=forward_batch.extend_prefix_lens_cpu,
                         current_locs=forward_batch.out_cache_loc,
                         page_size=token_to_kv_pool.page_size,
+                        num_pool_pages=token_to_kv_pool.num_pool_pages,
                     )
                 )
             page_plan = forward_batch.dsa_layer_split_main_kv_page_plan

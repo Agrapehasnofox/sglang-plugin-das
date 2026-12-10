@@ -64,6 +64,7 @@ _CPU_METHODS = (
 _ATTN_CLASS_METHODS = (
     "__init__",
     "prepare_qkv_latent",
+    "q_b_proj_forward",
 )
 
 

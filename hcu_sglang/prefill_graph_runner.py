@@ -621,6 +621,12 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         return True
 
     def can_run_graph(self, forward_batch: N.ForwardBatch) -> bool:
+        if (
+            getattr(forward_batch, "skip_extend_logits_and_sample", False)
+            and not self._uses_eager_prefill_tail()
+        ):
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -953,6 +959,9 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                 else False
             ),
             is_prefill_only=forward_batch.is_prefill_only,
+            skip_extend_logits_and_sample=getattr(
+                forward_batch, "skip_extend_logits_and_sample", False
+            ),
             extend_seq_lens=forward_batch.extend_seq_lens,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             extend_start_loc=forward_batch.extend_start_loc,

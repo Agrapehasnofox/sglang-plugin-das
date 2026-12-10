@@ -28,6 +28,10 @@ class ScheduleBatch(_NativeScheduleBatch):
     global_cp_num_tokens: Optional[List[int]] = None
     orig_seq_lens_cpu: Optional[List[int]] = None
     loc_tensor: Optional[N.torch.Tensor] = None
+    draft_prefill_complete: Optional[tuple[bool, ...]] = None
+    draft_prefill_next_prompt_tokens: Optional[tuple[Optional[int], ...]] = None
+    skip_extend_logits_and_sample: bool = False
+    pd_hidden_capture_disabled: bool = False
 
     def prepare_for_extend(self):
         self.forward_mode = SB.ForwardMode.EXTEND
@@ -44,6 +48,46 @@ class ScheduleBatch(_NativeScheduleBatch):
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
         prefix_lens = [r.prefix_len for r in reqs]
         extend_lens = [r.extend_len for r in reqs]
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
+        skip_intermediate = (
+            SB.envs.SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD.get()
+            and not self.is_prefill_only
+            and bool(reqs)
+            and all(
+                not r.return_logprob
+                and not getattr(r, "return_sampling_mask", False)
+                and r.custom_logit_processor is None
+                and getattr(r, "beam_group", None) is None
+                and r.sampling_params.top_k <= 1
+                for r in reqs
+            )
+        )
+        if (
+            self.forward_mode == SB.ForwardMode.EXTEND
+            and self.spec_algorithm.is_eagle()
+            and not self.spec_algorithm.is_frozen_kv_mtp()
+            and (
+                skip_intermediate
+                or SB.envs.SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS.get()
+            )
+        ):
+            fill_ids = [r.full_untruncated_fill_ids for r in reqs]
+            self.draft_prefill_complete = tuple(
+                end >= len(ids) for ids, end in zip(fill_ids, seq_lens, strict=True)
+            )
+            self.draft_prefill_next_prompt_tokens = tuple(
+                (
+                    int(ids[end])
+                    if end < len(ids) and 0 <= ids[end] < self.model_config.vocab_size
+                    else None
+                )
+                for ids, end in zip(fill_ids, seq_lens, strict=True)
+            )
+            self.skip_extend_logits_and_sample = skip_intermediate and all(
+                token is not None for token in self.draft_prefill_next_prompt_tokens
+            )
         extend_logprob_start_lens = [
             SB.compute_extend_logprob_start_len(
                 logprob_start_len=r.logprob_start_len,
@@ -354,6 +398,9 @@ class ScheduleBatch(_NativeScheduleBatch):
         self.extend_logprob_start_lens = [0] * bs
         self.decoding_reqs = self.reqs
         self.is_prefill_only = False
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
 
 
 
@@ -485,6 +532,9 @@ class ScheduleBatch(_NativeScheduleBatch):
         reqs_to_exclude: Optional[Union[SB.Req, List[SB.Req]]] = None,
         keep_indices: Optional[List[int]] = None,
     ):
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
         SB.strip_beam_tail(self)
         if keep_indices is None:
             if isinstance(reqs_to_exclude, SB.Req):
@@ -573,6 +623,9 @@ class ScheduleBatch(_NativeScheduleBatch):
 
 
     def merge_batch(self, other: ScheduleBatch):
+        self.draft_prefill_complete = None
+        self.draft_prefill_next_prompt_tokens = None
+        self.skip_extend_logits_and_sample = False
         SB.strip_beam_tail(self)
         SB.strip_beam_tail(other)
         # Penalizer orchestrator must be merged before Batch.reqs is merged. This is because
@@ -702,6 +755,10 @@ class ScheduleBatch(_NativeScheduleBatch):
             after_idle_gap=self.after_idle_gap,
             split_prefill_start=self.split_prefill_start,
             extend_num_tokens=self.extend_num_tokens,
+            draft_prefill_complete=self.draft_prefill_complete,
+            draft_prefill_next_prompt_tokens=self.draft_prefill_next_prompt_tokens,
+            skip_extend_logits_and_sample=self.skip_extend_logits_and_sample,
+            pd_hidden_capture_disabled=self.pd_hidden_capture_disabled,
         )
 
 

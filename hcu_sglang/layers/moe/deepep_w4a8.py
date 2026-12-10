@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import torch
 
 from sglang.srt.environ import envs
@@ -8,6 +9,37 @@ from sglang.srt.layers.moe.token_dispatcher.deepep import (
     DeepEPLLCombineInput,
     DeepEPNormalCombineInput,
 )
+from sglang.srt.layers.moe.utils import is_tbo_enabled
+from sglang.srt.model_executor.runner import get_is_capture_mode
+
+
+_W4A8_MASKED_WORKSPACE_CACHE: dict[tuple[int, int, torch.dtype], torch.Tensor] = {}
+
+
+def _get_w4a8_masked_workspace(
+    shape, device, *, dtype=torch.bfloat16, allow_cache=True
+):
+    numel = math.prod(shape)
+    if (
+        not allow_cache
+        or numel <= 0
+        or device.type != "cuda"
+        or getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)()
+        or torch.cuda.is_current_stream_capturing()
+        or get_is_capture_mode()
+        or is_tbo_enabled()
+    ):
+        return torch.empty(shape, device=device, dtype=dtype)
+
+    stream = torch.cuda.current_stream(device)
+    key = (stream.device.index, stream.cuda_stream, dtype)
+    slab = _W4A8_MASKED_WORKSPACE_CACHE.get(key)
+    if slab is None or slab.numel() < numel:
+        _W4A8_MASKED_WORKSPACE_CACHE.pop(key, None)
+        del slab
+        slab = torch.empty(numel, device=device, dtype=dtype)
+        _W4A8_MASKED_WORKSPACE_CACHE[key] = slab
+    return slab[:numel].view(shape)
 
 
 def pad_contiguous_hipc_weights(layer):
@@ -149,11 +181,20 @@ def run_masked_moe_core(layer, dispatch):
     expected_m = min(capacity, expected_m)
     tail_graph = getattr(layer, "_dsv41_tail_graph", False)
     widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
+    allow_cache = (
+        all(
+            getattr(d, "overlap_args", None) is None
+            for d in (layer.dispatcher, *getattr(layer.dispatcher, "_inners", ()))
+        )
+        and getattr(layer, "down_gemm_overlap_args", None) is None
+    )
     with reusable_masked_gate_workspace(layer, x) as gateup:
         if gateup is None:
-            gateup = x.new_empty(
+            gateup = _get_w4a8_masked_workspace(
                 (num_experts, capacity, layer.w13_weight_scale.size(1)),
+                x.device,
                 dtype=torch.bfloat16,
+                allow_cache=allow_cache,
             )
         m_grouped_w4a8_gemm_nt_masked_hipc(
             (x, scales),
@@ -189,9 +230,11 @@ def run_masked_moe_core(layer, dispatch):
         padded = getattr(layer, "w4a8_padded_intermediate_size", quantized[0].shape[-1])
     quantized = _pad_intermediate(quantized, padded)
 
-    output = x.new_empty(
+    output = _get_w4a8_masked_workspace(
         (num_experts, capacity, layer.w2_weight_scale.size(1)),
+        quantized[0].device,
         dtype=torch.bfloat16,
+        allow_cache=allow_cache,
     )
     m_grouped_w4a8_gemm_nt_masked_hipc(
         quantized,

@@ -238,7 +238,9 @@ def apply_weights(
         if not getattr(self, "supports_int8_quantized_input", False):
             raise TypeError("INT8 operand requires an opted-in channelwise scheme")
         x_q, x_scale, output_dtype = x.unpack()
-    elif isinstance(x, (GdnGatedInt8Input, PrequantizedInt8Input)):
+    elif isinstance(x, (GdnGatedInt8Input, PrequantizedInt8Input)) or (
+        isinstance(x, tuple) and len(x) == 3
+    ):
         x_q, x_scale, output_dtype = x
     elif input_quant_args is not None and (
         _use_fused_rms_quant or getattr(self, "supports_prequantized_input", False)
@@ -338,6 +340,30 @@ def apply_weights(
         )
 
 _SUPPORTED_ARGS = frozenset(inspect.signature(apply_weights).parameters) - {"self"}
+
+
+def supports_lightop_int8_input_quant(layer) -> bool:
+    if not is_hcu() or get_bool_env_var("SGLANG_USE_AITER") or layer is None:
+        return False
+    method = getattr(layer, "quant_method", None)
+    scheme = getattr(layer, "scheme", None)
+    if type(scheme) is N.CompressedTensorsW8A8Int8:
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsLinearMethod,
+        )
+
+        return (
+            isinstance(method, CompressedTensorsLinearMethod)
+            and scheme.strategy == N.QuantizationStrategy.CHANNEL
+            and scheme.input_symmetric
+            and not scheme.is_static_input_scheme
+            and getattr(layer, "input_scale", None) is None
+            and getattr(getattr(layer, "weight", None), "dtype", None) == torch.int8
+            and getattr(getattr(layer, "weight_scale", None), "dtype", None)
+            == torch.float32
+        )
+    supports = getattr(method, "supports_lightop_int8_input_quant", None)
+    return supports is not None and supports(layer)
 
 
 def around_init(original, self, strategy, is_static_input_scheme, input_symmetric):

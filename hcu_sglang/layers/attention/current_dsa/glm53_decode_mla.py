@@ -10,7 +10,15 @@ from typing import NamedTuple
 
 import torch
 
-from hcu_sglang.layers.glm53_decode import absorb_bmm_scope, phase_enabled
+from hcu_sglang.layers.glm53_decode import (
+    _can_use_lightop_quant_base,
+    _uses_hip_forward,
+    absorb_bmm_scope,
+    int8_norm_quant,
+    lightop_int8_norm_quant_enabled,
+    phase_enabled,
+)
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm as N,
@@ -39,6 +47,18 @@ def mla_provider():
         return None, (192,)
 
 
+@lru_cache(maxsize=1)
+def _get_lightop_mla_qkv_int8_quant():
+    try:
+        from lightop import rmsnorm
+
+        getattr(rmsnorm.op, "mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang")
+        return rmsnorm.mla_qkv_a_rms_norm_dynamic_per_token_quant_sglang
+    except (ImportError, AttributeError, OSError) as exc:
+        logger.warning("LightOp MLA INT8 QKV norm quant unavailable: %s", exc)
+        return None
+
+
 def report(attn, state, **details):
     # Emit once per state on the first layer, including during graph capture.
     # A selected path still needs a GPU trace to confirm runtime execution.
@@ -55,7 +75,11 @@ def report(attn, state, **details):
 def prepare_lightop_mla(attn, batch, latent, positions):
     """Return a plan before skipping KV RMSNorm; no tensors are mutated here."""
     _lightop_mla_qcat, _lightop_mla_q_head_strides = mla_provider()
-    if _lightop_mla_qcat is None or not phase_enabled(attn, batch):
+    if (
+        _lightop_mla_qcat is None
+        or not phase_enabled(attn, batch)
+        or not _uses_hip_forward(attn.kv_a_layernorm)
+    ):
         return None
     from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
         effective_forward_mode,
@@ -241,13 +265,10 @@ def forward_absorb_rocm_prepare(
     q_lora = None
     topk_indices = None
     if self.q_lora_rank is not None:
-        q, latent_cache = (
-            N.get_attn_tp_context()
-            .fetch_qkv_latent()
-            .split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
+        packed_qkv = N.get_attn_tp_context().fetch_qkv_latent()
+        q, latent_cache = packed_qkv.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
         )
         k_nope = latent_cache[..., : self.kv_lora_rank]
 
@@ -256,13 +277,75 @@ def forward_absorb_rocm_prepare(
             and not q_replicate_active
             and not N.is_kv_b_lora_active(self)
             and not N._SGLANG_EXPERIMENTAL_LORA_OPTI
+            and not torch.compiler.is_compiling()
+            and get_fused_op_backend() is None
+            and getattr(getattr(forward_batch, "spec_info", None), "prefill_plan", None) is None
         ):
             lightop_plan = prepare_lightop_mla(
                 self, forward_batch, latent_cache, positions
             )
 
-        if lightop_plan is not None:
-            q = self.q_a_layernorm(q)
+        use_int8_q = False
+        if (
+            lightop_int8_norm_quant_enabled()
+            and self.use_dsa
+            and not N._use_aiter
+            and not q_replicate_active
+            and not self._use_min_latency_q_b_gemm
+            and not torch.compiler.is_compiling()
+            and get_fused_op_backend() is None
+        ):
+            from hcu_sglang.cp_runtime import mla_use_prefill_cp
+            from hcu_sglang.layers.quantization.compressed_int8 import (
+                supports_lightop_int8_input_quant,
+            )
+            from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+            from sglang.srt.runtime_context import get_forward
+
+            if (
+                not get_forward().sp_active
+                and not dsa_use_prefill_cp(forward_batch)
+                and not mla_use_prefill_cp(forward_batch)
+                and 0 < self.q_lora_rank <= 8192
+                and self.q_lora_rank % 16 == 0
+                and _can_use_lightop_quant_base(self.q_a_layernorm, q)
+            ):
+                use_int8_q = supports_lightop_int8_input_quant(self.q_b_proj)
+
+        qkv_int8_quant = None
+        if (
+            use_int8_q
+            and lightop_plan is None
+            and 0 < self.kv_lora_rank <= 8192
+            and self.kv_lora_rank % 16 == 0
+            and packed_qkv.is_contiguous()
+            and packed_qkv.stride(0) >= packed_qkv.shape[1]
+            and packed_qkv.stride(0) % 8 == 0
+            and packed_qkv.shape[1]
+            == self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
+            and _can_use_lightop_quant_base(self.kv_a_layernorm, k_nope)
+        ):
+            qkv_int8_quant = _get_lightop_mla_qkv_int8_quant()
+
+        if qkv_int8_quant is not None:
+            q_quant, q_scale = qkv_int8_quant(
+                packed_qkv,
+                self.q_a_layernorm.weight,
+                self.kv_a_layernorm.weight,
+                self.q_a_layernorm.variance_epsilon,
+                self.kv_a_layernorm.variance_epsilon,
+            )
+            q_lora = q.contiguous()
+            k_nope = k_nope.contiguous()
+            q = (q_quant, q_scale, q.dtype)
+        elif lightop_plan is not None:
+            if use_int8_q:
+                q, _ = int8_norm_quant(self.q_a_layernorm, q)
+                if isinstance(q, tuple):
+                    q_quant, q_scale, q_lora = q
+                    q = (q_quant, q_scale, q_lora.dtype)
+            else:
+                q = self.q_a_layernorm(q)
         # overlap qk norm
         elif self.alt_stream is not None and get_is_capture_mode():
             current_stream = N.torch.cuda.current_stream()
@@ -354,6 +437,9 @@ def forward_absorb_rocm_prepare(
             self.alt_stream.wait_stream(current_stream)
             with N.torch.cuda.stream(self.alt_stream):
                 k_nope = k_nope.unsqueeze(1)
+                if isinstance(q, tuple) and q[0].dtype == N.torch.int8:
+                    q[0].record_stream(self.alt_stream)
+                    q[1].record_stream(self.alt_stream)
                 q = self.q_b_proj_forward(q)
             if self.should_run_indexer(prev_topk_indices):
                 topk_indices = self.indexer(
@@ -577,6 +663,6 @@ def forward_absorb_rocm_prepare(
 def around_rocm_prepare(original, attn, *args, **kwargs):
     batch = kwargs.get("forward_batch", args[2] if len(args) > 2 else None)
     with absorb_bmm_scope(batch):
-        if not phase_enabled(attn, batch):
+        if not (phase_enabled(attn, batch) or lightop_int8_norm_quant_enabled()):
             return original(attn, *args, **kwargs)
         return forward_absorb_rocm_prepare(attn, *args, **kwargs)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sglang.srt.layers.attention.dsa.dsa_indexer as native
 from typing import List
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
@@ -138,7 +139,31 @@ def _hcu_mqa_logits(
     kv_scale: Optional[torch.Tensor],
     *,
     clean_logit: bool = True,
+    pad_d_out_4: bool = False,
 ) -> torch.Tensor:
+    if kv.dtype == torch.bfloat16 and kv.ndim == 3:
+        kv = kv.squeeze(1)
+    m, n = q.shape[0], kv.shape[0]
+    if (
+        pad_d_out_4
+        and m > 0
+        and n >= 4096
+        and n % 4 != 0
+        and envs.SGLANG_OPT_USE_TOPK_V2.get()
+        and os.environ.get("LIGHTOP_MQA_LOGITS_BETA") == "1"
+    ):
+        d_out = torch.empty((m, ceil_align(n, 4)), dtype=torch.float32, device=q.device)
+        out = lightop_attention.mqa_logits(
+            q,
+            kv,
+            weights,
+            ks,
+            ke,
+            kv_scale=kv_scale,
+            clean_logit=clean_logit,
+            D_out=d_out,
+        )
+        return out[:m, :n] if out.shape != (m, n) else out
     return lightop_attention.mqa_logits(
         q,
         kv,
@@ -2025,6 +2050,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         kv_scale=None,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hcu:
                     kv, scale = kv_fp8
@@ -2036,6 +2062,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         kv_scale=scale,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -2113,6 +2140,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ke,
                         kv_scale=None,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hcu:
                     kv, scale = kv_fp8
@@ -2129,6 +2157,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ke,
                         kv_scale=scale,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -3005,6 +3034,66 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
+
+        prefill_plan = getattr(
+            getattr(forward_batch, "spec_info", None), "prefill_plan", None
+        )
+        if prefill_plan is not None:
+            from dataclasses import replace
+
+            if prefill_plan.num_local_queries == 0:
+                if (
+                    (_is_cuda or _is_hip or _is_xpu)
+                    and not in_piecewise_or_breakable_cuda_graph
+                    and forward_batch.seq_lens.numel() > 0
+                    and not (
+                        forward_mode.is_decode_or_idle()
+                        or forward_mode.is_target_verify()
+                        or forward_mode.is_draft_extend_v2()
+                    )
+                ):
+                    pool = get_token_to_kv_pool()
+                    if hasattr(pool, "prefetch_kv_buffer") and not self._use_hcu_bf16_indexer_compute(pool):
+                        attn = metadata.attn_metadata
+                        block_tables = (
+                            attn.get_page_table_1()
+                            if (_is_hip and not _is_hcu and not _use_aiter_preshuffle)
+                            else attn.get_page_table_64()
+                        )
+                        if len(block_tables) > 0:
+                            index_k_cache = getattr(pool, "index_k_cache", None)
+                            if index_k_cache is not None and hasattr(index_k_cache, "get_buffer"):
+                                index_k_cache.get_buffer(layer_id)
+                            pool.prefetch_kv_buffer(layer_id)
+                return torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=x_meta.device
+                )
+            select = prefill_plan.select_local
+            q_fp8, weights = select(q_fp8), select(weights)
+            attn = metadata.attn_metadata
+            metadata = replace(
+                metadata,
+                attn_metadata=replace(
+                    attn,
+                    dsa_extend_seq_lens_list=prefill_plan.local_query_lens,
+                    dsa_seqlens_expanded=select(attn.dsa_seqlens_expanded),
+                    topk_indices_offset=(
+                        None
+                        if attn.topk_indices_offset is None
+                        else select(attn.topk_indices_offset)
+                    ),
+                    indexer_k_start_end=(
+                        None
+                        if attn.indexer_k_start_end is None
+                        else tuple(select(t) for t in attn.indexer_k_start_end)
+                    ),
+                    token_to_batch_idx=(
+                        None
+                        if attn.token_to_batch_idx is None
+                        else select(attn.token_to_batch_idx)
+                    ),
+                ),
+            )
 
         if _is_cuda or _is_hip or _is_xpu:
             # In piecewise/breakable CUDA graph, any access to seq_lens_cpu
