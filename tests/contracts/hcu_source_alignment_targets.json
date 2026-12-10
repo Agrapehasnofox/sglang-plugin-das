@@ -698,6 +698,7 @@
     "sglang.srt.model_executor.runner.base_cuda_graph_runner.get_batch_sizes_to_capture",
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_one_shape",
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture_prepare",
+    "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend.FullCudaGraphBackend.capture_one",
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.load_batch",
     "sglang.srt.model_executor.runner.eager_runner.EagerRunner._execute_decode",
     "sglang.srt.model_executor.runner.eager_runner.EagerRunner._execute_extend_cp",

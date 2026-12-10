@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 import torch
 
+from hcu_sglang.layers.moe import qwen4_verify
 from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
@@ -115,6 +116,14 @@ def around_forward_cuda(
     w13_weight = _weight_tensor(layer.w13_weight)
     w2_weight = _weight_tensor(layer.w2_weight)
     config = method.moe_runner_config
+
+    route = qwen4_verify._consume_route(layer, dispatch_output)
+    if route is not None:
+        output = qwen4_verify.run_asm(
+            route, w13_weight, w2_weight,
+            config.routed_scaling_factor if config.routed_scaling_factor is not None else 1.0,
+        )
+        return StandardCombineInput(hidden_states=output)
 
     if config.apply_router_weight_on_input:
         if topk_weights.ndim != 2 or topk_weights.shape[1] != 1:
