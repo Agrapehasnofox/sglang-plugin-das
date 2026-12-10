@@ -89,7 +89,13 @@ class TraceTuningTests(unittest.TestCase):
                         and n.name=='event_loop_overlap_disagg_prefill')
         function.decorator_list = []
         source = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),function],type_ignores=[])
-        ns = dict(deque=deque,torch=SimpleNamespace(empty=lambda *a,**k:None,int32='int32'))
+        parallel = SimpleNamespace(pp_size=1, attn_dp_size=1, attn_cp_size=1, tp_size=1)
+        ns = dict(
+            deque=deque,
+            torch=SimpleNamespace(empty=lambda *a, **k: None, int32="int32"),
+            get_parallel=lambda: parallel,
+            _is_hcu=True,
+        )
         exec(compile(ast.fix_missing_locations(source),'actual-prefill-loop','exec'),ns)
         loop = ns[function.name]
         for mode, ready in [('off',True),('ready',False),('ready',True),('wait',False)]:
@@ -114,7 +120,10 @@ class TraceTuningTests(unittest.TestCase):
                         self.iterations+=1
                         if self.iterations==3:self.gracefully_exit=True
                         return False
-                    def _admit_prefill_bootstrapped_reqs(self):return []
+                    def _admit_prefill_bootstrapped_reqs(self, *, check_frontend_input):
+                        if check_frontend_input:
+                            raise AssertionError("unexpected CP frontend input check at TP1")
+                        return []
                     def get_next_disagg_prefill_batch_to_run(self,**kwargs):
                         events.append(('plan',self.iterations))
                         return SimpleNamespace(running_batch=self.running_batch,

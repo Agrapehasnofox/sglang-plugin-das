@@ -67,28 +67,12 @@ def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
     )
 
 
-def _can_dsa_cp_v2_split_uneven(forward_batch: "ForwardBatch") -> bool:
-    # Import lazily: CP strategy initialization loads the DSA metadata helper.
-    from sglang.srt.layers.cp.utils import is_cp_v2_active
-
-    return is_cp_v2_active(forward_batch)
-
-
 def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
-    if not effective_forward_mode(forward_batch).is_context_parallel_extend():
-        return False
-    cp_size = U.get_parallel().attn_cp_size
-    seq_len = sum(forward_batch.extend_seq_lens_cpu)
-    return (
-        is_dsa_prefill_cp_round_robin_split()
-        and seq_len > 0
-        and seq_len >= cp_size
-        # CP-v2 interleave shards uneven batches and the DSA indexer metadata
-        # must follow that same layout. The divisibility guard only protects
-        # the legacy model-level split, which requires equal rank lengths.
-        and (seq_len % cp_size == 0 or _can_dsa_cp_v2_split_uneven(forward_batch))
-        and cp_size > 1
+    from hcu_sglang.layers.attention.current_dsa.cp_helpers import (
+        can_dsa_prefill_cp_round_robin_split,
     )
+
+    return can_dsa_prefill_cp_round_robin_split(forward_batch)
 
 
 def dsa_cp_round_robin_split_data(input_: Union[U.torch.Tensor, List]):
@@ -341,7 +325,7 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    for name in ('_can_dsa_cp_v2_split_uneven', '_dsa_prefill_has_history', 'cal_padded_tokens', 'can_dsa_cp_split', 'can_dsa_prefill_cp_round_robin_split', 'dsa_cp_round_robin_split_data', 'dsa_cp_round_robin_split_q_seqs', 'dsa_cp_round_robin_split_q_seqs_cpu', 'dsa_prefill_has_history', 'dsa_use_prefill_cp', 'is_dsa_prefill_cp_round_robin_split', 'is_graph_dsa_split_op_surface', 'maybe_configure_main_kv_page_plan', 'maybe_prefetch_full_attention_kv', 'maybe_prefetch_next_full_attention_kv', 'pad_dsa_cache_seqlens', 'should_remap_pd_dsa_seed_to_local_slots'):
+    for name in ('_dsa_prefill_has_history', 'cal_padded_tokens', 'can_dsa_cp_split', 'can_dsa_prefill_cp_round_robin_split', 'dsa_cp_round_robin_split_data', 'dsa_cp_round_robin_split_q_seqs', 'dsa_cp_round_robin_split_q_seqs_cpu', 'dsa_prefill_has_history', 'dsa_use_prefill_cp', 'is_dsa_prefill_cp_round_robin_split', 'is_graph_dsa_split_op_surface', 'maybe_configure_main_kv_page_plan', 'maybe_prefetch_full_attention_kv', 'maybe_prefetch_next_full_attention_kv', 'pad_dsa_cache_seqlens', 'should_remap_pd_dsa_seed_to_local_slots'):
         implementation = globals()[name]
         if hasattr(U, name):
             HookRegistry.register('sglang.srt.layers.attention.dsa.utils.' + name,

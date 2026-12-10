@@ -4,9 +4,11 @@ import types
 import dis
 import builtins
 from typing import Optional, Tuple, Union
+import torch
 import sglang.srt.layers.attention.linear.kda_backend as K
 import sglang.srt.layers.attention.hybrid_linear_attn_backend as H
 import sglang.srt.layers.attention.mamba.mamba2_metadata as MD
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 
 globals().update({name: value for name, value in vars(K).items() if not name.startswith("__")})
 globals().update({name: value for name, value in vars(H).items() if not name.startswith("__")})
@@ -27,6 +29,16 @@ if _use_hcu_cc1d:
         causal_conv1d_fn_hcu as _hcu_causal_conv1d_fn,
         causal_conv1d_update as _hcu_causal_conv1d_update,
     )
+
+
+def _maybe_empty_kda_output(forward_batch, mixed_qkv, layer):
+    qkv_input = mixed_qkv[0] if isinstance(mixed_qkv, tuple) else mixed_qkv
+    num_tokens = qkv_input.shape[0]
+    if forward_batch.batch_size == 0 or num_tokens == 0:
+        return qkv_input.new_zeros(
+            (1, num_tokens, layer.num_v_heads, layer.head_v_dim)
+        )
+    return None
 
 
 def _run_causal_conv1d_fn(
@@ -390,7 +402,8 @@ class _KdaMethods:
                 ]
             )
             if (
-                self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
+                self.kernel_dispatcher is not None
+                and self.kernel_dispatcher.extend_kernel.uses_state_checkpoints
                 and forward_batch.forward_mode.is_extend_without_speculative()
                 and self.forward_metadata.track_ssm_h_src is not None
                 and self.forward_metadata.track_ssm_h_src.numel() > 0
@@ -418,6 +431,10 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         if self.use_hcu_kda:
             return self._hcu_forward_decode(
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
@@ -673,6 +690,10 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if self.use_hcu_kda:
@@ -1105,6 +1126,7 @@ class _KdaMethods:
                     replayssm_rawk=mamba_cache_params.replayssm_rawk,
                     replayssm_g=mamba_cache_params.replayssm_g,
                     replayssm_beta=mamba_cache_params.replayssm_beta,
+                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
                 )
             core_attn_out = self.hcu_kernel.target_verify(
                 A_log=layer.A_log,
@@ -1238,6 +1260,14 @@ class _BaseMethods:
 
     def _forward_metadata(self, forward_batch: ForwardBatch):
         bs = forward_batch.batch_size
+        if bs == 0:
+            return ForwardMetadata(
+                query_start_loc=forward_batch.seq_lens.new_zeros(1, dtype=torch.int32),
+                mamba_cache_indices=forward_batch.req_pool_indices.new_empty(
+                    0, dtype=torch.int32
+                ),
+                logical_num_tokens=0,
+            )
 
         logical_mode = forward_batch.logical_forward_mode
 
@@ -1705,6 +1735,8 @@ class _HybridMethods:
 
         if forward_batch.forward_mode.is_idle():
             if is_linear_attn:
+                if isinstance(mixed_qkv, tuple):
+                    mixed_qkv = mixed_qkv[0]
                 return mixed_qkv.new_empty(
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
@@ -1805,6 +1837,7 @@ class _HybridMethods:
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 use_hcu_kda=mamba_pool.use_hcu_kda,
+                pending=getattr(mamba_pool, "replayssm_pending", None),
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,

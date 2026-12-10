@@ -146,6 +146,7 @@ _is_xpu = is_xpu()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _use_deepgemm_moe = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+_use_deepep_hip_pad_mask = get_bool_env_var("SGLANG_HCU_DEEPEP_HIP_PAD_MASK", "false")
 _is_musa = is_musa()
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _use_lightop_topk_ids_postprocess = get_bool_env_var(
@@ -3119,14 +3120,15 @@ def _post_process_topk_ids(
     skip_mori_das_padded_tokens = (
         _is_hcu and _is_mori_das_backend(moe_a2a_backend) and use_deep_gemm_moe
     )
-    skip_deepep_padded_tokens = (
+    hcu_deepep_deepgemm = (
         _is_hcu
         and not skip_mori_das_padded_tokens
         and moe_a2a_backend.is_deepep()
         and use_deep_gemm_moe
     )
     skip_negative_id_padding = (
-        skip_deepep_padded_tokens or skip_mori_das_padded_tokens
+        (hcu_deepep_deepgemm and not globals().get("_use_deepep_hip_pad_mask", False))
+        or skip_mori_das_padded_tokens
     )
     hip_negative_padding_postprocessed = False
     hip_fused_remap_and_pad = False
@@ -3151,7 +3153,7 @@ def _post_process_topk_ids(
             log2phy_prob = (
                 lplb_solver.solve(lp_routed_ids, num_token_non_padded=num_token_non_padded)
                 if dispatch_algorithm == "load_aware" or (
-                    skip_deepep_padded_tokens and not use_per_rank_shared_slots
+                    hcu_deepep_deepgemm and not use_per_rank_shared_slots
                 )
                 else lplb_solver.solve(lp_routed_ids)
             )
@@ -3189,7 +3191,7 @@ def _post_process_topk_ids(
                 num_token_non_padded,
                 zero_weights=not _skip_hip_pad_mask,
             )
-    if _is_cuda and not skip_negative_id_padding:
+    if _is_cuda and not hcu_deepep_deepgemm and not skip_negative_id_padding:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).
         if log2phy_prob is not None:
@@ -3267,7 +3269,7 @@ def _post_process_topk_ids(
                 topk_ids,
                 remap_info,
                 num_token_non_padded,
-                output_int64=skip_deepep_padded_tokens,
+                output_int64=hcu_deepep_deepgemm,
             )
             hip_negative_padding_postprocessed = True
         else:

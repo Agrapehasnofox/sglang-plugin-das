@@ -47,6 +47,8 @@
 - [2026-11-23：Qwen-Image 2.1 Ulysses 直收 PR 同步](#2026-11-23-qwen-image-21-ulysses-直收-pr-同步)
 - [2026-11-24：Qwen-Image 2.1 Ulysses 直收 release 更新](#2026-11-24-qwen-image-21-ulysses-直收-release-更新)
 - [2026-11-24：Diffusion FP8 W8A16 回退](#2026-11-24-diffusion-fp8-w8a16-回退)
+- [2026-11-26：NMZ Channel FP8 适配合入 0.5.22 release](#2026-11-26-nmz-channel-fp8-适配合入-0522-release)
+- [2026-11-27：GLM Flash CP Prefill 与 Mooncake 分离接入](#2026-11-27-glm-flash-cp-prefill-与-mooncake-分离接入)
 - [2026-11-27：GDN 与 KDA VERIFY 掩码延迟求值](#2026-11-27-gdn-与-kda-verify-掩码延迟求值)
 - [2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移](#2026-12-01-glm-53-ct-w4a8-0522-回移)
 - [2026-12-02 Qwen3.8 6P1D 调度与排空](#2026-12-02-qwen38-6p1d-调度与排空)
@@ -62,6 +64,7 @@
 - [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-08 Qwen4-35B 前向单流开关](#2026-12-08-qwen4-35b-前向单流开关)
+- [2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22](#2026-12-09-glm-53-flash-fp8-同步-releasesglang_v0522)
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -1872,6 +1875,29 @@ n19 Prefill 使用 Torch MLA 路径。2026-11-20 17:27:25 向 P 端直接发送�
 请求进到 W4A8 contiguous HIPC WASP，HIP 启动返回 209。单卡对照中 gfx936 Code
 Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP + DeepGEMM
 端到端生成仍待验证。
+
+## 2026-11-26 NMZ Channel FP8 适配合入 0.5.22 release
+
+- 范围为 GLM-5.3 Flash Channel FP8 的 HCU IFB 与 P/D。基线为插件 release `792f7d4` 和 SGLang v0.5.22 `baa9bef`，以功能分支 `43bb7b8` 为迁移来源。
+- Release 保留现有 DSA 注册、KPool FP8 数据布局、Draft Extend 固定宽度与原生图捕获。NMZ 新增窄范围的 FlashMLA 长度对齐、空 verify 和可选 eager head gate。KPool 的查询量化及 cache 布局遵循 release 实现。
+- 接入 GLM5Next 旧版视觉 processor。视觉 RoPE Hook 调整 0.5.22 现有位置嵌入方法的输出 dtype。Mooncake 接收和单图布局复用 release 的 P/D 注册与调度。
+- 保留现有 W4A8、QSA、HiSparse、MoriDAS 和普通 mHC 分发。NMZ 增量包含 mHC 原生开关、gfx938 masked FP8 MODE 1001、显式 BF16 router、Draft 概率与 KDA ReplaySSM，以及 P/D prefill 的队列与 hidden metadata 调整。
+- 本轮交付范围为冲突解决和本地门禁。八 rank 真实请求、Graph 同址换输入、端到端精度与性能需要用合并后的组合重新验证。
+
+## 2026-11-27 GLM Flash CP Prefill 与 Mooncake 分离接入
+
+- 在 Plugin `7165a1f`、Adapter `7ea3a71` 和 SGLang `baa9bef` 的组合上，CP Prefill 在分离启动检查退出。关闭 CP 后，模型构造又因旧 GLM indexer 模块路径退出。旧冻结组合在同机 E1/P8/D4 上完成过真图请求，P 使用 CP8。
+- 恢复 GLM5Next HCU Prefill 的 CP-TP 组共享解析和 Mooncake 状态传输 Hook。沿用历史约束，包括 `interleave`、Mooncake、同一 TP/CP 组、单 PP/DP/DCP、原生 MTP top-k 1 和 Decode attention TP1。每个 Prefill CP rank 发送自己的线性状态，KV 及可复制状态由负责的 rank 发送。
+- Attention 构造沿用宿主已绑定的 `Indexer` 与 `IndexerKPool`。普通与 KPool 路径继续使用模型的 `index_kpool` 选择。
+- 分离实跑中 P 的 CP8 已就绪，D 在 Verify 图捕获时因 KPool 写计划为空退出。针对 4:1 KPool 的 Flash FP8 P/D 保留 256 的逻辑页和 64 的索引页，P 与 D 使用一致的布局。528 字节无 RoPE FP8 KV 写入沿用宿主分块量化和 Triton 写入。
+- D 的 KPool 写计划生成后，Verify 将原始 TopK 与尾部 token 一起交给 FlashMLA。对于 attention CP1 与 528 字节缓存，复用 LightOp 从 FP8 缓存 gather 并解量化到 BF16，保留尾部索引并以 `-1` 填齐 64 列边界。Graph 捕获使用预分配的 gather 输出。
+- 该组合完成 E1/P CP8/D4 启动及 D 的三类 MTP Graph 捕获，首张真图完成编码。P 原先在 HCU 自有 KDA 路径读取了未创建的通用 dispatcher。仅通用 dispatcher 负责初始化 checkpoint 元数据；实装 LightOp 未导出 v2 ragged TopK 时沿用现有 ragged 实现。
+- 完整 E/P/D 真图、跨 rank 状态迁移、Graph 同址换输入、性能和数据集精度仍待分别复验。
+
+## 2026-11-27 GLM Flash Channel FP8 IFB KPool
+
+- 原样 Plugin `1947346`、Adapter `7ea3a71`、宿主 `baa9bef` 在八卡 IFB 启动时将逻辑页设为 64。八个 rank 开始捕获 Target Verify Graph，rank 2 在 `_forward_cuda_target_verify` 因缺少 KPool 写计划退出。
+- 对 CP1、DCP1 的 Flash Channel FP8 IFB 复用已接入的 256 逻辑页、64 索引页和 528 字节 KV 的 FlashMLA gather。使用原有 Channel FP8 权重、动态 per-token FP8 激活以及 FP8 KV 读写。调用、同址换输入重放、性能与端到端精度分别复验。
 
 ## 附录：布局、操作方式与汇总
 
@@ -7533,6 +7559,171 @@ PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射�
 
 从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。
 
+## GLM-5.3-Flash Channel FP8 的 Prefill 单批次重叠
+
+r23 的 E1/P8/D4 TCP 实验在宿主上额外挂载了两份 MoE 补丁。Plugin 已在 HCU 上为 MoE 初始化保留物理后端判定，避免触发 NVIDIA SM90 限制。本次在同一注册入口回移上游 main #81 的 DeepEP normal 二维保护。通过 0.5.22 的 dispatch format 识别宿主和插件的 normal 输出。二维 token 张量跳过 combine/down GEMM overlap 参数，非法 normal 维度报错，其他 dispatch 格式委托宿主。
+
+CPU 回归覆盖 HCU Hook 注册、二维 normal、非法 normal 维度和 low-latency 委托。历史真实请求依赖宿主挂载补丁，当前组合的 P 端 warmup、各 rank 调用链和 Graph 仍待实机验证。
+
+## GLM-5.3 Flash FP8 KPool 预填充与单图兼容
+
+Plugin PR #138 在 `3b4d9b3` 上修复普通 `EXTEND` 的分发、legacy
+GLM-5-Next processor 初始化和 TopK 源码行尾。宿主源码基线为
+SGLang v0.5.22 `baa9befa`。
+
+528 字节 FP8 KPool4 使用原有模型、量化和页布局门控。未启用 LightOp
+decode gather 时，普通 EXTEND 的 `flashmla_auto` 在元数据构造前选定 RAGGED
+`flashmla_sparse`，覆盖 KV/Q 比值低于 512 和达到或超过 512 的批次。
+D 和 IFB CP1 继续沿用 LightOp gather。此路径调用 FlashMLA wrapper，以
+`-1` 将 2051 列补到 2112 并使用 `topk_length=None`，保留历史选中项及
+最多三个 live tail。HCU FlashMLA `master-aicc` 本地源码快照 `07ceff18`
+中的 D512 H64 sparse 路径使用 64 列分块，其他 HCU sparse 头数使用
+通用入口时要求 128 列对齐。wrapper 接受 `-1` 并将
+可选长度和 sink 传给原生入口。
+
+有 prefix 时，RAGGED ID 指向按本 rank 请求顺序展开的 KV，物理槽通过
+`page_table_1_flattened` 交给宿主通用反量化。每 128 个 FP8 元素使用
+一个 FP32 scale，输出 512 维 BF16。无 prefix 时使用汇聚后的新 K。
+CP rank 跳过没有本地 Q 的请求时，按元数据选取该 rank 对应的新 K 行。
+CPU 回归执行元数据、分发、padding 和 MTP seed 槽转换，并用替身记录
+FlashMLA 和 LightOp 入参。
+
+Transformers 5.12.1 和 5.19.0 均已用实装 CPU 依赖构建单图及图像加视频
+processor。视频模块对可选文档常量做缺省处理，组合类允许缺省视频组件，
+并继续校验非空组件类型。TopK 源码仅清理 PR 新增或替换行的八处 CRLF。
+
+独立审查返工以 `638b421` 为起点。CP-v2 的 attention 元数据与长度 padding
+使用同一门控，跟随 eager runner 的 `is_cp_active`。在阈值为 32 的 CP8
+冷请求上，16 token 的各 rank 都保留因果长度 1 到 16。35 token 的批次
+按实际 interleave 分片。GLM-5-Next 的 CP 分片由 eager runner
+负责。关闭 CP-v2 时，普通 GLM 入口保留整批 Q，元数据与长度 padding
+也保留整批。CPU 测试执行锁定宿主的 `_execute_extend`，由模型入口收到的
+token 行数构造 Q，在 CP8 的八个模拟 rank 上逐行检查 16 个有效长度。
+由模型自行分片的 legacy 路径仍使用原整除条件。
+短请求和长请求的 KPool indexer 均向普通 sparse 消费者返回索引张量。
+零行张量可以补成全 `-1`，`None` 用于无需生成索引的调用，未作为
+普通 sparse 输入处理。
+
+单图 processor 保存时跳过缺省的视频组件。两版 Transformers 都通过实际
+`save_pretrained` 与本地重载，图像输出逐元素一致。配置视频组件时，保存和
+重载均保留视频配置及类型校验。随包和内置组件可独立选择本地类或对应
+Auto 加载器。两版均对单图及带视频配置验证了按组件覆盖 `do_resize`、
+`resample`、`fps` 和 tokenizer 参数，也验证了注册 AutoProcessor 后的
+源码导出及从保存目录加载。快速图像与视频类的直接缩放和 pad 前缩放均传入
+`resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致。外部
+checkpoint 的图像兼容适配继续用于其原有入口。
+
+旧式目录中的视频配置独立于图像配置查找。加载顺序为 `processor_config.json`
+内嵌视频、`video_preprocessor_config.json`、明确声明视频组件的共享
+`preprocessor_config.json`。两版实装测试覆盖本地目录和离线 Hub 快照中的
+分文件及共享布局，并确认单图目录仍保留 `video_processor=None`。媒体参数
+使用实际组件类和独立组件配置筛选。Qwen2VL 独立图像配置在关闭缩放、覆盖
+`patch_size=28` 时，56×56 图像得到 `image_grid_thw=[[1,2,2]]` 和
+`pixel_values.shape=(4,4704)`。在线 Hub 下载未在本机复验。
+
+独立 processor、服务端和 Encoder 共用媒体加载器。Transformers Auto 类解析
+checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
+对应 `auto_map` 的随包类名。随包类在首次构造前合入适用覆盖值，Auto 路径把
+覆盖值交给组件原生加载流程。标准 tokenizer 覆盖与未消费的平铺参数仍传给
+tokenizer，其中也保护实际 tokenizer 类声明的参数和模型特殊 token。两版
+Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 encoder
+映射能保留同名媒体覆盖下的 `tokenize_chinese_chars=False`，编码结果为
+`中文 → [5]`。Tokenizer 配置声明本地 BERT 与远端映射时，关闭远端代码
+信任的 Qwen2 配置仍以 BERT 保护覆盖参数，两版实测结果均为 `[5]`。
+模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
+原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
+两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
+
+配置解析前排除媒体独占的覆盖。获准的动态配置和 checkpoint 使用的自定义
+注册配置分别从原生的 `from_pretrained` 和 `from_dict` 入口发现加载字段。
+本地配置遵循宿主的模型类型重映射，并保留 `from_dict` 对已有配置属性的覆盖。
+参数归属优先使用实际类与父类的加载签名。注册配置额外考虑
+`from_dict` 收到的现有属性、配置文件键及 `attribute_map`。自定义
+加载器的源码检查限于字面量键、简单字典副本、局部覆盖和允许缺参的
+隔离断言。带字面量键的 `dict.update()` 与下标赋值都视为局部覆盖。
+转发最多检查六层，只跟踪可静态定位的辅助函数、类方法和 `super()`。
+显式通过 `__func__` 转发的类方法按实际接收类检查签名。更复杂的自定义
+参数可用分域 kwargs 明确归属。
+
+两版 Transformers 均以原生 tokenizer 对照直载和独立进程离线重载。
+BERT 仍将 `中文` 编为 `[5]`，MarkupLM 对 `/div[123]` 的下标限制为 64。
+媒体独占的 `fps`、`size` 和 `max_width` 在重新保存时保持与 tokenizer
+配置隔离。离线重载核对导出的 Python 源码与 Git 提交逐字节一致。
+
+每次发现新增共用字段并刷新配置后，按新配置重新选择 tokenizer。
+先用无交互的本地候选完成可做的配置刷新，再决定是否需要动态 tokenizer
+授权。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，每次加载各至多
+询问一次。两版直载及离线导出回归覆盖一次配置询问后得到 BERT
+`中文 → [5]`，以及辅助函数同时读取两项覆盖后选中 MarkupLM，将
+`/div[123]` 的下标限制为 64。双版也验证了本地注册配置读取宽度 64，以及
+通过绑定的父加载器与简单映射副本保留预算 17。
+5.12.1 保留向动态配置传递
+`mistral_format` 的行为，5.19.0 使用原生强制 Mistral 入口。
+Qwen3.5 GGUF 最小文件按原生元数据选类，5.19.0 实测 `a → [0]`。
+GGUF 预查沿用原生缓存定位参数。离线对照覆盖 5.12.1 仅在指定
+commit 缓存中的 GGUF，以及使用 dataset 代码仓和独立代码 revision
+的动态 tokenizer。
+5.19.0 的配置和词表使用
+同一份已解析的 tokenizer revision。真实 encoder-decoder 配置只解包一层。
+空子配置兼容回退要求 encoder 和 decoder 均为对象或 null。可用
+`image_processor_kwargs`、`video_processor_kwargs`、
+`tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
+和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
+`image_backend` 与 `video_backend` 分别设置对应的媒体后端。分域子目录、
+revision 和显式配置文件在媒体选类前生效。显式文件名（含标准名）优先于
+内嵌配置，省略文件名时沿用内嵌优先。显式视频文件缺失时省略可选视频
+组件，已有文件无效时报告文件名。服务端保留宿主
+tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
+Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
+值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实
+媒体组件验证，尚未运行完整服务。
+
+分目录部署中，非空旧式 GLM 内嵌图像和视频配置省略类名时，可选用随包默认类。
+媒体目录显式声明其他模型类型时，继续由 Transformers 推断。配置文件读取在
+服务端、Encoder 和独立加载间共用。两条 hook 和直接加载遇到已有但损坏的顶层
+`processor_config.json` 会报告文件名，文件缺失的对照仍可从独立配置加载。
+服务端在同一 checkpoint 使用 `subfolder` 探测模型类型，显式分离的模型目录
+使用自身根目录。Encoder 宿主传入的目录已经定位到模型或 tokenizer。
+GLM 服务端将分域选择的 tokenizer revision 同时传给宿主与 Hugging Face，
+无需缓存 `main` 即可按 SHA 加载。宿主返回后应用显式清理空格设置，模板回退
+使用 tokenizer 的同一快照和子目录。非 GLM 路径仍以原参数委派给
+宿主。已用锁定宿主函数和真实 Qwen2VL 组件验证同目录的 `subfolder` 加载。
+
+目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
+锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
+走 eager。将来若启用该 graph，pooled indexer 桥仍需核对按整批新增
+token 数校验的 CP-local 行数，并验证同址换输入重放。容器实装
+FlashMLA 与 LightOp ABI、八个 P rank 的完整 profile、性能和端到端精度
+仍待设备验证。
+
+## GLM-5.3-Flash FP8 的 TileLang mHC COv5 兼容
+
+在 `3d402a64` 的 native mHC pre/post hook 上接入 Adapter `39719885`
+之后新增的 TileLang 兼容桥。现有 AITER 开关启用后，兼容桥核对 residual
+所在卡为 `gfx938`、已加载的 `libgalaxyhip.so.5.2.26365.2328-0599bcb4`
+返回 HIP 版本 `70226365`，以及 TileLang 选择 HCU/AICC 源码编译路径。
+命中时各 worker 首次记录 COv5 启用日志。`HCU_MHC_UNFUSE` 继续由 Adapter
+原有逻辑处理。关闭现有 AITER 开关时，hook 继续调用下游原函数。
+
+Pre 与 post 使用独立的 TileLang JIT 对象，split-K 工厂也有独立缓存。
+`-mcode-object-version=5` 先合入 `tl.device_compile_flags`，随显式配置参与
+磁盘键生成。其他入口共享的 AITER JIT 对象及其预热结果保持原有作用域。
+
+验收范围为两仓 L0 与 PR 门禁，以及 DTK 26.10 单卡 `S=6/48/512` 的
+native pre/post 调用、COv5 ELF ABI 3 和 PyTorch 输出对照。非 split-K
+pre、共享内存 post、真实模型请求、全 rank profile、Graph 换输入重放、
+性能及端到端精度另行验证。
+
+## 2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22
+
+在 `12b60ba` 上先提交空 attention 批次处理与 IFB initial seed 槽位局部化改动（`e244a32`，覆盖 [forward_batch.py](../hcu_sglang/forward_batch.py)、[current_dsa/backend.py](../hcu_sglang/layers/attention/current_dsa/backend.py)、[kda_backend.py](../hcu_sglang/layers/attention/linear/kda_backend.py)、[index_share.py](../hcu_sglang/models/deepseek/deepseek_nextn/methods/index_share.py) 与 [model.py](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)），再合并 `upstream/release/sglang_v0.5.22`（`4fecdc9`），保留共同祖先 `3d402a6`。
+
+- 合并 [environ.py](../hcu_sglang/environ.py) 中上游新增开关与本地 GLM-5.3 / Flash FP8 环境变量并去除重复键；[batch_overlap.py](../hcu_sglang/batch_overlap.py) 保留上游按 `initialize_moe_config` 作用域的 HCU 判定、DeepSeek V4.1 overlap hooks 与量化/非 3D 保护，同时合并本地 DeepEP normal 二维校验与早退，保持单次 hook 注册并同步对应单测。
+- [prefill.py](../hcu_sglang/disagg/prefill.py) 采用上游 `d859b4b` 的 `all_reduce_bootstrap_vote` 投票与重叠传输轮询，保留将本地前端入队标记折叠进同一次投票的合并逻辑、pause 边界与最多两个在途批次限制，避免叠加两套批合并等待；[forward_batch.py](../hcu_sglang/forward_batch.py) 采用上游 `agree_pd_hidden_capture_layers` 共识，同时保留多节点或显式 `SGLANG_PD_HIDDEN_POOL_TOKENS` 的 CP 一致性入口及非填充 token 数计算修复。
+- [glm53_decode.py](../hcu_sglang/layers/glm53_decode.py) 与 [fp8_linear.py](../hcu_sglang/layers/quantization/fp8_linear.py) 保留 GLM skinny FP8 GEMM 优先、上游 `fallback` 参数及填充行裁剪；[topk_source.py](../hcu_sglang/layers/moe/topk_source.py) 统一为 LF 行尾并基于 `7d11ad2` 的融合重排路径合并本地 `SGLANG_HCU_DEEPEP_HIP_PAD_MASK` 门控。
+- 合并并去重排序 [hcu_source_alignment_targets.json](../tests/contracts/hcu_source_alignment_targets.json)，补充本轮开发记录并基于上游基准重建 [architecture.html](../architecture.html)。
+
+本轮本地验证覆盖 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`tools/build_guide.py --check`、全量离线单元测试（macOS 无 HCU/SGLang 运行时环境的基线跳过/缺依赖项除外）以及同版本质量/合规/安全门禁。实机 GPU 推理、各 rank 调用链核对、CUDA Graph 同址换输入重放与端到端精度待在 HCU 节点复验。
 ## 2026-12-09 Qwen4-35B 线性 VERIFY attention 融合
 
 以 `release/sglang_v0.5.22` 的 `4fecdc9` 为基线，在 [Qwen4 attention Hook](../hcu_sglang/models/qwen/qwen4_verify_attention.py) 接入此前 BW47 实测的三个阶段。目标仅为 Qwen4-35B-A3B BF16，在 gfx936 单流、TP2、非分离式部署、NHD FP8 E5M2 主 KV 与 BF16 QSA 缓存下运行 EAGLE topk=1 的线性 VERIFY Graph。当前接线支持每请求等长 4–16 行。配置或张量布局不匹配时，调用已注册的原 attention 实现。
@@ -7576,3 +7767,9 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 在 BW47 的 SGLang 0.5.22 容器复验插件入口。341 次 eager 和 Graph 比较覆盖 46,352,384 个 BF16 输出，逐位差异为 0。扫过全部 2,051 列与四种行地址对齐，并检查全部 BF16 gate 编码。[原生 paged 路径回归](../tests/runtime/qwen4_qsa_native_decode.py)通过 8 项，覆盖真实 E5M2 FA、8/32/128 行、尾三列单独有效、空行与更新输入后的 Graph replay。L0 通过。同一容器全库 427 项测试与基线有相同的 3 项失败、1 项错误和 14 项跳过。
 
 插件入口的 BW47 gfx936 算子微基准使用 1500/1800 MHz。128 行混合输入的 Graph P50 为原四步操作 14.09 µs、初版 Triton 4.18 µs、插件 3.79 µs。每行首列均有效时，插件为 3.19 µs。4、32、128、256 行的 profiler 均确认后处理合为一次 kernel。整模型生成、端到端吞吐及推测接受率待验证。
+
+## 2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复
+
+将 GLM-5.3-Flash Channel FP8 分支线性变基至最新 `release/sglang_v0.5.22`（`a76be7a`），保留上游 `#230`、`#231`、`#233`、`#234`、`#235` 的全部改动与当前仓库 `architecture.html` 基线快照约定。同步修复 [prefill.py](../hcu_sglang/disagg/prefill.py) 在途请求超 60 秒未清理告警日志中的 `self.ps.tp_rank` 属性误用，统一改用 `get_parallel().tp_rank`，与同文件其余告警日志读取方式一致。
+
+实际验证覆盖 HCU 节点上 GLM-5.3-Flash Channel FP8 的 IFB 8 卡调用对齐、Decode Full CUDA Graph 捕获与重放、性能对比、GSM8K 全集与 GPQA 精度验收，以及 EPD 分离（含真图多模态）功能与性能对照；本次变基与日志修复在本地完成 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`git diff --check` 及质量/合规/安全门禁复核，未在变基后重复启动远端 GPU 服务。

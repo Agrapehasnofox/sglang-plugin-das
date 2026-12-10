@@ -41,12 +41,28 @@ def around_compute_overlap_args(original, dispatch_output, alt_stream):
     if is_hcu():
         import torch
 
-        hidden_states = dispatch_output.hidden_states
-        if hidden_states.dtype in (
-            torch.int8,
-            torch.float8_e4m3fn,
-            torch.float8_e4m3fnuz,
-        ) or hidden_states.ndim != 3:
+        if hasattr(dispatch_output, "format"):
+            from sglang.srt.layers.moe.token_dispatcher.base import (
+                DispatchOutputChecker,
+            )
+
+            if DispatchOutputChecker.format_is_deepep_normal(dispatch_output):
+                if dispatch_output.hidden_states.ndim != 2:
+                    raise ValueError(
+                        "HCU normal dispatch requires flat token activations"
+                    )
+                return None, None, {}
+
+        hidden_states = getattr(dispatch_output, "hidden_states", None)
+        if hidden_states is not None and (
+            hidden_states.dtype
+            in (
+                torch.int8,
+                torch.float8_e4m3fn,
+                torch.float8_e4m3fnuz,
+            )
+            or hidden_states.ndim != 3
+        ):
             return None, None, {}
     return original(dispatch_output, alt_stream)
 
