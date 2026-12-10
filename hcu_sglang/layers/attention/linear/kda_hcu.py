@@ -76,6 +76,28 @@ class HcuKDAKernel(LinearAttnKernelBase):
         return_intermediate_state: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        raw_beta = kwargs.get("raw_beta")
+        lengths = kwargs.get("seq_lens_cpu")
+        if (
+            getattr(self, "flash_prefill", False)
+            and kwargs.get("allow_flash")
+            and not return_intermediate_state
+            and kwargs.get("beta_scale", 1.0) == 1.0
+            and raw_beta is not None and raw_beta.dtype == torch.bfloat16
+            and lower_bound is not None and -5 <= lower_bound <= 0
+            and q.dtype == k.dtype == v.dtype == g.dtype == torch.bfloat16
+            and q.shape == k.shape == v.shape == g.shape and q.shape[-1] == 128
+            and lengths is not None and len(lengths) > 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from sglang.srt.layers.attention.linear.kernels.kda_flashkda import FlashKDAKernel
+
+            if not FlashKDAKernel._should_fall_back(lower_bound, False, query_start_loc, lengths):
+                return FlashKDAKernel()._flashkda_extend(
+                    q, k, v, g, raw_beta, ssm_states=ssm_states, cache_indices=cache_indices,
+                    query_start_loc=query_start_loc, A_log=A_log, dt_bias=dt_bias,
+                    lower_bound=lower_bound, beta_is_raw=True,
+                )
         return chunk_kda(
             q=q,
             k=k,

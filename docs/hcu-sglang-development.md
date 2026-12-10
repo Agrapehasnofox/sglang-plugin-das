@@ -7813,3 +7813,10 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
    - `SGLANG_DSA_KPOOL_LIGHTOP_TOPK` 独立 Hook 与 `SGLANG_ENCODER_GLM_VIDEO_DECODE_WORKERS` / `SGLANG_VLM_MAX_*_PER_VIT`（待对应官方 `0.5.22` 容器内宿主演进对齐后再核对签名启用）。
 
 本次本地离线验证完成 `ci/l0_gate.py`、`git diff --check`、`py_compile` 与定向离线单测（含 `test_generated_source_comments.py`、`test_glm53_flash_fp8_kpool_prefill.py`、`test_glm5next_processor_compat.py` 等）；真实 HCU GPU 端到端推理与多模态视频处理待在 `0.5.22` 容器实机复验。
+## 2026-12-10 Kimi-K3 W4A8 适配 SGLang 0.5.22
+
+- **MoE 与 JIT**。DeepEP 的 masked 和 contiguous HIPC 路径分别调用 LightOp 的 SiTU 激活量化接口，传入检查点配置的 alpha 和截断值。SiLU 继续使用原有实现。HCU 编译 SiTU 时使用插件已提供的头文件。
+- **权重加载**。当量化配置仅跳过融合 Q/K/V/G 投影中的 G 时，Q/K/V 按注意力 TP 分片加载 INT8 权重及逐通道尺度，G 保留浮点权重。前向按原投影顺序拼接结果。
+- **KDA 与 DSPARK**。Kimi-K3 传入 beta logits。普通 prefill 中，满足 FlashKDA 条件时传原始 logits，回退到 chunk KDA 时传 sigmoid 后的 beta。Triton verify 按 token 维推进四维门控张量。HCU MLA 从投机解码运行时配置读取草稿 token 数。
+
+服务验证使用 Kimi-K3-Channel-W4A8-INT4-W8A8-INT8、DSPARK、四节点共 16 张 HCU，以及 adapter `060260a` 和以 plugin `e0847c1` 为基线的工作树。关闭 thinking 后，开放式和限定两句话的中文公司介绍均返回完整正文，结束原因为 `stop`。四维门控和展平门控的 8-token verify 对照中，最大绝对误差由 0.15283203125 降为 0。变基后的整模型复测、HumanEval、GSM8K、MATH-500 及与 0.5.18 的精度对齐仍待验证。
