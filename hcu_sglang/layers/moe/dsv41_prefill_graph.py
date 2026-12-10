@@ -270,7 +270,9 @@ def reserve_for_model(model):
             )
             arena.tail = None
             arena.multi_tail = None
-            if fixed_dispatch and _supports_fixed_tail_dispatch(Buffer):
+            if mode == "full":
+                arena.multi_tail = _NormalArena(device, num_local_experts, rows=MULTI_TAIL_ROWS)
+            elif fixed_dispatch and _supports_fixed_tail_dispatch(Buffer):
                 arena.tail = _NormalArena(
                     device, num_local_experts, fixed_dispatch=True, rows=TAIL_ROWS,
                 )
@@ -508,16 +510,22 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
     if graphs is None:
         graphs = module._dsv41_normal_graphs = {}
     entry = graphs.get(arena.rows)
-    graph = entry[0] if entry is not None else None
-    if graph is False:
+    cached_graph = entry[0] if entry is not None else None
+    if cached_graph is False:
         return None
     count_dtype = None if count is None else count.dtype
-    if entry is not None and entry[1] != count_dtype:
+    if cached_graph is not None and entry[1] != count_dtype:
+        if not arena.fixed_dispatch:
+            return None
         raise RuntimeError("DSV41 Normal Graph live-count contract changed")
-    checked_shapes = set() if entry is None else entry[2]
-    shape = (rows, batch.batch_size > 1)
+    multi_request = batch.batch_size > 1
+    full_multi = multi_request and not arena.fixed_dispatch
+    shape = (rows, multi_request)
+    checked_shapes = {} if entry is None else entry[2]
+    if checked_shapes.get(shape) is False:
+        return None
     eager_reference = None
-    if arena.fixed_dispatch and shape not in checked_shapes:
+    if (arena.fixed_dispatch or full_multi) and shape not in checked_shapes:
         module._dsv41_graph_active = True
         try:
             eager_reference = module.forward_deepep(x, batch).clone()
@@ -531,6 +539,7 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
             arena.count = count.clone()
         else:
             arena.count.copy_(count)
+    graph = cached_graph
     with _normal_context(module, normal, arena) as buffer:
         if getattr(buffer, "_hcu_fixed_dispatch_pending", False) and graph is None:
             buffer._hcu_fixed_dispatch_event.synchronize()
@@ -568,9 +577,11 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
                         "DSV41 Normal Graph replay differs from eager layer=%d M=%d bs=%d",
                         module.layer_id, rows, batch.batch_size,
                     )
-        if eager_reference is not None and graph is not False:
-            checked_shapes.add(shape)
-        if entry is None or graph is not entry[0]:
+        if eager_reference is not None:
+            checked_shapes[shape] = graph is not False
+        if full_multi and graph is False:
+            graph = cached_graph
+        if entry is None or graph is not cached_graph:
             graphs[arena.rows] = graph, count_dtype, checked_shapes
         arena.event.record(stream)
         arena.stream = stream.cuda_stream
@@ -688,16 +699,17 @@ def maybe_forward(module, x, batch):
         return None
     inner = _dispatcher(module.experts)
     arena = _arenas.get(x.device.index)
-    if inner is None or arena is None:
+    if inner is None or arena is None or x.shape[1:] != (H,):
         return None
     multi_request = batch.batch_size > 1
+    rows = x.shape[0]
+    tail_layer = 21 <= module.layer_id < 40
+    head = 0 <= module.layer_id < (40 if multi_request else 21) and rows == FULL_ROWS
+    tail = tail_layer and rows == TAIL_ROWS
+    multi_tail = multi_request and tail_layer and 0 < rows <= MULTI_TAIL_ROWS
     if arena.compute_only:
-        rows = x.shape[0]
-        multi_tail = multi_request and 21 <= module.layer_id < 40 and 0 < rows <= MULTI_TAIL_ROWS
-        if x.shape[1:] != (H,) or (rows not in (FULL_ROWS, TAIL_ROWS) and not multi_tail):
+        if rows not in (FULL_ROWS, TAIL_ROWS) and not multi_tail:
             return None
-        head = 0 <= module.layer_id < (40 if multi_request else 21) and rows == FULL_ROWS
-        tail = 21 <= module.layer_id < 40 and rows == TAIL_ROWS
         if arena.fixed_dispatch and (head or tail or multi_tail):
             count = batch.moe_num_token_non_padded()
             if count is not None and (count.device != x.device or count.numel() != 1):
@@ -718,15 +730,12 @@ def maybe_forward(module, x, batch):
         finally:
             module.experts._dsv41_compute_graph = None
             module._dsv41_graph_active = False
-    if multi_request:
-        return None
-    normal = 0 <= module.layer_id < 21 and x.shape == (FULL_ROWS, H)
-    tail = 21 <= module.layer_id < 40 and x.shape == (TAIL_ROWS, H)
-    if not (normal or tail):
+    normal_arena = arena if head else arena.multi_tail if multi_tail else None
+    if normal_arena is None and (multi_request or not tail):
         return None
     count = batch.moe_num_token_non_padded()
     if count is not None and (count.device != x.device or count.numel() != 1):
         raise RuntimeError("DSV41 Prefill Graph requires a device scalar live count")
-    if normal:
-        return _normal_forward(module, x, batch, count, inner, arena)
+    if normal_arena is not None:
+        return _normal_forward(module, x, batch, count, inner, normal_arena)
     return _tail_forward(module, x, batch, count, inner)

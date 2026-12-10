@@ -8129,3 +8129,11 @@ NMZ2 沿用原 `p.sh` 和 `common.sh` 重启，Decode 和 Router 继续运行。
 | 50K | 90.00% | 53151 | 2.97 | 4.22 |
 | 64K | 89.84% | 53053 | 3.83 | 5.48 |
 | 128K | 89.84% | 51523 | 7.78 | 9.14 |
+
+### 2026-12-10 gfx936 W4A8 Prefill MoE Graph 支持多请求合批
+
+在 `SGLANG_HCU_DSV41_UNIFIED_PREFILL=1`、gfx936/80 CU、CP8/EP8 下，合批总计 32768 个新 token 时，4096 行的 CP 本地块复用 Normal Graph。第 21–39 层的合批尾块使用每 rank 128 行的 Normal arena，沿用 `dispatch_scatter`、DeepGEMM 和 `combine_gather`。短于 128 行时使用批次的设备端有效行计数屏蔽补齐行。单请求尾层仍走 16 行 Low Latency Graph。
+
+首次捕获和首次遇到新合批行数时，用同一输入在所有 rank 对比 Graph 与 eager。任一 rank 不一致时，当前执行返回 eager 输出，后续跳过该合批形状。单请求和其他已通过对拍的形状可继续回放。尾块预留额外占用约 138 MiB/rank，不含 Graph 捕获池。
+
+本地以 CPU 替身执行两项回归，验证合批入口、尾块边界、补齐和计数更新、形状级回退，以及单请求和 gfx938 路由。两项均在修改前复现缺失行为，修改后通过。L0 和 diff 检查通过。Windows 全量测试受 Torch 缺失和沙箱权限等问题影响，未全部通过。gfx936 实机捕获与回放、整模精度和吞吐仍待验证。

@@ -73,7 +73,7 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
                                              return_value=recorder_type()))
             stack.enter_context(patch.object(G, "is_capturing", return_value=False))
             stack.enter_context(patch.object(torch.cuda, "is_current_stream_capturing", return_value=False))
-            arena = NS(compute_only=False, fixed_dispatch=False)
+            arena = NS(compute_only=False, fixed_dispatch=False, multi_tail=NS(rows=128))
             stack.enter_context(patch.dict(G._arenas, {0: arena}))
             normal_forward = stack.enter_context(patch.object(G, "_normal_forward", return_value="normal"))
             tail_forward = stack.enter_context(patch.object(G, "_tail_forward", return_value="ll"))
@@ -83,11 +83,32 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
                 self.assertEqual(G.maybe_forward(module, x, batch), "normal" if layer < 21 else "ll")
                 x.shape = (17, 5120)
                 self.assertIsNone(G.maybe_forward(module, x, batch))
+            batch.batch_size = 6
+            batch.extend_seq_lens_cpu = [6656] * 4 + [4096, 2048]
+            count = NS(device=x.device, numel=lambda: 1)
+            batch.moe_num_token_non_padded = lambda: count
+            for layer, rows, selected in (
+                (0, 4096, arena),
+                (21, 4096, arena),
+                (21, 16, arena.multi_tail),
+                (39, 96, arena.multi_tail),
+                (39, 128, arena.multi_tail),
+            ):
+                with self.subTest(layer=layer, rows=rows):
+                    module.layer_id = layer
+                    x.shape = (rows, 5120)
+                    self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+                    normal_forward.assert_called_with(module, x, batch, count, inner, selected)
+            x.shape = (129, 5120)
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            batch.extend_seq_lens_cpu[-1] -= 1
+            x.shape = (96, 5120)
+            self.assertIsNone(G.maybe_forward(module, x, batch))
             module.layer_id = 21
             x.shape = (16, 5120)
-            batch.batch_size = 2
-            self.assertIsNone(G.maybe_forward(module, x, batch))
             batch.batch_size = 1
+            batch.extend_seq_lens_cpu = [32768]
+            batch.moe_num_token_non_padded = lambda: None
             batch.contains_image_inputs = lambda: True
             self.assertIsNone(G.maybe_forward(module, x, batch))
             batch.contains_image_inputs = lambda: False
@@ -134,6 +155,70 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             module._dsv41_graph_active = False
             parallel.moe_ep_group = NS(ranks=list(range(1, 9)))
             self.assertIsNone(G.maybe_forward(module, x, batch))
+
+    def test_full_graph_replays_padded_batch_and_rejects_only_mismatching_shape(self):
+        batch = NS(batch_size=2, forward_mode=object())
+        num_experts = 48
+        expert = NS(
+            _hcu_slimquant_w4a8_contiguous_hipc=True,
+            moe_runner_config=NS(swiglu_limit=10.0),
+            w4a8_padded_intermediate_size=G.I,
+            w13_weight_scale=NS(shape=(num_experts, 2 * G.I, 1)),
+            w2_weight_scale=NS(shape=(num_experts, G.H, 1)),
+        )
+        normal = NS(num_local_experts=num_experts, quant_config={"hcu_w4a8_int8_dispatch": True})
+        dispatcher = NS(_normal_dispatcher=normal, _get_impl=lambda: normal)
+        arena = NS(
+            num_local_experts=num_experts, rows=4, fixed_dispatch=False,
+            fixed=torch.empty(4, 1), result=torch.empty(4, 1),
+            count=None, stream=None, event=Mock(), pool=object(),
+        )
+        eager_calls = Mock()
+
+        def forward(x, current_batch):
+            if current_batch is batch:
+                eager_calls(x)
+                return x + (x.shape[0] == 1)
+            return x
+
+        module = NS(experts=expert, layer_id=21, forward_deepep=forward)
+        graph = Mock()
+
+        def capture(run, pool, result, *, eager_reference):
+            self.assertIsNotNone(eager_reference)
+            graph.replay.side_effect = lambda: result.copy_(run())
+            graph.replay()
+            return graph, result
+
+        stream = NS(cuda_stream=1)
+        with (
+            patch.object(torch.cuda, "current_stream", return_value=stream),
+            patch.object(G, "_normal_context", return_value=nullcontext(NS())),
+            patch.object(G, "_warmup_capture", side_effect=capture) as warmup,
+            patch.object(G, "_all_ranks_match", side_effect=bool),
+        ):
+            x = torch.tensor([[2.0], [3.0]])
+            result = G._normal_forward(module, x, batch, torch.tensor(2), dispatcher, arena)
+            torch.testing.assert_close(result, x)
+            self.assertEqual(arena.fixed.flatten().tolist(), [2.0, 3.0, 0.0, 0.0])
+            self.assertEqual(arena.count.item(), 2)
+            result = G._normal_forward(module, x * 2, batch, torch.tensor(2), dispatcher, arena)
+            torch.testing.assert_close(result, x * 2)
+            self.assertEqual(eager_calls.call_count, 1)
+
+            short = x[:1]
+            result = G._normal_forward(module, short, batch, torch.tensor(1), dispatcher, arena)
+            torch.testing.assert_close(result, short + 1)
+            self.assertEqual(arena.count.item(), 1)
+            self.assertIsNone(G._normal_forward(module, short, batch, torch.tensor(1), dispatcher, arena))
+            result = G._normal_forward(module, x, batch, torch.tensor(2), dispatcher, arena)
+            torch.testing.assert_close(result, x)
+            batch.batch_size = 1
+            single = torch.arange(4.0).view(4, 1)
+            result = G._normal_forward(module, single, batch, torch.tensor(4), dispatcher, arena)
+            torch.testing.assert_close(result, single)
+            self.assertEqual(eager_calls.call_count, 2)
+            warmup.assert_called_once()
 
     def test_tail_restores_dispatcher_on_failure(self):
         low = NS(num_max_dispatch_tokens_per_rank=32, _get_buffer=Mock())
