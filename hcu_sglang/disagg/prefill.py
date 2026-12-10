@@ -488,11 +488,19 @@ class PrefillBootstrapQueue:
         cp_cache_layer_split = getattr(
             self.token_to_kv_pool, "requires_descriptor_matched_transfer", False
         )
+        needs_dsv41_draft_swa = (
+            cp_cache_layer_split
+            and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
+            and getattr(self.scheduler.model_config.hf_text_config, "model_type", None)
+            == "deepseek_v41"
+            and str(self.scheduler.server_args.speculative_algorithm).upper() == "DSPARK"
+        )
         transfer_draft_cache = (
             (self.pp_size <= 1 or self.pp_rank == self.pp_size - 1)
             and (not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1)
             and (
                 not cp_cache_layer_split
+                or needs_dsv41_draft_swa
                 or self.token_to_kv_pool.cp_rank == self.token_to_kv_pool.cp_size - 1
             )
         )

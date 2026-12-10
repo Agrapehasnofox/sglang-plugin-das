@@ -18,10 +18,12 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import is_capturing
+from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
 
 
-H, I, E, WORLD, TOPK = 5120, 2304, 48, 8, 6
+H, I, WORLD, TOPK = 5120, 2304, 8, 6
 FULL_ROWS, TAIL_ROWS, ALIGN = 4096, 16, 64
+MULTI_TAIL_ROWS = WORLD * TAIL_ROWS
 logger = logging.getLogger(__name__)
 _arenas = {}
 _tail_pools = {}
@@ -35,9 +37,15 @@ def _dispatcher(expert):
 
 
 @lru_cache(None)
-def _supported_device(device):
+def _prefill_graph_mode(device):
     props = torch.cuda.get_device_properties(device)
-    return props.gcnArchName.split(":")[0] == "gfx936" and props.multi_processor_count == 80
+    architecture = props.gcnArchName.split(":")[0]
+    layout = (architecture, props.multi_processor_count)
+    if layout == ("gfx936", 80):
+        return "full"
+    if layout == ("gfx938", 64):
+        return "compute"
+    return None
 
 
 @triton.jit
@@ -49,17 +57,23 @@ def _compact_live_rows(MI, COUNT, BANDS: tl.constexpr, BLOCK: tl.constexpr):
 
 
 class _NormalArena:
-    def __init__(self, device):
-        self.cap = triton.cdiv(WORLD * FULL_ROWS * TOPK + E * (ALIGN - 1), ALIGN) * ALIGN
+    def __init__(self, device, num_local_experts, *, compute_only=False, fixed_dispatch=False, rows=FULL_ROWS):
+        self.num_local_experts = num_local_experts
+        self.compute_only = compute_only
+        self.fixed_dispatch = fixed_dispatch
+        self.rows = rows
+        self.alignment = 256 if fixed_dispatch else ALIGN
+        max_rows = WORLD * rows * TOPK + num_local_experts * (self.alignment - 1)
+        self.cap = triton.cdiv(max_rows, self.alignment) * self.alignment
         self.a = torch.empty((self.cap, H), device=device, dtype=torch.int8)
         self.scale = torch.empty((self.cap, 1), device=device, dtype=torch.float32)
         self.down = torch.empty((self.cap, H), device=device, dtype=torch.bfloat16)
         self.mi = torch.full((self.cap,), -1, device=device, dtype=torch.int32)
-        self.oi = torch.empty((WORLD * FULL_ROWS, TOPK), device=device, dtype=torch.int32)
+        self.oi = torch.empty((WORLD * rows, TOPK), device=device, dtype=torch.int32)
         self.live = torch.empty((1,), device=device, dtype=torch.int32)
         self.q = self.a.view(-1)[: self.cap * I].view(self.cap, I)
         self.gate = self.down.view(-1)[: self.cap * 2 * I].view(self.cap, 2 * I)
-        self.fixed = torch.empty((FULL_ROWS, H), device=device, dtype=torch.bfloat16)
+        self.fixed = torch.empty((rows, H), device=device, dtype=torch.bfloat16)
         self.result = torch.empty_like(self.fixed)
         self.count = None
         self.pool = None
@@ -67,7 +81,14 @@ class _NormalArena:
         self.active = False
         self.event = torch.cuda.Event()
         self.stream = None
-        self._compact()
+        if compute_only:
+            self.gemm_rows = FULL_ROWS * (TOPK + 1) + num_local_experts * 256
+            self.gemm_quant = torch.empty((self.gemm_rows, I), device=device, dtype=torch.int8)
+            self.gemm_scales = torch.empty((self.gemm_rows, 1), device=device, dtype=torch.float32)
+        if fixed_dispatch:
+            self.gathered = torch.empty((WORLD * rows, H), device=device, dtype=torch.bfloat16)
+        if not compute_only or fixed_dispatch:
+            self._compact()
 
     def _compact(self):
         bands = self.cap // ALIGN
@@ -80,30 +101,49 @@ class _NormalArena:
 
         if not (
             isinstance(x, tuple)
-            and x[0].shape == (FULL_ROWS, H)
+            and x[0].shape == (self.rows, H)
             and x[0].dtype == torch.int8
             and x[1].dtype == torch.float32
-            and ids.shape == (FULL_ROWS, TOPK)
+            and ids.shape == (self.rows, TOPK)
             and ids.dtype == torch.int64
         ):
             raise RuntimeError("Unexpected Unified Prefill fixed dispatch input")
         buffer = normal._get_buffer()
+        plain_tail = self.fixed_dispatch and self.rows < FULL_ROWS
+        if self.fixed_dispatch and not plain_tail:
+            self.oi.fill_(-1)
+            self.mi.fill_(-1)
+            if previous is not None:
+                # dispatch_a captured the compute stream before the index reset.
+                previous = buffer.capture()
         pr, pd, pe, mask, previous = buffer.get_dispatch_layout(
-            ids, E * WORLD, previous_event=previous, async_finish=normal.async_finish,
+            ids, self.num_local_experts * WORLD,
+            previous_event=previous, async_finish=normal.async_finish,
             allocate_on_comm_stream=previous is not None,
         )
-        recv, self.recv_ids, self.recv_weights, counts, handle, event = buffer.dispatch_scatter(
-            x, self.a, self.oi, self.scale, self.mi,
+        options = dict(
             topk_idx=ids, topk_weights=weights,
             num_tokens_per_rank=pr, num_tokens_per_rdma_rank=pd,
             num_tokens_per_expert=pe, is_token_in_rank=mask,
-            expert_alignment=ALIGN, config=DeepEPConfig.get_instance().normal_dispatch_config,
+            expert_alignment=self.alignment, config=DeepEPConfig.get_instance().normal_dispatch_config,
             previous_event=previous, async_finish=normal.async_finish,
             allocate_on_comm_stream=previous is not None and normal.async_finish,
-            num_worst_tokens=WORLD * FULL_ROWS,
+            num_worst_tokens=WORLD * self.rows,
         )
-        if counts is not None and not (isinstance(counts, list) and not counts):
-            raise RuntimeError("Fixed-capacity dispatch returned host expert counts")
+        if plain_tail:
+            recv, self.recv_ids, self.recv_weights, counts, handle, event = buffer.dispatch(
+                x, num_recv_tokens_per_expert_as_cuda=True, **options,
+            )
+            if not isinstance(counts, torch.Tensor) or counts.device != ids.device or counts.shape != (self.num_local_experts,):
+                raise RuntimeError("Fixed tail dispatch requires device-side aligned expert counts")
+            self.recv = recv
+            self.counts = counts
+        else:
+            recv, self.recv_ids, self.recv_weights, counts, handle, event = buffer.dispatch_scatter(
+                x, self.a, self.oi, self.scale, self.mi, **options,
+            )
+            if counts is not None and not (isinstance(counts, list) and not counts):
+                raise RuntimeError("Fixed-capacity dispatch returned host expert counts")
         normal.handle = handle
         return recv, self.recv_ids, self.recv_weights, counts, event
 
@@ -111,9 +151,30 @@ class _NormalArena:
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
         from lightop import fuse_silu_mul_clamp_quant
 
+        if self.fixed_dispatch and self.rows < FULL_ROWS:
+            from hcu_sglang.layers.moe.deepep_fp8 import (
+                _ep_gather_with_optional_lightop, _ep_scatter_with_optional_lightop,
+            )
+            from hcu_sglang.layers.moe.deepep_w4a8 import _contiguous_expert_gemms
+
+            indices, output_index = _ep_scatter_with_optional_lightop(
+                *self.recv, self.recv_ids, self.counts.to(dtype=torch.int32),
+                self.a, self.scale, self.cap,
+                counts_are_aligned=True,
+            )
+            down = _contiguous_expert_gemms(
+                expert, self.a, self.scale, self.gate, self.down, indices,
+                quant_buffers=(self.q, self.scale),
+            )
+            _ep_gather_with_optional_lightop(
+                down, self.recv_ids, self.recv_weights, output_index, self.gathered,
+            )
+            return self.gathered
+
+        launch_config = {} if self.fixed_dispatch else {"config": {"MODE": 1002}}
         gemm(
             (self.a, self.scale), (expert.w13_weight, expert.w13_weight_scale),
-            self.gate, self.mi, config={"MODE": 1002},
+            self.gate, self.mi, **launch_config,
         )
         self._compact()
         fuse_silu_mul_clamp_quant(
@@ -121,13 +182,29 @@ class _NormalArena:
         )
         gemm(
             (self.q, self.scale), (expert.w2_weight, expert.w2_weight_scale),
-            self.down, self.mi, config={"MODE": 1002},
+            self.down, self.mi, **launch_config,
         )
+        if self.fixed_dispatch:
+            from hcu_sglang.layers.moe.deepep_fp8 import _ep_gather_with_optional_lightop
+
+            ids = self.recv_ids.masked_fill(self.oi < 0, -1)
+            _ep_gather_with_optional_lightop(
+                self.down, ids, self.recv_weights, self.oi, self.gathered
+            )
+            return self.gathered
         return self.down
 
     def combine(self, normal, x, previous):
         from hcu_sglang.layers.moe.deepep_current import DeepEPConfig
 
+        if self.fixed_dispatch:
+            result, _, event = normal._get_buffer().combine(
+                x, normal.handle,
+                config=DeepEPConfig.get_instance().normal_combine_config,
+                previous_event=previous, async_finish=normal.async_finish,
+                allocate_on_comm_stream=previous is not None,
+            )
+            return result, event
         if x.data_ptr() != self.down.data_ptr() or x.shape != self.down.shape:
             raise RuntimeError("Fixed-capacity combine received an unexpected workspace")
         result, _, event = normal._get_buffer().combine_gather(
@@ -139,6 +216,21 @@ class _NormalArena:
         return result, event
 
 
+def _supports_fixed_tail_dispatch(buffer_type):
+    from hcu_sglang.layers.moe.deepep_fp8 import (
+        _has_lightop_ep_moe_align,
+        _has_lightop_ep_scatter,
+    )
+
+    if not (_has_lightop_ep_scatter() or _has_lightop_ep_moe_align()):
+        return False
+    try:
+        parameters = inspect.signature(buffer_type.dispatch).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return {"num_worst_tokens", "num_recv_tokens_per_expert_as_cuda"} <= parameters.keys()
+
+
 def reserve_for_model(model):
     from hcu_sglang.layers.moe.deepep_current import Buffer, Config, DeepEPConfig
 
@@ -148,15 +240,18 @@ def reserve_for_model(model):
         if getattr(module, "is_nextn", True) or not hasattr(module, "experts"):
             continue
         expert = module.experts
-        if _dispatcher(expert) is None or not getattr(expert, "_hcu_slimquant_w4a8_contiguous_hipc", False):
+        dispatcher = _dispatcher(expert)
+        if dispatcher is None or not getattr(expert, "_hcu_slimquant_w4a8_contiguous_hipc", False):
             continue
         device = expert.w13_weight.device
-        if not _supported_device(device.index):
+        mode = _prefill_graph_mode(device.index)
+        if mode is None:
             return
-        cfg = DeepEPConfig.get_instance().normal_combine_config or Buffer.get_combine_config(WORLD)
-        required = Config(24, 4, 512, 6, 128).get_nvl_buffer_size_hint(H * 2, WORLD)
-        if cfg.get_nvl_buffer_size_hint(H * 2, WORLD) < required:
-            raise RuntimeError("Unified Prefill M4096 requires the DAS enlarged DeepEP NVL buffer")
+        if mode == "full":
+            cfg = DeepEPConfig.get_instance().normal_combine_config or Buffer.get_combine_config(WORLD)
+            required = Config(24, 4, 512, 6, 128).get_nvl_buffer_size_hint(H * 2, WORLD)
+            if cfg.get_nvl_buffer_size_hint(H * 2, WORLD) < required:
+                raise RuntimeError("Unified Prefill M4096 requires the DAS enlarged DeepEP NVL buffer")
         if device.index not in _arenas:
             from deepgemm import (
                 m_grouped_w4a8_gemm_nt_contiguous_hipc,
@@ -167,8 +262,27 @@ def reserve_for_model(model):
                 m_grouped_w4a8_gemm_nt_contiguous_hipc, m_grouped_w4a8_gemm_nt_masked_hipc,
             )):
                 raise RuntimeError("Unified Prefill requires configurable DeepGEMM HIPC kernels")
-            _arenas[device.index] = _NormalArena(device)
-            logger.info("DSV41 Unified Prefill reserved Normal Graph arena before KV planning")
+            num_local_experts = dispatcher._normal_dispatcher.num_local_experts
+            fixed_dispatch = mode == "compute" and hasattr(Buffer, "dispatch_scatter")
+            arena = _NormalArena(
+                device, num_local_experts, compute_only=mode == "compute",
+                fixed_dispatch=fixed_dispatch,
+            )
+            arena.tail = None
+            arena.multi_tail = None
+            if fixed_dispatch and _supports_fixed_tail_dispatch(Buffer):
+                arena.tail = _NormalArena(
+                    device, num_local_experts, fixed_dispatch=True, rows=TAIL_ROWS,
+                )
+                arena.multi_tail = _NormalArena(
+                    device, num_local_experts, fixed_dispatch=True, rows=MULTI_TAIL_ROWS,
+                )
+            _arenas[device.index] = arena
+            logger.info(
+                "DSV41 Unified Prefill reserved %s Graph arena before KV planning (local experts=%d)",
+                "fixed Normal and compute" if fixed_dispatch else mode,
+                num_local_experts,
+            )
         return
 
 
@@ -231,16 +345,52 @@ def reusable_contiguous_workspace(x, scales, rows, gate_width, down_width):
 def reusable_masked_gate_workspace(layer, x):
     if (
         x.ndim != 3
-        or x.shape[0] != E
+        or x.shape[0] not in (48, 56)
         or getattr(layer, "_dsv41_tail_graph", False)
-        or tuple(layer.w13_weight_scale.shape) != (E, 2 * I, 1)
-        or tuple(layer.w2_weight_scale.shape) != (E, H, 1)
+        or tuple(layer.w13_weight_scale.shape) != (x.shape[0], 2 * I, 1)
+        or tuple(layer.w2_weight_scale.shape) != (x.shape[0], H, 1)
     ):
         yield None
         return
     rows = x.shape[0] * x.shape[1]
     with _borrow_workspace(x, rows, H, torch.int8) as workspace:
         yield None if workspace is None else workspace.gate[:rows].view(*x.shape[:2], 2 * I)
+
+
+def replay_contiguous_gemms(layer, m_indices, run, down):
+    arena = getattr(layer, "_dsv41_compute_graph", None)
+    if arena is None:
+        return False
+    rows = m_indices.numel()
+    entry = getattr(layer, "_dsv41_compute_graph_entry", None)
+    if entry is False or rows > (arena.gemm_rows if entry is None else entry[0]):
+        return False
+    if entry is None:
+        graph_rows = min(arena.gemm_rows, triton.cdiv(rows, FULL_ROWS) * FULL_ROWS + FULL_ROWS)
+    else:
+        graph_rows, graph = entry
+    arena.mi[:rows].copy_(m_indices)
+    arena.mi[rows:graph_rows].fill_(-1)
+    if entry is None:
+        valid = m_indices >= 0
+        reference = run(rows, m_indices)[valid]
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(
+                graph_rows, arena.mi[:graph_rows],
+                quant_buffers=(arena.gemm_quant[:graph_rows], arena.gemm_scales[:graph_rows]),
+            )
+        graph.replay()
+        if not torch.equal(reference, down[valid]):
+            layer._dsv41_compute_graph_entry = False
+            logger.warning("DSV41 W4A8 compute Graph output differs from eager for layer=%d", layer.layer_id)
+            return False
+        layer._dsv41_compute_graph_entry = graph_rows, graph
+        logger.info("DSV41 W4A8 compute Graph captured layer=%d M=%d", layer.layer_id, graph_rows)
+    else:
+        graph.replay()
+    return True
 
 
 @contextmanager
@@ -269,7 +419,7 @@ def reusable_cp_workspace(x, cp_size):
         yield None if workspace is None else workspace.down[:capacity].view(rows, width)
 
 
-def _warmup_capture(run, pool, result=None):
+def _warmup_capture(run, pool, result=None, *, eager_reference=None):
     run()
     reference = run().clone()
     torch.cuda.synchronize()
@@ -282,11 +432,30 @@ def _warmup_capture(run, pool, result=None):
             result.copy_(value)
         del value
     graph.replay()
-    matches = torch.tensor(int(torch.equal(result, reference)), dtype=torch.int32, device="cpu")
-    dist.all_reduce(matches, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
-    if not matches.item():
+    equal = torch.equal(result, reference)
+    if eager_reference is not None:
+        live_rows = eager_reference.shape[0]
+        live_result = result[:live_rows]
+        matches_eager = torch.equal(live_result, eager_reference)
+        if not (equal and matches_eager):
+            logger.warning(
+                "DSV41 MoE Graph M=%d replay_vs_fixed=%s fixed_vs_eager=%s "
+                "replay_vs_eager_different_elements=%d",
+                live_rows, equal, torch.equal(reference[:live_rows], eager_reference),
+                torch.count_nonzero(live_result != eager_reference).item(),
+            )
+        equal = equal and matches_eager
+    if not _all_ranks_match(equal):
+        if eager_reference is not None:
+            return False, eager_reference
         raise RuntimeError("DSV41 Unified Prefill Graph does not match eager output")
     return graph, result
+
+
+def _all_ranks_match(equal):
+    matches = torch.tensor(int(equal), dtype=torch.int32, device="cpu")
+    dist.all_reduce(matches, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
+    return bool(matches.item())
 
 
 def _static_batch(forward_batch, count):
@@ -313,23 +482,47 @@ def _normal_context(module, normal, arena):
     finally:
         normal._dsv41_fixed_graph = module.experts._dsv41_fixed_graph = None
         arena.recv_ids = arena.recv_weights = None
+        arena.recv = arena.counts = None
         module._dsv41_graph_active = arena.active = False
 
 
 def _normal_forward(module, x, batch, count, dispatcher, arena):
     expert = module.experts
     normal = dispatcher._normal_dispatcher
+    num_local_experts = arena.num_local_experts
     if (
         dispatcher._get_impl() is not normal
+        or normal.num_local_experts != num_local_experts
         or not getattr(expert, "_hcu_slimquant_w4a8_contiguous_hipc", False)
         or expert.moe_runner_config.swiglu_limit != 10.0
         or expert.w4a8_padded_intermediate_size != I
-        or tuple(expert.w13_weight_scale.shape) != (E, 2 * I, 1)
-        or tuple(expert.w2_weight_scale.shape) != (E, H, 1)
+        or tuple(expert.w13_weight_scale.shape) != (num_local_experts, 2 * I, 1)
+        or tuple(expert.w2_weight_scale.shape) != (num_local_experts, H, 1)
         or not normal.quant_config.get("hcu_w4a8_int8_dispatch", False)
     ):
         return None
-    graph = getattr(module, "_dsv41_normal_graph", None)
+    rows = x.shape[0]
+    if rows != arena.rows and (rows > arena.rows or count is None):
+        return None
+    graphs = getattr(module, "_dsv41_normal_graphs", None)
+    if graphs is None:
+        graphs = module._dsv41_normal_graphs = {}
+    entry = graphs.get(arena.rows)
+    graph = entry[0] if entry is not None else None
+    if graph is False:
+        return None
+    count_dtype = None if count is None else count.dtype
+    if entry is not None and entry[1] != count_dtype:
+        raise RuntimeError("DSV41 Normal Graph live-count contract changed")
+    checked_shapes = set() if entry is None else entry[2]
+    shape = (rows, batch.batch_size > 1)
+    eager_reference = None
+    if arena.fixed_dispatch and shape not in checked_shapes:
+        module._dsv41_graph_active = True
+        try:
+            eager_reference = module.forward_deepep(x, batch).clone()
+        finally:
+            module._dsv41_graph_active = False
     stream = torch.cuda.current_stream(x.device)
     if arena.stream is not None and arena.stream != stream.cuda_stream:
         stream.wait_event(arena.event)
@@ -342,27 +535,48 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
         if getattr(buffer, "_hcu_fixed_dispatch_pending", False) and graph is None:
             buffer._hcu_fixed_dispatch_event.synchronize()
             buffer._hcu_fixed_dispatch_pending = False
-        arena.fixed.copy_(x)
+        if rows == arena.rows:
+            arena.fixed.copy_(x)
+        else:
+            arena.fixed[:rows].copy_(x)
+            arena.fixed[rows:].zero_()
         if graph is None:
             if arena.pool is None:
                 arena.pool = torch.cuda.graph_pool_handle()
             static_batch = _static_batch(batch, arena.count if count is not None else None)
-            graph, _ = _warmup_capture(
+            graph, result = _warmup_capture(
                 lambda: module.forward_deepep(arena.fixed, static_batch),
                 arena.pool, arena.result,
+                eager_reference=eager_reference,
             )
-            module._dsv41_normal_graph = graph
-            module._dsv41_normal_count_dtype = None if count is None else count.dtype
-            logger.info("DSV41 Normal Graph captured layer=%d M=%d", module.layer_id, FULL_ROWS)
+            if graph is False:
+                logger.warning("DSV41 Normal Graph fell back after eager comparison layer=%d", module.layer_id)
+            else:
+                logger.info("DSV41 Normal Graph captured layer=%d M=%d", module.layer_id, x.shape[0])
         else:
-            if module._dsv41_normal_count_dtype != (None if count is None else count.dtype):
-                raise RuntimeError("DSV41 Normal Graph live-count contract changed")
             graph.replay()
+            result = arena.result
+            if eager_reference is not None:
+                if _all_ranks_match(torch.equal(result[:rows], eager_reference)):
+                    logger.info(
+                        "DSV41 Normal Graph replay matches eager layer=%d M=%d bs=%d",
+                        module.layer_id, rows, batch.batch_size,
+                    )
+                else:
+                    graph, result = False, eager_reference
+                    logger.warning(
+                        "DSV41 Normal Graph replay differs from eager layer=%d M=%d bs=%d",
+                        module.layer_id, rows, batch.batch_size,
+                    )
+        if eager_reference is not None and graph is not False:
+            checked_shapes.add(shape)
+        if entry is None or graph is not entry[0]:
+            graphs[arena.rows] = graph, count_dtype, checked_shapes
         arena.event.record(stream)
         arena.stream = stream.cuda_stream
         buffer._hcu_fixed_dispatch_event = arena.event
         buffer._hcu_fixed_dispatch_pending = True
-    return arena.result
+    return result if rows == arena.rows else result[:rows]
 
 
 @contextmanager
@@ -381,14 +595,15 @@ def _tail_context(module, dispatcher):
         module._dsv41_graph_active = module.experts._dsv41_tail_graph = False
 
 
-def _tail_forward(module, x, batch, count, dispatcher):
+def _tail_forward(module, x, batch, count, dispatcher, *, compare_normal=False):
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     tail = getattr(get_attn_backend().forward_metadata, "late_layer_tail", None)
     meta = getattr(tail, "cp_metadata", None)
-    ll = dispatcher._low_latency_dispatcher
+    ll = getattr(dispatcher, "_low_latency_dispatcher", None)
     if (
-        meta is None
+        ll is None
+        or meta is None
         or max(meta.per_rank_actual_token) != TAIL_ROWS
         or ll.num_max_dispatch_tokens_per_rank != TAIL_ROWS
         or not getattr(module.experts, "_hcu_slimquant_w4a8_hipc", False)
@@ -399,12 +614,19 @@ def _tail_forward(module, x, batch, count, dispatcher):
     entry = getattr(module, "_dsv41_tail_entry", None)
     if entry is False:
         return None
+    eager_reference = None
     if entry is None:
         mem = torch.tensor(torch.cuda.mem_get_info(x.device)[0], dtype=torch.int64, device="cpu")
         dist.all_reduce(mem, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
         if mem.item() < 256 << 20:
             module._dsv41_tail_entry = False
             return None
+        if compare_normal:
+            module._dsv41_graph_active = True
+            try:
+                eager_reference = module.forward_deepep(x, batch).clone()
+            finally:
+                module._dsv41_graph_active = False
     if x.device not in _tail_pools:
         _tail_pools[x.device] = (torch.empty_like(x), torch.cuda.graph_pool_handle())
     fixed, pool = _tail_pools[x.device]
@@ -415,7 +637,12 @@ def _tail_forward(module, x, batch, count, dispatcher):
             static_batch = _static_batch(batch, static_count)
             graph, result = _warmup_capture(
                 lambda: module.forward_deepep(fixed, static_batch), pool,
+                eager_reference=eager_reference,
             )
+            if graph is False:
+                module._dsv41_tail_entry = False
+                logger.warning("DSV41 Low Latency Graph fell back after eager comparison layer=%d", module.layer_id)
+                return None
             entry = module._dsv41_tail_entry = (graph, result, static_count)
             logger.info("DSV41 Low Latency Graph captured layer=%d M=%d", module.layer_id, TAIL_ROWS)
         else:
@@ -434,12 +661,13 @@ def maybe_forward(module, x, batch):
     if (
         getattr(module, "_dsv41_graph_active", False)
         or batch is None
-        or batch.batch_size != 1
         or not batch.forward_mode.is_context_parallel_extend()
-        or tuple(batch.extend_seq_lens_cpu) != (WORLD * FULL_ROWS,)
+        or not batch.extend_seq_lens_cpu
+        or len(batch.extend_seq_lens_cpu) != batch.batch_size
+        or sum(batch.extend_seq_lens_cpu) != WORLD * FULL_ROWS
         or getattr(batch, "hcu_moe_valid_token_mask", None) is not None
         or module.is_hash
-        or module.gate.e_score_correction_bias_vl is not None
+        or batch_uses_vl_routing(module.gate, batch)
         or getattr(module, "_shared_expert_input_quant_args", None) is not None
         or not x.is_cuda
         or x.dtype != torch.bfloat16
@@ -461,6 +689,36 @@ def maybe_forward(module, x, batch):
     inner = _dispatcher(module.experts)
     arena = _arenas.get(x.device.index)
     if inner is None or arena is None:
+        return None
+    multi_request = batch.batch_size > 1
+    if arena.compute_only:
+        rows = x.shape[0]
+        multi_tail = multi_request and 21 <= module.layer_id < 40 and 0 < rows <= MULTI_TAIL_ROWS
+        if x.shape[1:] != (H,) or (rows not in (FULL_ROWS, TAIL_ROWS) and not multi_tail):
+            return None
+        head = 0 <= module.layer_id < (40 if multi_request else 21) and rows == FULL_ROWS
+        tail = 21 <= module.layer_id < 40 and rows == TAIL_ROWS
+        if arena.fixed_dispatch and (head or tail or multi_tail):
+            count = batch.moe_num_token_non_padded()
+            if count is not None and (count.device != x.device or count.numel() != 1):
+                raise RuntimeError("DSV41 Prefill Graph requires a device scalar live count")
+            if tail and not multi_request:
+                result = _tail_forward(module, x, batch, count, inner, compare_normal=True)
+                if result is not None:
+                    return result
+            normal_arena = arena if head else arena.tail if tail else arena.multi_tail
+            if normal_arena is not None:
+                result = _normal_forward(module, x, batch, count, inner, normal_arena)
+                if result is not None:
+                    return result
+        module._dsv41_graph_active = True
+        module.experts._dsv41_compute_graph = arena
+        try:
+            return module.forward_deepep(x, batch)
+        finally:
+            module.experts._dsv41_compute_graph = None
+            module._dsv41_graph_active = False
+    if multi_request:
         return None
     normal = 0 <= module.layer_id < 21 and x.shape == (FULL_ROWS, H)
     tail = 21 <= module.layer_id < 40 and x.shape == (TAIL_ROWS, H)

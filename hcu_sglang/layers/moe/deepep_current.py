@@ -107,12 +107,14 @@ use_groupgemm = get_bool_env_var("SGLANG_GROUPGEMM", default="true")
 
 logger = logging.getLogger(__name__)
 
-_dsv41_prefill_construction = ContextVar("dsv41_prefill_construction", default=False)
+_dsv41_prefill_construction = ContextVar("dsv41_prefill_construction", default=None)
 
 
 @contextmanager
 def dsv41_prefill_dispatchers():
-    token = _dsv41_prefill_construction.set(True)
+    from hcu_sglang.layers.moe.dsv41_prefill_graph import _prefill_graph_mode
+
+    token = _dsv41_prefill_construction.set(_prefill_graph_mode(torch.cuda.current_device()))
     try:
         yield
     finally:
@@ -1692,14 +1694,21 @@ class DeepEPDispatcher(BaseDispatcher):
     ):
         super().__init__()
 
+        graph_mode = _dsv41_prefill_construction.get()
         self._dsv41_prefill_graphs = (
             _is_hcu
-            and _dsv41_prefill_construction.get()
+            and graph_mode is not None
             and deepep_mode.is_normal()
-            and (hidden_size, num_experts, num_local_experts, router_topk)
-            == (5120, 384, 48, 6)
+            and (hidden_size, router_topk) == (5120, 6)
+            and (
+                (num_experts, num_local_experts) == (384, 48)
+                or (graph_mode == "compute" and (num_experts, num_local_experts) == (448, 56))
+            )
         )
-        if self._dsv41_prefill_graphs:
+        if self._dsv41_prefill_graphs and (
+            graph_mode == "full"
+            or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get() == 16
+        ):
             deepep_mode = DeepEPMode.AUTO
         self.deepep_mode = deepep_mode
         self._dsv41_tail_active = False

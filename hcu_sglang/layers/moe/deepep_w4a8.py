@@ -283,6 +283,49 @@ def _pad_intermediate(quantized, width):
     return torch.nn.functional.pad(q, (0, width - q.shape[-1])), scales
 
 
+def _quantize_contiguous_gateup(layer, gateup, quant_buffers=None):
+    from lightop.activation import fuse_silu_mul_quant
+
+    widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
+    if widths is not None:
+        gateup = gateup[:, : widths[0]].contiguous()
+    config = layer.moe_runner_config
+    if config.activation == "situ":
+        from lightop import fuse_situ_mul_quant_contiguous
+
+        quantized = fuse_situ_mul_quant_contiguous(
+            gateup, config.gemm1_alpha, config.gemm1_clamp_limit,
+        )
+    elif quant_buffers is not None:
+        q, scales = quant_buffers
+        _fuse_silu_mul_clamp_quant(gateup, config.swiglu_limit, output=q, scales=scales)
+        quantized = q, scales
+    elif config.swiglu_limit is None:
+        quantized = fuse_silu_mul_quant(gateup)
+    else:
+        quantized = _fuse_silu_mul_clamp_quant(gateup, config.swiglu_limit)
+    return _pad_intermediate(
+        quantized, getattr(layer, "w4a8_padded_intermediate_size", quantized[0].shape[-1])
+    )
+
+
+def _contiguous_expert_gemms(layer, grouped_x, grouped_scales, gateup, down, m_indices, quant_buffers=None):
+    from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
+
+    m_grouped_w4a8_gemm_nt_contiguous_hipc(
+        (grouped_x, grouped_scales),
+        (layer.w13_weight, layer.w13_weight_scale),
+        gateup,
+        m_indices,
+    )
+    quantized = _quantize_contiguous_gateup(layer, gateup, quant_buffers)
+    m_grouped_w4a8_gemm_nt_contiguous_hipc(
+        quantized, (layer.w2_weight, layer.w2_weight_scale), down, m_indices
+    )
+    widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
+    return down if widths is None else down[:, : widths[1]].contiguous()
+
+
 def run_contiguous_moe_core(layer, dispatch):
     context = getattr(layer, "_dsv41_fixed_graph", None)
     if context is not None:
@@ -290,8 +333,10 @@ def run_contiguous_moe_core(layer, dispatch):
             context.experts(layer), dispatch.topk_ids, dispatch.topk_weights
         )
     from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
-    from lightop.activation import fuse_silu_mul_quant
-    from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_contiguous_workspace
+    from hcu_sglang.layers.moe.dsv41_prefill_graph import (
+        replay_contiguous_gemms,
+        reusable_contiguous_workspace,
+    )
     from hcu_sglang.layers.moe.deepep_fp8 import (
         _ep_gather_with_optional_lightop,
         _ep_scatter_with_optional_lightop,
@@ -332,41 +377,42 @@ def run_contiguous_moe_core(layer, dispatch):
         )
         if workspace is None:
             gateup = x.new_empty((total_rows, gate_width), dtype=torch.bfloat16)
-        m_grouped_w4a8_gemm_nt_contiguous_hipc(
-            (grouped_x, grouped_scales),
-            (layer.w13_weight, layer.w13_weight_scale),
-            gateup,
-            m_indices,
-        )
-        del grouped_x, grouped_scales
+        arena = getattr(layer, "_dsv41_compute_graph", None)
+        replayed = False
+        if (
+            workspace is not None
+            and arena is not None
+            and layer.moe_runner_config.activation == "silu"
+            and layer.moe_runner_config.swiglu_limit == 10.0
+            and layer.w4a8_padded_intermediate_size == 2304
+            and getattr(layer, "_hcu_w4a8_hipc_output_sizes", (4608, 5120)) == (4608, 5120)
+        ):
+            def run(rows, indices, quant_buffers=None):
+                return _contiguous_expert_gemms(
+                    layer, arena.a[:rows], arena.scale[:rows], arena.gate[:rows],
+                    arena.down[:rows], indices, quant_buffers,
+                )
 
-        widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
-        if widths is not None:
-            gateup = gateup[:, : widths[0]].contiguous()
-
-        config = layer.moe_runner_config
-        if config.activation == "situ":
-            from lightop import fuse_situ_mul_quant_contiguous
-
-            quantized = fuse_situ_mul_quant_contiguous(
-                gateup, config.gemm1_alpha, config.gemm1_clamp_limit,
+            replayed = replay_contiguous_gemms(layer, m_indices, run, down)
+        if not replayed:
+            m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                (grouped_x, grouped_scales),
+                (layer.w13_weight, layer.w13_weight_scale),
+                gateup,
+                m_indices,
             )
-        elif config.swiglu_limit is None:
-            quantized = fuse_silu_mul_quant(gateup)
-        else:
-            quantized = _fuse_silu_mul_clamp_quant(gateup, config.swiglu_limit)
-        del gateup
-        quantized = _pad_intermediate(
-            quantized, getattr(layer, "w4a8_padded_intermediate_size", quantized[0].shape[-1])
-        )
-
-        if workspace is None:
-            down = x.new_empty((total_rows, layer.w2_weight_scale.size(1)), dtype=torch.bfloat16)
-        m_grouped_w4a8_gemm_nt_contiguous_hipc(
-            quantized, (layer.w2_weight, layer.w2_weight_scale), down, m_indices
-        )
-        if widths is not None:
-            down = down[:, : widths[1]].contiguous()
+            del grouped_x, grouped_scales
+            quantized = _quantize_contiguous_gateup(layer, gateup)
+            del gateup
+            if workspace is None:
+                down = x.new_empty((total_rows, layer.w2_weight_scale.size(1)), dtype=torch.bfloat16)
+            m_grouped_w4a8_gemm_nt_contiguous_hipc(
+                quantized, (layer.w2_weight, layer.w2_weight_scale), down, m_indices
+            )
+            del quantized
+            widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
+            if widths is not None:
+                down = down[:, : widths[1]].contiguous()
         result = x.new_empty(x.shape, dtype=torch.bfloat16)
         _ep_gather_with_optional_lightop(down, topk_ids, topk_weights, output_index, result)
     return DeepEPNormalCombineInput(result, topk_ids, topk_weights)

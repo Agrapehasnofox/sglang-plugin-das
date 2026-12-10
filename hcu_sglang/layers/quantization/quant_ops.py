@@ -60,12 +60,9 @@ def _w8a8_smooth_asm_supported(device: torch.device) -> bool:
 
 
 @functools.lru_cache(maxsize=8)
-def _is_gfx936_80cu(device: torch.device) -> bool:
+def _dsv41_prefill_arch(device: torch.device) -> tuple[str, int]:
     props = torch.cuda.get_device_properties(device)
-    return (
-        props.gcnArchName.split(":", 1)[0] == "gfx936"
-        and props.multi_processor_count == 80
-    )
+    return props.gcnArchName.split(":", 1)[0], props.multi_processor_count
 
 
 def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_config):
@@ -91,8 +88,9 @@ def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_confi
 
     m, k = a.shape
     n = b.shape[1]
+    channelwise_shape = (m, k, n) == (4096, 1280, 32768)
     if (
-        (m, k, n) != (4096, 1280, 32768)
+        not channelwise_shape
         and (m, k, n) not in getattr(gemmopt, "_W8A8_SMOOTH_GFX936_CACHED_ALGOS", ())
     ):
         return None
@@ -102,12 +100,16 @@ def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_confi
         or scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32
         or scale_a.device != a.device or scale_b.device != a.device
         or not scale_a.is_contiguous() or not scale_b.is_contiguous()
-        or not _is_gfx936_80cu(a.device)
     ):
         return None
 
+    arch = _dsv41_prefill_arch(a.device)
+    if arch != ("gfx936", 80) and not (
+        arch == ("gfx938", 64) and channelwise_shape and best_config is None
+    ):
+        return None
     with torch.cuda.device(a.device):
-        if (m, k, n) == (4096, 1280, 32768):
+        if channelwise_shape:
             channelwise = getattr(lightop_quant, "hipblaslt_w8a8_channelwise_gemm", None)
             if channelwise is not None:
                 ok, output = channelwise(
@@ -115,6 +117,8 @@ def _dsv41_prefill_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias, best_confi
                 )
                 if ok:
                     return output.view(m, n)
+            if arch == ("gfx938", 64):
+                return None
         if m <= 16:
             warps, nperblock, kperwarp, splitk, use_n_warps, tuned = (
                 gemmopt.w8a8_smooth_quant_config(m, n, k)

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+import os
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 import torch
 
@@ -20,6 +22,7 @@ from hcu_sglang.layers.moe import dsv41_prefill_graph as G
 class UnifiedPrefillGraphTests(unittest.TestCase):
     def test_installed_loader_reaches_registered_arena_reservation(self):
         from hcu_sglang.models.deepseek.deepseek_v4.hooks import causal_lm
+        from hcu_sglang.models.deepseek.deepseek_v4.methods import causal_lm as methods
         from sglang.srt.model_executor.model_runner_components.load_model_utils import (
             maybe_precompile_model_kernels_after_loading,
         )
@@ -30,9 +33,9 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
         events = []
         with (
             patch.object(causal_lm, "is_hcu", return_value=True),
-            patch.object(causal_lm, "get_bool_env_var", return_value=True),
+            patch.dict(os.environ, {"SGLANG_HCU_DSV41_UNIFIED_PREFILL": "1"}),
             patch.object(G, "reserve_for_model", side_effect=lambda value: events.append(("arena", id(value)))),
-            patch.object(DeepseekV4ForCausalLM, "precompile_kernels_after_loading",
+            patch.object(methods, "precompile_kernels_after_loading",
                          lambda value: events.append(("base", id(value)))),
         ):
             HookRegistry.reset()
@@ -48,14 +51,16 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
         inner = NS(_dsv41_prefill_graphs=True)
         module = NS(
             experts=NS(dispatcher=NS(_inners=[inner])),
-            gate=NS(e_score_correction_bias_vl=None),
+            gate=NS(e_score_correction_bias_vl=object()),
             is_hash=False,
         )
         cp = NS(ranks=list(range(8)))
         parallel = NS(attn_cp_size=8, moe_ep_size=8, tp_group=cp,
                       attn_cp_group=cp, moe_ep_group=cp)
         batch = NS(batch_size=1, extend_seq_lens_cpu=[32768],
-                   forward_mode=NS(is_context_parallel_extend=lambda: True),
+                   forward_mode=NS(is_context_parallel_extend=lambda: True,
+                                   is_extend_without_speculative=lambda: True),
+                   contains_image_inputs=lambda: False,
                    moe_num_token_non_padded=lambda: None)
         x = NS(is_cuda=True, dtype=torch.bfloat16, device=NS(index=0),
                is_contiguous=lambda: True)
@@ -68,9 +73,10 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
                                              return_value=recorder_type()))
             stack.enter_context(patch.object(G, "is_capturing", return_value=False))
             stack.enter_context(patch.object(torch.cuda, "is_current_stream_capturing", return_value=False))
-            stack.enter_context(patch.dict(G._arenas, {0: NS()}))
-            stack.enter_context(patch.object(G, "_normal_forward", return_value="normal"))
-            stack.enter_context(patch.object(G, "_tail_forward", return_value="ll"))
+            arena = NS(compute_only=False, fixed_dispatch=False)
+            stack.enter_context(patch.dict(G._arenas, {0: arena}))
+            normal_forward = stack.enter_context(patch.object(G, "_normal_forward", return_value="normal"))
+            tail_forward = stack.enter_context(patch.object(G, "_tail_forward", return_value="ll"))
             for layer in range(40):
                 module.layer_id = layer
                 x.shape = (4096 if layer < 21 else 16, 5120)
@@ -82,6 +88,47 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             batch.batch_size = 2
             self.assertIsNone(G.maybe_forward(module, x, batch))
             batch.batch_size = 1
+            batch.contains_image_inputs = lambda: True
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            batch.contains_image_inputs = lambda: False
+            arena.compute_only = True
+            module.forward_deepep = Mock(return_value="compute")
+            self.assertEqual(G.maybe_forward(module, x, batch), "compute")
+            module.forward_deepep.assert_called_once_with(x, batch)
+            self.assertIsNone(module.experts._dsv41_compute_graph)
+            self.assertFalse(module._dsv41_graph_active)
+            arena.fixed_dispatch = True
+            arena.tail = None
+            normal_forward.reset_mock()
+            tail_forward.return_value = None
+            self.assertEqual(G.maybe_forward(module, x, batch), "compute")
+            normal_forward.assert_not_called()
+            arena.tail = object()
+            self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+            normal_forward.assert_called_once_with(module, x, batch, None, inner, arena.tail)
+            arena.multi_tail = NS(rows=128)
+            batch.batch_size = 6
+            batch.extend_seq_lens_cpu = [6656] * 4 + [4096, 2048]
+            count = NS(device=x.device, numel=lambda: 1)
+            batch.moe_num_token_non_padded = lambda: count
+            module.layer_id = 0
+            x.shape = (4096, 5120)
+            self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+            normal_forward.assert_called_with(module, x, batch, count, inner, arena)
+            module.layer_id = 21
+            x.shape = (96, 5120)
+            self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+            normal_forward.assert_called_with(module, x, batch, count, inner, arena.multi_tail)
+            x.shape = (129, 5120)
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            x.shape = (96, 5120)
+            batch.extend_seq_lens_cpu[-1] -= 1
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            batch.batch_size = 1
+            batch.extend_seq_lens_cpu = [32768]
+            batch.moe_num_token_non_padded = lambda: None
+            x.shape = (16, 5120)
+            arena.compute_only = False
             module._dsv41_graph_active = True
             self.assertIsNone(G.maybe_forward(module, x, NS()))
             module._dsv41_graph_active = False
@@ -114,6 +161,8 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             patch.object(D, "should_use_aiter_runner", return_value=False),
             patch.object(D, "_DeepEPDispatcherImplNormal"),
             patch.object(D, "_DeepEPDispatcherImplLowLatency"),
+            patch.object(G, "_prefill_graph_mode", return_value="full"),
+            patch.object(torch.cuda, "current_device", return_value=0),
         ):
             kwargs = dict(
                 group=NS(), router_topk=6, num_experts=384,
@@ -122,16 +171,65 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             with D.dsv41_prefill_dispatchers():
                 graph = D.DeepEPDispatcher(**kwargs)
                 wrong_width = D.DeepEPDispatcher(**{**kwargs, "hidden_size": 2048})
+            with patch.object(G, "_prefill_graph_mode", return_value="compute"):
+                with D.dsv41_prefill_dispatchers():
+                    static64 = D.DeepEPDispatcher(
+                        **{**kwargs, "num_experts": 448, "num_local_experts": 56}
+                    )
+                    wrong_layout = D.DeepEPDispatcher(**{**kwargs, "num_experts": 448})
+            with patch.object(G, "_prefill_graph_mode", return_value=None):
+                with D.dsv41_prefill_dispatchers():
+                    unsupported = D.DeepEPDispatcher(**kwargs)
             plain = D.DeepEPDispatcher(**kwargs)
         self.assertIs(graph.deepep_mode, D.DeepEPMode.AUTO)
         self.assertTrue(hasattr(graph, "_low_latency_dispatcher"))
+        self.assertIs(static64.deepep_mode, D.DeepEPMode.NORMAL)
+        self.assertTrue(static64._dsv41_prefill_graphs)
+        self.assertFalse(hasattr(static64, "_low_latency_dispatcher"))
+        self.assertIs(wrong_layout.deepep_mode, D.DeepEPMode.NORMAL)
+        self.assertFalse(wrong_layout._dsv41_prefill_graphs)
         self.assertIs(wrong_width.deepep_mode, D.DeepEPMode.NORMAL)
+        self.assertIs(unsupported.deepep_mode, D.DeepEPMode.NORMAL)
         self.assertIs(plain.deepep_mode, D.DeepEPMode.NORMAL)
         self.assertFalse(hasattr(plain, "_low_latency_dispatcher"))
 
+    def test_graph_device_support(self):
+        for device, archtag, cus, expected in (
+            (0, "gfx936:sramecc+", 80, "full"),
+            (1, "gfx938", 64, "compute"),
+            (2, "gfx938", 72, None),
+        ):
+            props = NS(gcnArchName=archtag, multi_processor_count=cus)
+            with patch.object(torch.cuda, "get_device_properties", return_value=props):
+                self.assertEqual(G._prefill_graph_mode(device), expected)
+                G._prefill_graph_mode.cache_clear()
+
+    def test_compute_graph_preserves_eager_buffer_layout(self):
+        with patch.object(torch.cuda, "Event"):
+            arena = G._NormalArena("meta", 56, compute_only=True)
+        self.assertEqual(arena.gemm_rows, 43008)
+        self.assertEqual(arena.gemm_quant.shape, (43008, 2304))
+        self.assertEqual(arena.gemm_scales.shape, (43008, 1))
+
+    def test_compute_graph_replay_updates_indices_and_preserves_overflow_fallback(self):
+        arena = NS(mi=torch.full((8,), 9, dtype=torch.int32), gemm_rows=8)
+        graph = Mock()
+        layer = NS(_dsv41_compute_graph=arena, _dsv41_compute_graph_entry=(6, graph))
+        run = Mock()
+        self.assertTrue(G.replay_contiguous_gemms(layer, torch.tensor([55, 0, 8]), run, None))
+        self.assertEqual(arena.mi.tolist(), [55, 0, 8, -1, -1, -1, 9, 9])
+        self.assertFalse(G.replay_contiguous_gemms(layer, torch.zeros(7), run, None))
+        graph.replay.assert_called_once_with()
+        run.assert_not_called()
+
     def test_fixed_dispatch_rejects_host_counts(self):
-        arena = object.__new__(G._NormalArena)
-        arena.a, arena.oi, arena.scale, arena.mi = (object() for _ in range(4))
+        with (
+            patch.object(torch.cuda, "Event"),
+            patch.object(G._NormalArena, "_compact"),
+        ):
+            arena = G._NormalArena("meta", 48)
+        self.assertEqual(arena.cap, 199680)
+        self.assertEqual(arena.a.shape, (arena.cap, 5120))
         buffer = Mock()
         buffer.get_dispatch_layout.return_value = (None, None, None, None, None)
         buffer.dispatch_scatter.return_value = (1, 2, 3, [], 4, 5)
@@ -141,6 +239,7 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
         ids = torch.empty((4096, 6), dtype=torch.int64, device="meta")
         with patch.object(D.DeepEPConfig, "get_instance", return_value=NS(normal_dispatch_config=None)):
             self.assertEqual(arena.dispatch(normal, x, ids, None, None), (1, 2, 3, [], 5))
+            self.assertEqual(buffer.get_dispatch_layout.call_args.args[1], 384)
             self.assertEqual(normal.handle, 4)
             args = buffer.dispatch_scatter.call_args.kwargs
             self.assertEqual((args["expert_alignment"], args["num_worst_tokens"]), (64, 32768))
@@ -148,6 +247,158 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "host expert counts"):
                 arena.dispatch(normal, x, ids, None, None)
 
+    def test_fixed_normal_dispatch_preserves_eager_alignment_and_combine(self):
+        with (
+            patch.object(torch.cuda, "Event"),
+            patch.object(G._NormalArena, "_compact"),
+        ):
+            arena = G._NormalArena("meta", 56, compute_only=True, fixed_dispatch=True)
+        self.assertEqual(arena.cap, 210944)
+        buffer = Mock()
+        arena.oi = torch.zeros((2, 6), dtype=torch.int32)
+        reset_event, layout_event = object(), object()
+
+        def capture_after_reset():
+            self.assertTrue(torch.all(arena.oi == -1))
+            return reset_event
+
+        buffer.capture.side_effect = capture_after_reset
+        buffer.get_dispatch_layout.return_value = (None, None, None, None, layout_event)
+        buffer.dispatch_scatter.return_value = (1, 2, 3, [], 4, 5)
+        buffer.combine.return_value = (6, None, 7)
+        normal = NS(_get_buffer=lambda: buffer, async_finish=True)
+        x = (
+            torch.empty((4096, 5120), dtype=torch.int8, device="meta"),
+            torch.empty((4096, 1), dtype=torch.float32, device="meta"),
+        )
+        ids = torch.empty((4096, 6), dtype=torch.int64, device="meta")
+        config = NS(normal_dispatch_config=None, normal_combine_config=None)
+        with patch.object(D.DeepEPConfig, "get_instance", return_value=config):
+            arena.dispatch(normal, x, ids, None, object())
+            buffer.capture.assert_called_once_with()
+            self.assertIs(buffer.get_dispatch_layout.call_args.kwargs["previous_event"], reset_event)
+            self.assertEqual(buffer.get_dispatch_layout.call_args.args[1], 448)
+            args = buffer.dispatch_scatter.call_args.kwargs
+            self.assertIs(args["previous_event"], layout_event)
+            self.assertEqual((args["expert_alignment"], args["num_worst_tokens"]), (256, 32768))
+            self.assertEqual(arena.combine(normal, arena.gathered, None), (6, 7))
+        buffer.combine_gather.assert_not_called()
+
+    def test_fixed_tail_dispatch_requires_capture_safe_provider(self):
+        from hcu_sglang.layers.moe import deepep_fp8
+
+        class LegacyBuffer:
+            def dispatch(self, x, *, num_worst_tokens=0):
+                pass
+
+        class FixedBuffer:
+            def dispatch(self, x, *, num_worst_tokens=0, num_recv_tokens_per_expert_as_cuda=False):
+                pass
+
+        for flags, exports, buffer_type, supported in (
+            ((False, False), ("ep_scatter", "ep_build_m_indices"), FixedBuffer, False),
+            ((True, True), (), FixedBuffer, False),
+            ((True, False), ("ep_scatter",), LegacyBuffer, False),
+            ((True, False), ("ep_scatter",), FixedBuffer, True),
+            ((False, True), ("ep_build_m_indices",), FixedBuffer, True),
+        ):
+            with (
+                self.subTest(flags=flags, exports=exports, buffer_type=buffer_type),
+                patch.object(deepep_fp8, "_use_lightop_ep_scatter", flags[0]),
+                patch.object(deepep_fp8, "_use_lightop_ep_moe_align", flags[1]),
+                patch.object(deepep_fp8, "lightop_op", NS(**{name: Mock() for name in exports})),
+            ):
+                self.assertEqual(G._supports_fixed_tail_dispatch(buffer_type), supported)
+
+    def test_fixed_tail_dispatch_uses_device_counts(self):
+        with patch.object(torch.cuda, "Event"), patch.object(G._NormalArena, "_compact"):
+            arena = G._NormalArena("meta", 56, fixed_dispatch=True, rows=16)
+        buffer = Mock()
+        normal = NS(_get_buffer=lambda: buffer, async_finish=True)
+        counts = torch.empty((56,), dtype=torch.int32, device="meta")
+        ids = torch.empty((16, 6), device="meta", dtype=torch.int64)
+        x = (torch.empty((16, G.H), device="meta", dtype=torch.int8),
+             torch.empty((16, 1), device="meta"))
+        buffer.get_dispatch_layout.return_value = (None, None, None, None, None)
+        buffer.dispatch.return_value = (x, ids, None, counts, object(), None)
+        with patch.object(D.DeepEPConfig, "get_instance", return_value=NS(normal_dispatch_config=None)):
+            arena.dispatch(normal, x, ids, None, None)
+            args = buffer.dispatch.call_args.kwargs
+            self.assertEqual(args["num_worst_tokens"], 128)
+            self.assertTrue(args["num_recv_tokens_per_expert_as_cuda"])
+            self.assertIs(arena.counts, counts)
+            buffer.dispatch_scatter.assert_not_called()
+            counts_long = counts.to(torch.int64)
+            buffer.dispatch.return_value = (x, ids, None, counts_long, object(), None)
+            arena.dispatch(normal, x, ids, None, None)
+            self.assertIs(arena.counts, counts_long)
+            buffer.dispatch.return_value = (x, ids, None, [256] * 56, object(), None)
+            with self.assertRaisesRegex(RuntimeError, "device-side"):
+                arena.dispatch(normal, x, ids, None, None)
+
+    def test_fixed_normal_capture_checks_original_eager(self):
+        result = torch.empty(1)
+        eager = torch.tensor([1.0])
+        with (
+            patch.object(torch.cuda, "synchronize"),
+            patch.object(torch.cuda, "CUDAGraph", return_value=Mock()),
+            patch.object(torch.cuda, "graph", return_value=nullcontext()),
+            patch.object(G, "get_parallel", return_value=NS(tp_group=NS(cpu_group=None))),
+            patch.object(G.dist, "all_reduce"),
+        ):
+            graph, output = G._warmup_capture(
+                lambda: torch.tensor([2.0]), None, result, eager_reference=eager
+            )
+            padded_graph, padded_output = G._warmup_capture(
+                lambda: torch.tensor([1.0, 0.0]),
+                None,
+                torch.empty(2),
+                eager_reference=eager,
+            )
+        self.assertIs(graph, False)
+        self.assertIs(output, eager)
+        self.assertIsNot(padded_graph, False)
+        torch.testing.assert_close(padded_output[:1], eager)
+
+    def test_contiguous_eager_releases_intermediates_before_down_allocation(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_w4a8
+
+        x = torch.ones((2, 8), dtype=torch.int8)
+        scales = torch.ones((2, 1))
+        layer = NS(w13_weight=None, w13_weight_scale=torch.empty(1, 6),
+                   w2_weight=None, w2_weight_scale=torch.empty(1, 8),
+                   moe_runner_config=NS(swiglu_limit=None, activation="silu"))
+        intermediates = []
+        new_empty = torch.Tensor.new_empty
+
+        def allocate(source, shape, **kwargs):
+            if source is x and shape == (256, 8) and kwargs.get("dtype") == torch.bfloat16:
+                self.assertEqual(len(intermediates), 3)
+                self.assertTrue(all(ref() is None for ref in intermediates))
+            return new_empty(source, shape, **kwargs)
+
+        def gemm(inputs, weights, output, indices):
+            if output.shape[1] == 6:
+                intermediates.extend(weakref.ref(t) for t in (*inputs, output))
+            output.fill_(2)
+
+        def quantize(gateup):
+            return torch.ones((256, 3), dtype=torch.int8), torch.ones((256, 1))
+
+        def gather(down, ids, weights, indices, output):
+            output.copy_(down[:len(x)])
+
+        with (
+            patch.object(torch.Tensor, "new_empty", new=allocate),
+            patch.object(deepep_fp8, "get_offloader", return_value=NS(forbid_copy_engine_usage=True)),
+            patch.object(deepep_fp8, "copy_list_to_gpu_no_ce"),
+            patch.object(deepep_fp8, "_ep_scatter_with_optional_lightop", new=lambda *a, **kw: (None, None)),
+            patch.object(deepep_fp8, "_ep_gather_with_optional_lightop", new=gather),
+            patch("deepgemm.m_grouped_w4a8_gemm_nt_contiguous_hipc", new=gemm),
+            patch("lightop.activation.fuse_silu_mul_quant", new=quantize),
+        ):
+            output = deepep_w4a8.run_contiguous_moe_core(layer, (x, scales, None, None, [256]))
+        torch.testing.assert_close(output.hidden_states, torch.full_like(x, 2, dtype=torch.bfloat16))
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires a device for workspace views and stream events")
 class PrefillWorkspaceTests(unittest.TestCase):
@@ -172,7 +423,7 @@ class PrefillWorkspaceTests(unittest.TestCase):
         scales = torch.ones((2, 1), device=self.device)
         layer = NS(w13_weight=None, w13_weight_scale=torch.empty(1, 2 * G.I),
                    w2_weight=None, w2_weight_scale=torch.empty(1, G.H),
-                   moe_runner_config=NS(swiglu_limit=None))
+                   moe_runner_config=NS(swiglu_limit=None, activation="silu"))
         dispatch = (x, scales, None, None, [256])
 
         def scatter(x, scale, ids, counts, grouped, grouped_scale, rows, **kwargs):
@@ -206,11 +457,12 @@ class PrefillWorkspaceTests(unittest.TestCase):
     def test_masked_core_keeps_combine_input_independent(self):
         from hcu_sglang.layers.moe import deepep_w4a8
 
-        x = torch.ones((G.E, 2, G.H), dtype=torch.int8, device=self.device)
+        num_local_experts = 56
+        x = torch.ones((num_local_experts, 2, G.H), dtype=torch.int8, device=self.device)
         scales = torch.ones((*x.shape[:-1], 1), device=self.device)
-        layer = NS(w13_weight=None, w13_weight_scale=torch.empty((G.E, 2 * G.I, 1)),
-                   w2_weight=None, w2_weight_scale=torch.empty((G.E, G.H, 1)),
-                   moe_runner_config=NS(swiglu_limit=None))
+        layer = NS(w13_weight=None, w13_weight_scale=torch.empty((num_local_experts, 2 * G.I, 1)),
+                   w2_weight=None, w2_weight_scale=torch.empty((num_local_experts, G.H, 1)),
+                   moe_runner_config=NS(swiglu_limit=None, activation="silu"), dispatcher=NS())
         calls = []
 
         def gemm(inputs, weights, output, mask, expected):
@@ -220,8 +472,12 @@ class PrefillWorkspaceTests(unittest.TestCase):
         with (
             patch("deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc", side_effect=gemm),
             patch("lightop.activation.fuse_silu_mul_quant_ep", return_value=(x, scales)),
+            patch.object(D, "record_combine_input_ready_event") as record_ready,
         ):
-            output = deepep_w4a8.run_masked_moe_core(layer, (x, scales, None, None, None, 2)).hidden_states
+            counts = torch.full((num_local_experts,), 2, device=self.device, dtype=torch.int32)
+            dispatch = (x, scales, None, None, counts, 2)
+            output = deepep_w4a8.run_masked_moe_core(layer, dispatch).hidden_states
+            record_ready.assert_called_once_with(layer.dispatcher, dispatch)
         self.assertEqual(calls, [(self.arena.down.data_ptr(), True), (output.data_ptr(), False)])
         self.assertNotEqual(output.data_ptr(), self.arena.down.data_ptr())
         self.arena.down.zero_()

@@ -214,6 +214,14 @@ def _fused_silu_mul_quant_masked(
     )
 
 
+def _has_lightop_ep_scatter():
+    return _use_lightop_ep_scatter and callable(getattr(lightop_op, "ep_scatter", None))
+
+
+def _has_lightop_ep_moe_align():
+    return _use_lightop_ep_moe_align and callable(getattr(lightop_op, "ep_build_m_indices", None))
+
+
 def _can_use_lightop_ep_scatter(
     recv_x: torch.Tensor,
     recv_x_scale: Optional[torch.Tensor],
@@ -227,7 +235,7 @@ def _can_use_lightop_ep_scatter(
     # lightop's ep_scatter is a byte scatter: int8 and FP8 activations share
     # the same copy path as long as scales are per-token fp32.
     return (
-        _use_lightop_ep_scatter
+        _has_lightop_ep_scatter()
         and recv_x.element_size() == 1
         and output_tensor.element_size() == 1
         and recv_x_scale is not None
@@ -250,8 +258,7 @@ def _can_use_lightop_ep_moe_align(
     counts_are_aligned: bool,
 ) -> bool:
     return (
-        _use_lightop_ep_moe_align
-        and hasattr(lightop_op, "ep_build_m_indices")
+        _has_lightop_ep_moe_align()
         and counts_are_aligned
         and total_elements is not None
         and total_elements > 0

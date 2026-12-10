@@ -34,7 +34,8 @@ def isolated_runtime():
                      record_combine_input_ready_event=Mock())
     module(MOE, deepep_current=current)
     module(MOE + ".dsv41_prefill_graph", reusable_masked_gate_workspace=lambda *args: nullcontext(None),
-           reusable_contiguous_workspace=lambda *args: nullcontext(None))
+           reusable_contiguous_workspace=lambda *args: nullcontext(None),
+           replay_contiguous_gemms=Mock(side_effect=AssertionError("eager path must not replay a Graph")))
     module(MOE + ".deepep_fp8", _ep_gather_with_optional_lightop=Mock(),
            _ep_scatter_with_optional_lightop=Mock(return_value=(Mock(), Mock())),
            copy_list_to_gpu_no_ce=lambda x: torch.tensor(x),
@@ -58,7 +59,8 @@ class KimiK3ActivationRouting(unittest.TestCase):
                     weights = torch.empty(2, 8, 4, dtype=torch.int8)
                     scales = torch.ones(2, 8, 1)
                     layer = SimpleNamespace(moe_runner_config=cfg, w13_weight=weights, w2_weight=weights,
-                                            w13_weight_scale=scales, w2_weight_scale=scales, dispatcher=Mock())
+                                            w13_weight_scale=scales, w2_weight_scale=scales,
+                                            dispatcher=Mock(_inners=(), overlap_args=None))
                     dispatcher = Mock(quant_config={})
                     with patch.object(hipc, "_hcu_deepep_dispatcher", return_value=dispatcher):
                         hipc.configure_hipc(layer, masked=masked, contiguous=not masked)
