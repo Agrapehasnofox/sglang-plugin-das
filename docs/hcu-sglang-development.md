@@ -7820,3 +7820,48 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 - **KDA 与 DSPARK**。Kimi-K3 传入 beta logits。普通 prefill 中，满足 FlashKDA 条件时传原始 logits，回退到 chunk KDA 时传 sigmoid 后的 beta。Triton verify 按 token 维推进四维门控张量。HCU MLA 从投机解码运行时配置读取草稿 token 数。
 
 服务验证使用 Kimi-K3-Channel-W4A8-INT4-W8A8-INT8、DSPARK、四节点共 16 张 HCU，以及 adapter `060260a` 和以 plugin `e0847c1` 为基线的工作树。关闭 thinking 后，开放式和限定两句话的中文公司介绍均返回完整正文，结束原因为 `stop`。四维门控和展平门控的 8-token verify 对照中，最大绝对误差由 0.15283203125 降为 0。变基后的整模型复测、HumanEval、GSM8K、MATH-500 及与 0.5.18 的精度对齐仍待验证。
+## 2026-12-03：Flash SlimQuant INT4 独立增量
+
+本候选基于 [FP8 公共基础 PR #138](https://github.com/HYGON-AI/sglang-plugin-das/pull/138) 的 `3d402a64ae16d865f1971e147cbd128747a9f69e`，从 shared 的 `db9e1c3` 提取 INT4 量化、KPool 与 NextN 接线。先以该公共基础分支为评审目标；待基础合入官方 `release/sglang_v0.5.22` 后再更新候选并调整目标。未重复引入 FP8 多模态、MHC、KDA、tokenizer 并发、Transformers 或导览工具修改；也未包含独立 MegaMoE 和 W4A8 eager prefill 优化。
+
+运行时增量包括 SlimQuant 混合量化 metadata、权重转换及在线更新拒绝、Encode/NextN 转换前筛选、DeepEP HIPC 和 NextN W8A8 权重准备、gfx936 压缩 KPool INT8 读写与层归属，以及逻辑页、物理索引页和容量的一致计算。INT4 权重量化仍可使用 FP8 KV 缓存；共享 `deepep_fp8.py` 入口中的新增逻辑只负责识别 SlimQuant HIPC 方法，不改变 FP8 GEMM 路径。
+
+新版 #138 的 FP8 RAGGED prefill 与 INT4 稀疏路由在同一 backend 中整合，保留既有 FP8 门控、metadata 和索引对齐；INT4 稀疏 guard 放行仅限匹配的 prefill/FlashMLA 路径，其余委托有效原实现。KPool writer/indexer 按实际池格式分派，普通池与分层池使用同一格式判定。
+
+本轮 Python 3.12.15 的 18 项 CPU 回归通过：6 项权重筛选、5 项页策略、7 项路由和池格式选择，覆盖原有 FP8 路由及非 INT4 回退。实际源码中的 INT4 prefill guard 在 decode 和其他后端上仍会委托原 guard。L0（801 份 Python 文件、8 项 Skill）、差异空白和导览快照检查通过。FP8 metadata、top-k 与 prefill 选择、索引 padding 的四个实际方法相对 #138 保持 AST 一致。未修改工具，未重跑先前未通过的 Windows 全量测试套件。
+
+本机缺少 Torch 等配套依赖，连接 bw47 的 SSH 被远端关闭，本轮未重跑需要真实 Torch/SGLang 的 SlimQuant metadata/review 与 FP8 Prefill 完整 CPU 用例。新分支 GPU、Graph、服务、精度和性能均待复验，历史 shared 启动结果不作为本候选验收。浏览器导览渲染、交互与窄屏布局也未验收；CLI 检查不能替代该项。
+
+
+## 2026-12-10 GLM-5.3 Flash INT4 增量同步官方 FP8 基线
+
+以已合入 #138、#237 的官方 `release/sglang_v0.5.22`（`d2f1eda`）为新基线，仅迁移原 INT4 独立提交 `4c8c1d0`。范围为 SlimQuant 混合量化 metadata 与权重转换、Encode/NextN 权重筛选、DeepEP HIPC 与 NextN W8A8 准备、gfx936 KPool INT8 读写和页容量策略。FP8 多模态、MHC、KDA 与 Transformers 文档常量兼容修复已由 #138 提供，本增量不重复提交；#237 的 LightOp、PD/CP/LayerSplit 和 TopK 等改动保留在基线，本增量不额外引入后续性能优化。
+
+同步时保留官方 NUMA、DSPARK VP、draft prefill plan 与 GLM53 prefill CP 注册，增加 SlimQuant 注册完成标记；Hook 契约清单保留官方新增目标并补充 INT4 目标。导览快照沿用当前官方基线，候选文档的临时导览单独重建和检查。
+
+本轮 Windows / Python 3.12.15 执行 GLM5Next 回归 78 项，其中 20 项通过、58 项因缺少真实 Transformers/torchvision 依赖跳过；通过项含 18 项 INT4 权重筛选、页策略、KPool 路由及非 INT4 回退回归，以及两项 Transformers 文档常量兼容用例。L0 结构门禁通过（1,039 份 Python 文件、8 项 Skill）。本地没有 Torch 与 HCU 运行环境，依赖真实 Torch/SGLang 的 SlimQuant metadata/review 和 FP8 prefill 用例、新基线 GPU/Graph/EPD/精度/性能未复验，历史测试不作为本次验收。
+
+全库 unittest 在候选分支运行 440 项，有 5 项失败、45 项错误和 109 项跳过，新增 18 项 INT4 回归全部通过。官方基线对照跳过了先前长时间停滞的 `GenerationValidationTests.test_cli_preserves_raw_response_and_reports_its_hash` 工具用例，该用例在候选分支通过；其余失败与错误标识另行对照记录。新基线新增的 Mooncake `_has_external_kv_failure` 用例错误在原样官方源码中也能复现。本环境全库测试未通过。临时导览重建及快照检查通过，浏览器渲染、交互和窄屏布局未验收。
+
+### PR #242：同步 #241、#240 后解决 KPool 对齐冲突
+
+将 INT4 候选变基至官方 `f1f5c06`，保留 #241 的 KPool 64/128 对齐选择、FP8 prefill 门控、draft extend 对齐和 sorted-topk 限制，以及 #240 的 Kimi 改动。冲突位于 `current_dsa/backend.py` 的稀疏 FlashMLA 索引补齐段；删除 INT4 已被上游覆盖的补齐参数和调用参数，复用当前官方统一实现，保留 INT4 prefill 路由和缓存格式选择。`_forward_flashmla_sparse` 方法与此官方基线 AST 一致。重新运行 GLM5Next 回归 78 项，20 项通过、58 项因缺少真实依赖跳过；本次未重跑全库及 GPU/Graph/EPD 验证，前述全库数字仅对应上一轮基线。
+
+### PR #242：修复 SlimQuant CPU 脚本依赖并补充独立执行证据
+
+维护者指出 `slimquant_metadata_cpu.py` 抽取 `around_get_all_weights` 时遗漏同一全局命名空间中的 `_select_glm5next_weights`。`slimquant_review_cpu.py` 开头通过 `runpy` 执行 metadata 脚本，因此也在此前置步骤失败。本次在抽取 converter 前，将真实 helper 抽入同一 namespace，不使用空实现替代权重筛选；源码读取显式采用 UTF-8。
+
+Windows / Python 3.12.15 / CPU Torch `2.6.0+cpu`，配合已有 SGLang 0.5.22 源码快照独立执行两脚本。旧版先复现 `_select_glm5next_weights` 的 `NameError`（退出码 1）；修复后 metadata 和 review 均退出 0。metadata 覆盖混合量化 metadata、名称 mapper、原生 INT8 构造、ignore 规则、MTP/HIPC 选择与加载转换；review 覆盖旧权重修复后输出从 4 变为 1、权重/scale 两种顺序、专家保留、缺失配对拒绝、实际源码 Hook 接线与在线更新修改前拒绝。这里使用真实 CPU Torch 运算，并从 SGLang 源码抽取方法、装配受控 stub；没有运行整套 SGLang 服务或 GPU 算子。
+
+新增 `tests/test_slimquant_cpu_entrypoints.py`，使两个脚本的独立执行进入 unittest discovery；缺少 Torch 或 `SGLANG_SOURCE_ROOT` 时明确跳过。先前全库 440/422 统计未包含这两个 runtime 脚本；两项 Transformers 文档常量兼容用例是另外两项测试，不替代 SlimQuant 验证。复现命令如下，源码路径由执行环境指定：
+
+```bash
+export SGLANG_SOURCE_ROOT=/path/to/sglang-0.5.22
+python tests/runtime/slimquant_metadata_cpu.py
+python tests/runtime/slimquant_review_cpu.py
+python -m unittest discover -s tests -p test_slimquant_cpu_entrypoints.py -v
+```
+
+本次未重新运行全库测试或 GPU/Graph/EPD/精度/性能验收，前述历史全库数字保持原有基线边界。
+
+新增两个入口用例在上述真实 CPU Torch 环境均通过；无 Torch 的解释器中两项均明确跳过。GLM5Next 回归 78 项仍为 20 项通过、58 项跳过，L0 通过（1,042 份 Python 文件、8 项 Skill），差异空白检查通过。
