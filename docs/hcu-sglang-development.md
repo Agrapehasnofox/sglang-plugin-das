@@ -67,6 +67,8 @@
 - [2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22](#2026-12-09-glm-53-flash-fp8-同步-releasesglang_v0522)
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步](#2026-12-10-glm-53-w4a8-21-笔全链路优化与-pdcp-修复同步)
+- [2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复](#2026-12-10-glm-53-flash-fp8-线性变基同步与-prefill-超时日志修复)
+- [2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复](#2026-12-10-glm-53-flash-fp8-0518-对齐与评审缺陷修复)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -7786,3 +7788,28 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 - **Prefill CP 瘦身与分段规划**：新增 [Prefill CP 瘦身](../hcu_sglang/glm53_prefill_cp.py)与 [草稿尾行规划](../hcu_sglang/draft_prefill_plan.py)并在 [插件入口](../hcu_sglang/__init__.py)注册；联动 [CP 运行时](../hcu_sglang/cp_runtime.py)、[Prefill 输出](../hcu_sglang/prefill_output.py)、[准入拆分](../hcu_sglang/prefill_admission.py)及 [NextN 模型方法](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)启用 `SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE`、`SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD`、`SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS` 与 `SGLANG_PREFILL_MIN_SPLIT_TOKENS` / `SGLANG_PREFILL_TAIL_ABSORB_SLACK`。
 
 当前完成本机 Python 3.12 环境下的 `ci/l0_gate.py`、`ruff`、`py_compile`、`git diff --check`、共识契约测试、HCU 模拟 Hook 注册与 `GenerationBatchResult` dataclass 字段检验，以及对应 CPU 单元测试。HCU `0.5.22` 容器内的超节点 1P8/1D16 与 3P1D 端到端实机推理、CUDA Graph 重放及数据集精度门禁待上机验证。
+## 2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复
+
+基于 `release/sglang_v0.5.22`（`61e6930`，承接 `#138`），对照 `0.5.18` 参考源码与 `#138` 评审意见完成以下收敛对齐与边界修复（零 `hcu_ops`、零新增运行时注释/`noqa`、不破坏官方非 HCU 宿主行为）：
+
+1. **KDA TileLang Verify 与 Defer Commit 补全**
+   - [kda_backend.py](../hcu_sglang/layers/attention/linear/kda_backend.py)：在 `_KdaMethods` 上补齐 `init_cuda_graph_state` 与 `_precompile_tilelang_verify` 并注册到 `KDAAttnBackend`，使用 `hcu_sglang` 自有 `kda_tilelang_verify.precompile`。
+   - [kda_deferred.py](../hcu_sglang/layers/attention/linear/kda_deferred.py) 与 [mamba_pool.py](../hcu_sglang/mem_cache/mamba_pool.py)：`around_forward_raw` 刷新覆盖 `MIXED` 等非 `TARGET_VERIFY`/非 `IDLE` 前向；`initialize_pool` 与 `around_init` 校验 `use_hcu_kda_replayssm`、`SGLANG_KDA_USE_TILELANG_VERIFY`、`topk == 1` 与 `2 <= draft_tokens <= 8`。
+   - [kda_hcu.py](../hcu_sglang/layers/attention/linear/kda_hcu.py)：独立开启 `SGLANG_KDA_USE_TILELANG_VERIFY=1`（未启用 Defer Commit）时同样优先走 `tilelang_target_verify_or_none(..., replayssm_pending=None)` 并在返回 `None` 时回退 Triton。
+   - [server_args_hooks.py](../hcu_sglang/server_args_hooks.py)：启动解析校验 `SGLANG_KDA_REPLAYSSM_DEFER_COMMIT=1` 所需启动开关与参数约束。
+2. **DSA KPool / Draft Extend / Disagg 缺陷修复**
+   - [current_dsa/backend.py](../hcu_sglang/layers/attention/current_dsa/backend.py)：补记 `_hcu_kpool_fp8`，在 `null`/IFB `MIXED` 走 `flashmla_sparse` 时覆盖 64/128 列对齐填充与 `topk_length=None` 语义，禁止 `dsa_index_kpool > 1` 误开 `skip_reused_topk_sort`，并在 `init_forward_metadata` 的 eager `DRAFT_EXTEND_V2` 路径同步 64 对齐 `dsa_cache_seqlens_int32`。
+   - [current_dsa/__init__.py](../hcu_sglang/layers/attention/current_dsa/__init__.py)：补充 `vp_size(args) == 1` 门控，防止提前初始化阶段漏判 VP 大小。
+   - [current_dsa/indexer.py](../hcu_sglang/layers/attention/current_dsa/indexer.py)：补充 `_lightop_ragged_mqa_key` 处理 `LIGHTOP_MQA_LOGITS_BETA=1` 下的 `(T, 1, D)` key squeeze。
+   - [disaggregation_glm5.py](../hcu_sglang/disaggregation_glm5.py)：补充 `dst_index` 与 `state_dim_per_tensor` / `dst_state_dim_per_tensor` 越界及 `None` 检查。
+3. **多模态 `glm5next` P1 修复与策略清理**
+   - [glm5_next_policy.py](../hcu_sglang/glm5_next_policy.py)：移除 `is_glm5_next_hcu` 内重复局部导入 `is_hcu`。
+   - [image_processing_glm5next.py](../hcu_sglang/multimodal/glm5next/image_processing_glm5next.py)：Fast 处理器补 `patch_expand_factor = None`；慢速 `_preprocess`/`preprocess`/`get_number_of_image_patches` 补齐 `patch_expand_factor` 透传、逐图尺寸读取、`images_kwargs=None` 防护与局部 `min_image_tokens`/`max_image_tokens` 使用。
+   - [video_processing_glm5next.py](../hcu_sglang/multimodal/glm5next/video_processing_glm5next.py)：修复 `sample_frames` 的 `fps<=0`/`total_frames<=0`/`target_fps`/`max_frames`/`temporal_patch_size`/空列表边界，修复时间补帧重复次数公式为 `temporal_patch_size - (patches.shape[1] % temporal_patch_size)`。
+   - [processing_glm5next.py](../hcu_sglang/multimodal/glm5next/processing_glm5next.py)：补全 `Glm5nextImagesKwargs` 字段，防护 `video_metadata` / `timestamps` / `text=None` 与 `_get_num_multimodal_tokens` 共享默认字典就地修改及 `merge_size` 未初始化问题。
+4. **明确暂缓项（不硬写进插件）**
+   - `SGLANG_HCU_SPEC_ASYNC_SCHEDULING`（依赖 fork 内部 `FutureMap.resolve_seq_lens_cpu` 与 `Scheduler.run_batch` 帧中插桩，当前 `0.5.22` 保持 `needs_cpu_seq_lens=False`）；
+   - `SGLANG_USE_HICACHE_OPTIMIZATION_KERNEL`（依赖 `adapter-das` `sgl_kernel.kvcacheio` 导出 `*_mla_lf_lf_*_hcu`）；
+   - `SGLANG_DSA_KPOOL_LIGHTOP_TOPK` 独立 Hook 与 `SGLANG_ENCODER_GLM_VIDEO_DECODE_WORKERS` / `SGLANG_VLM_MAX_*_PER_VIT`（待对应官方 `0.5.22` 容器内宿主演进对齐后再核对签名启用）。
+
+本次本地离线验证完成 `ci/l0_gate.py`、`git diff --check`、`py_compile` 与定向离线单测（含 `test_generated_source_comments.py`、`test_glm53_flash_fp8_kpool_prefill.py`、`test_glm5next_processor_compat.py` 等）；真实 HCU GPU 端到端推理与多模态视频处理待在 `0.5.22` 容器实机复验。

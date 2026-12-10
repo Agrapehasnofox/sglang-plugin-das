@@ -20,6 +20,7 @@ def after_init_draft_attention_backend(result, worker):
         is_glm5_flash_channel_fp8,
     )
     from hcu_sglang.layers.attention.current_dsa.backend import DeepseekSparseAttnBackend
+    from hcu_sglang.speculative_vp.config import vp_size
 
     backend = worker.draft_extend_attn_backend
     if not isinstance(backend, DeepseekSparseAttnBackend):
@@ -33,6 +34,7 @@ def after_init_draft_attention_backend(result, worker):
         and args.speculative_algorithm == "EAGLE"
         and worker.topk == 1
         and getattr(worker, "draft_lm_head_vp", None) is None
+        and vp_size(args) == 1
         and not get_spec().speculative_use_rejection_sampling
     ):
         target = worker.target_worker.model_runner

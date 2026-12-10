@@ -12,6 +12,14 @@ if not is_cpu():
         fused_sigmoid_gating_delta_rule_update,
     )
     from hcu_sglang.layers.attention.linear.kda_kernels.kda import chunk_kda
+    try:
+        from hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify import (
+            tilelang_target_verify_or_none,
+        )
+    except ImportError:
+        tilelang_target_verify_or_none = None
+else:
+    tilelang_target_verify_or_none = None
 
 
 class HcuKDAKernel(LinearAttnKernelBase):
@@ -105,12 +113,7 @@ class HcuKDAKernel(LinearAttnKernelBase):
         beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
-        pending = kwargs.get("replayssm_pending")
-        if pending is not None:
-            from hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify import (
-                tilelang_target_verify_or_none,
-            )
-
+        if tilelang_target_verify_or_none is not None:
             out = tilelang_target_verify_or_none(
                 A_log=A_log,
                 dt_bias=dt_bias,
@@ -126,11 +129,17 @@ class HcuKDAKernel(LinearAttnKernelBase):
                 beta_scale=beta_scale,
                 cache_steps=cache_steps,
                 retrieve_parent_token=retrieve_parent_token,
-                **kwargs,
+                cache_replayssm_inputs=kwargs.get("cache_replayssm_inputs", False),
+                replayssm_rawv=kwargs.get("replayssm_rawv"),
+                replayssm_rawk=kwargs.get("replayssm_rawk"),
+                replayssm_g=kwargs.get("replayssm_g"),
+                replayssm_beta=kwargs.get("replayssm_beta"),
+                replayssm_pending=kwargs.get("replayssm_pending"),
             )
-            if out is None:
-                raise RuntimeError("Deferred KDA ReplaySSM requires a TileLang Verify launch")
-            return out
+            if out is not None:
+                return out
+        if kwargs.get("replayssm_pending") is not None:
+            raise RuntimeError("Deferred KDA ReplaySSM requires a TileLang Verify launch")
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
             dt_bias=dt_bias,

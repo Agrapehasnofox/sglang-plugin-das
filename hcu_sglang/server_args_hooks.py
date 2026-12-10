@@ -375,6 +375,26 @@ def _hcu_post_process(view):
         return changes
     from hcu_sglang.speculative_vp.config import validate as validate_draft_vp
     validate_draft_vp(view)
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_KDA_REPLAYSSM_DEFER_COMMIT.get():
+        aiter_verify = getattr(envs, "SGLANG_KDA_USE_AITER_VERIFY", None)
+        if (
+            not view.enable_linear_replayssm_spec
+            or not envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+            or (aiter_verify is not None and aiter_verify.get())
+            or not view.disable_radix_cache
+            or view.mamba_radix_cache_strategy != "no_buffer"
+            or view.speculative_eagle_topk not in (None, 1)
+            or view.speculative_num_draft_tokens is None
+            or not (2 <= view.speculative_num_draft_tokens <= 8)
+        ):
+            raise ValueError(
+                "Deferred KDA ReplaySSM requires --enable-linear-replayssm-spec, "
+                "SGLANG_KDA_USE_TILELANG_VERIFY=1, --disable-radix-cache, "
+                "--mamba-radix-cache-strategy no_buffer, topk == 1 and "
+                "2 <= speculative_num_draft_tokens <= 8."
+            )
     if cp_cache_layer_split_enabled():
         from hcu_sglang.mem_cache.cp_cache_layer_split.validation import validate_cp_cache_layer_split
         validate_cp_cache_layer_split(view, model_config_of(view).hf_config)

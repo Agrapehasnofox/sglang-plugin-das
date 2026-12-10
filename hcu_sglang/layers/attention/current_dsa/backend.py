@@ -562,6 +562,7 @@ class DeepseekSparseAttnBackend(
 
             self._hcu_kpool_decode_gather = lightop_op.decode_gather_and_up_convert_with_indices
             logger.info("HCU FlashMLA decode uses LightOp gather for 528-byte FP8 KV rows")
+        self._hcu_kpool_fp8 = hcu_kpool_fp8
         self._hcu_kpool_sparse_prefill = (
             hcu_kpool_fp8 and self._hcu_kpool_decode_gather is None
         )
@@ -1456,6 +1457,8 @@ class DeepseekSparseAttnBackend(
         dsa_cache_seqlens_int32 = pad_dsa_cache_seqlens(
             forward_batch, dsa_cache_seqlens_int32
         )
+        if forward_mode.is_draft_extend_v2() and self._should_align_draft_extend_flashmla():
+            dsa_cache_seqlens_int32 = (dsa_cache_seqlens_int32 + 63) // 64 * 64
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens_int32)
         dsa_cu_seqlens_q = self.get_device_int32_arange(len(dsa_cu_seqlens_k))
 
@@ -2425,8 +2428,8 @@ class DeepseekSparseAttnBackend(
             else "prefill"
         )
         kpool_sparse_prefill = (
-            self._hcu_kpool_sparse_prefill
-            and forward_mode == ForwardMode.EXTEND
+            (self._hcu_kpool_sparse_prefill or getattr(self, "_hcu_kpool_fp8", False))
+            and forward_mode.is_extend_without_speculative()
             and dsa_impl == "flashmla_sparse"
         )
         if kpool_sparse_prefill and self.hisparse_coordinator is not None:
@@ -2755,6 +2758,7 @@ class DeepseekSparseAttnBackend(
             skip_reused_topk_sort = (
                 _is_hcu
                 and not kpool_sparse_prefill
+                and self.dsa_index_kpool <= 1
                 and envs.SGLANG_DSA_HCU_REUSE_SORTED_TOPK.get()
                 and getattr(layer, "reuse_topk_indices", False)
                 and not topk_was_padded
@@ -3260,8 +3264,21 @@ class DeepseekSparseAttnBackend(
             sink_input[:num_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
-        if self._hcu_kpool_decode_gather is not None:
-            page_table_1 = self._pad_hcu_kpool_indices(page_table_1)
+        if _is_hcu and self.dsa_index_kpool > 1:
+            kpool_alignment = 64 if num_heads in (64, 128) else 128
+            if page_table_1.shape[-1] == getattr(self, "_hcu_kpool_index_width", -1):
+                page_table_1 = self._pad_hcu_kpool_indices(
+                    page_table_1, alignment=kpool_alignment
+                )
+            else:
+                topk_width = page_table_1.shape[-1]
+                padded_topk_width = (
+                    (topk_width + kpool_alignment - 1) // kpool_alignment
+                ) * kpool_alignment
+                if padded_topk_width != topk_width:
+                    page_table_1 = torch.nn.functional.pad(
+                        page_table_1, (0, padded_topk_width - topk_width), value=-1
+                    )
             topk_length = None
         indices_input = page_table_1.unsqueeze(1)
 

@@ -422,6 +422,84 @@ class _KdaMethods:
                     self.mamba_chunk_size,
                 )
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super(KDAAttnBackend, self).init_cuda_graph_state(max_bs, max_num_tokens)
+        if max_num_tokens % max_bs != 0:
+            raise AssertionError(
+                f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
+            )
+        self._precompile_tilelang_verify(max_bs, max_num_tokens // max_bs)
+
+    def _precompile_tilelang_verify(self, max_bs: int, draft_token_num: int) -> None:
+        try:
+            import logging
+            from hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify import (
+                precompile,
+            )
+
+            mamba_pool = self.req_to_token_pool.mamba_pool
+            if not getattr(mamba_pool, "use_hcu_kda_replayssm", False):
+                return
+            spec_cache = mamba_pool.mamba_cache
+            ring = getattr(spec_cache, "replayssm_g", None)
+            if ring is None or not envs.SGLANG_KDA_USE_TILELANG_VERIFY.get():
+                return
+            if not (2 <= draft_token_num <= 8):
+                return
+            num_layers, pool_slots, hv, window_len, k_dim = ring.shape
+            temporal = spec_cache.temporal[0]
+            _, _, v_dim, k_check = temporal.shape
+            if k_check != k_dim:
+                return
+            bs_list = None
+            try:
+                from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+                    get_batch_sizes_to_capture,
+                )
+
+                bs_list = [
+                    bs
+                    for bs in get_batch_sizes_to_capture(
+                        self._model_runner, captured_req_width=draft_token_num
+                    )[0]
+                    if 1 <= bs <= max_bs
+                ]
+            except Exception:
+                bs_list = None
+            if not bs_list:
+                bs_list = sorted(
+                    set(
+                        [1 << i for i in range(13) if (1 << i) <= max_bs]
+                        + [max_bs]
+                    )
+                )
+            precompile(
+                n_list=bs_list,
+                S=draft_token_num,
+                HV=hv,
+                K=k_dim,
+                V=v_dim,
+                P=pool_slots,
+                PR=pool_slots,
+                W=window_len,
+                pool_dtype=str(spec_cache.temporal.dtype).removeprefix("torch."),
+                defer=getattr(mamba_pool, "replayssm_pending", None) is not None,
+                h0_stride=spec_cache.temporal[0].stride(0),
+                rv_slot=spec_cache.replayssm_rawv[0].stride(0),
+                rk_slot=spec_cache.replayssm_rawk[0].stride(0),
+                rg_slot=spec_cache.replayssm_g[0].stride(0),
+                rb_slot=spec_cache.replayssm_beta[0].stride(0),
+            )
+        except Exception as e:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "[KDA-TileLang] precompile skipped (%s: %s); the TileLang "
+                "verify path will fall back to Triton per call",
+                type(e).__name__,
+                e,
+            )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -2051,7 +2129,7 @@ def register_hooks():
     K._run_causal_conv1d_update = _run_causal_conv1d_update
     for name, decorators in [('__init__', [])]:
         setattr(K.KDAKernelDispatcher, name, _bind(vars(_DispatcherMethods)[name], K, K.KDAKernelDispatcher, name, decorators))
-    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('init_cuda_graph_state', []), ('_precompile_tilelang_verify', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))
     for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
         setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
