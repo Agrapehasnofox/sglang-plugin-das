@@ -147,8 +147,8 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     if attention is None:
         return None
     shared = verify_attention_inputs(indices)
-    if shared is not None and shared[1] is not None:
-        _, block_table, token_to_req = shared
+    if shared is not None and shared.block_table is not None:
+        block_table, token_to_req = shared.block_table, shared.row_ids
     else:
         requests = meta.row_req_pool_indices
         if requests is None:
@@ -176,7 +176,14 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
             q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req,
             k_scale=scales[key][0], v_scale=scales[key][1],
         )
-    output.masked_fill_((indices < 0).all(dim=-1)[:, None, None], float("nan"))
+    epilogue_applied = False
+    if shared is not None and shared.gate is not None:
+        from hcu_sglang.kernels.attention.qwen4_qsa_gate import try_qwen4_qsa_gate
+
+        epilogue_applied = try_qwen4_qsa_gate(output, shared.gate, indices)
+        shared.epilogue_applied = epilogue_applied
+    if not epilogue_applied:
+        output.masked_fill_((indices < 0).all(dim=-1)[:, None, None], float("nan"))
     if not getattr(backend, "_hcu_native_decode_logged", False):
         logger.info("HCU QSA native paged decode active: Q=%s, KV=%s, dtype=%s, page=%s",
                     tuple(q.shape), tuple(k.shape), k.dtype, page)

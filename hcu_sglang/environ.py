@@ -73,6 +73,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_QWEN38_TP2_AR_NORM_BACKEND": (EnvStr, "gluon"),
     "SGLANG_HCU_QWEN4_BF16_TP2_AR_HC": (EnvBool, True),
     "SGLANG_HCU_QWEN4_35B_SINGLE_STREAM": (EnvBool, True),
+    "SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION": (EnvBool, True),
     "SGLANG_QWEN4_COMPACT_PREFILL": (EnvBool, False),
     "SGLANG_QWEN4_LOCAL_ROUTING": (EnvBool, False),
     "SGLANG_QWEN4_ROUTED_INT8": (EnvBool, False),

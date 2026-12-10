@@ -112,6 +112,7 @@ Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT �
 | `SGLANG_HCU_QWEN4_35B_SINGLE_STREAM` | bool / true | 默认仅对来源和结构匹配的 Qwen4-35B-A3B 主模型及其 MTP 启用前向单流。Qwen3.8-Flash-Next 等其他模型保留原策略。设为 `0` 不注册这两个 Hook，设为 `1` 或取消设置恢复默认行为。切换后重启服务并重新捕获 Graph。 |
 | `SGLANG_HCU_QWEN4_BF16_TP2_AR_HC` | bool / true | Qwen4-35B-A3B BF16 的单机 gfx936/gfx938 TP2 Target Decode 与 Verify Graph 融合，覆盖每 rank 1–192 行。设 `0` 保留原有归约与 HC 路径。 |
 | `SGLANG_HCU_QWEN4_VERIFY_MOE_FUSION` | bool / false | 对 gfx936 上 Qwen4-35B-A3B BF16 TP2 的四 token/请求 TARGET_VERIFY 启用 Triton TopK、清零和排序融合，覆盖 BS1–64。要求使用 `SGLANG_USE_FUSED_TOPK_SOFTMAX=1` 的 Lightop TopK 和 `SGLANG_ROCM_USE_AITER_MOE=1` 的 AITER W16A16。切换后重启服务并重新捕获 Graph。 |
+| `SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION` | bool / true | gfx936 上 Qwen4-35B-A3B BF16 TP2 的融合 VERIFY attention 默认合并空行掩码与门控，覆盖每 rank 1–256 行。设 `0` 关闭，切换后重启服务并重新捕获 Graph。 |
 | `SGLANG_ENABLE_DP_GATHER_INT8` | bool / false | Qwen4 FFN 的独立 INT8 transport 入口；SUM_LEN/Gatherv、支持预量化的 quant method |
 | `SGLANG_MOE_C_NATIVE_SORT` | bool / false | E129/top-k10、HIP、支持的 block size 使用保留 drop-route 的 native sort；依赖 AITER sorting/conversion API |
 | `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936/BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |

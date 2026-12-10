@@ -11,6 +11,15 @@ _verify_attention_inputs = ContextVar("qwen4_verify_attention_inputs", default=N
 _verify_page_buffers = ContextVar("qwen4_verify_page_buffers", default=None)
 
 
+@dataclass
+class _VerifyAttentionInputs:
+    indices: object
+    block_table: object
+    row_ids: object
+    gate: object = None
+    epilogue_applied: bool = False
+
+
 @dataclass(frozen=True)
 class VerifyPlan:
     weight: object
@@ -261,8 +270,13 @@ def _main_pages(plan):
     return block_table, (table, requests, block_table)
 
 
+def _verify_gate_fusion_enabled():
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION.get()
+
+
 def _run(layer, positions, hidden_states, forward_batch, plan):
-    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
     from hcu_sglang.kernels.attention.qwen4_attention_prep import prepare_qwen4_verify
     from hcu_sglang.kernels.attention.qwen4_qkvg_qsa import project_qkvg_qsa_packed
     from hcu_sglang.kernels.attention.qwen4_qsa_selector import select_qwen4_qsa_tokens
@@ -283,13 +297,18 @@ def _run(layer, positions, hidden_states, forward_batch, plan):
         prepared.index_query, plan.compressed_k.view(-1, 16, 1, 128), plan.page_table,
         plan.row_ids, plan.positions, plan.bounds, **selector_options,
     )
-    token = _verify_attention_inputs.set((indices, block_table, plan.row_ids))
+    gate = prepared.gate if _verify_gate_fusion_enabled() else None
+    inputs = _VerifyAttentionInputs(indices, block_table, plan.row_ids, gate)
+    token = _verify_attention_inputs.set(inputs)
     try:
         output = layer.attn(prepared.query, None, None, forward_batch,
                             save_kv_cache=False, topk_indices=indices)
     finally:
         _verify_attention_inputs.reset(token)
-    output = fused_sigmoid_mul(output, prepared.gate, inplace=True)
+    if not inputs.epilogue_applied:
+        from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+        output = fused_sigmoid_mul(output, prepared.gate, inplace=True)
     output, _ = layer.o_proj(output)
     if not getattr(layer, "_hcu_qwen4_verify_logged", False):
         logger.info("Qwen4-35B fused VERIFY attention active on layer %s", layer.layer_id)
@@ -306,7 +325,7 @@ def around_self_attention(original, layer, positions, hidden_states, forward_bat
 
 def verify_attention_inputs(indices):
     inputs = _verify_attention_inputs.get()
-    return inputs if inputs is not None and indices is not None and indices is inputs[0] else None
+    return inputs if inputs is not None and indices is inputs.indices else None
 
 
 def already_masked(indices):

@@ -157,6 +157,9 @@ class Qwen4VerifyAttentionHookTests(unittest.TestCase):
             self.assertEqual(kwargs, dict(save_kv_cache=False, topk_indices=expanded))
             self.assertTrue(verify.already_masked(expanded))
             self.assertFalse(verify.already_masked(object()))
+            shared = verify.verify_attention_inputs(expanded)
+            self.assertIs(shared.gate, prepared.gate if enabled else None)
+            shared.epilogue_applied = fused
             return operations.attend(*args, **kwargs)
 
         layer = NS(attn=attend, o_proj=operations.output, layer_id=7)
@@ -172,10 +175,7 @@ class Qwen4VerifyAttentionHookTests(unittest.TestCase):
                 select_qwen4_qsa_tokens=operations.select,
             ),
         }
-        with patch.dict(sys.modules, modules):
-            result = verify._run(layer, self.positions, hidden, batch, plan)
-
-        self.assertEqual(operations.mock_calls, [
+        expected = [
             call.project(hidden, plan.weight),
             call.prepare(
                 projection, self.positions, plan.cos_sin, plan.q_norm, plan.k_norm,
@@ -190,12 +190,26 @@ class Qwen4VerifyAttentionHookTests(unittest.TestCase):
                 deterministic=True, row_sequence_lengths=plan.bounds,
             ),
             call.attend(prepared.query, None, None, batch, save_kv_cache=False, topk_indices=expanded),
-            call.gate(operations.attend.return_value, prepared.gate, inplace=True),
-            call.output(operations.gate.return_value),
-        ])
-        plan.compressed_k.view.assert_called_once_with(-1, 16, 1, 128)
-        self.assertIs(result, operations.output.return_value[0])
-        self.assertFalse(verify.already_masked(expanded))
+        ]
+        for enabled, fused in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, fused=fused):
+                operations.reset_mock()
+                plan.compressed_k.reset_mock()
+                with patch.dict(sys.modules, modules), patch.object(
+                    verify, "_verify_gate_fusion_enabled", return_value=enabled,
+                ):
+                    result = verify._run(layer, self.positions, hidden, batch, plan)
+                if fused:
+                    epilogue_calls = [call.output(operations.attend.return_value)]
+                else:
+                    epilogue_calls = [
+                        call.gate(operations.attend.return_value, prepared.gate, inplace=True),
+                        call.output(operations.gate.return_value),
+                    ]
+                self.assertEqual(operations.mock_calls, expected + epilogue_calls)
+                plan.compressed_k.view.assert_called_once_with(-1, 16, 1, 128)
+                self.assertIs(result, operations.output.return_value[0])
+                self.assertFalse(verify.already_masked(expanded))
 
 
 class Qwen4VerifyModelScopeTests(unittest.TestCase):
