@@ -63,6 +63,61 @@ class OfficialHostSchedulerDefaults(unittest.TestCase):
         self.assertIn("_external_kv_abort_rids", source)
         self.assertIn("_external_kv_cleanup_rids", source)
 
+    def test_missing_deferred_replay_gets_a_no_op_default(self):
+        had = hasattr(native.Scheduler, "_process_deferred_reqs")
+        saved = getattr(native.Scheduler, "_process_deferred_reqs", None)
+        if had:
+            del native.Scheduler._process_deferred_reqs
+        try:
+            SC.register_hooks()
+            self.assertTrue(hasattr(native.Scheduler, "_process_deferred_reqs"))
+            scheduler = S(
+                _forward_deferred_reqs=[],
+                process_input_requests=lambda reqs: self.fail("unexpected replay"),
+            )
+            self.assertIsNone(native.Scheduler._process_deferred_reqs(scheduler))
+        finally:
+            if had:
+                native.Scheduler._process_deferred_reqs = saved
+            elif hasattr(native.Scheduler, "_process_deferred_reqs"):
+                delattr(native.Scheduler, "_process_deferred_reqs")
+
+    def test_deferred_replay_drains_the_queue_once(self):
+        had = hasattr(native.Scheduler, "_process_deferred_reqs")
+        saved = getattr(native.Scheduler, "_process_deferred_reqs", None)
+        if had:
+            del native.Scheduler._process_deferred_reqs
+        try:
+            SC.register_hooks()
+            replayed = []
+            scheduler = S(
+                _forward_deferred_reqs=["req-a", "req-b"],
+                process_input_requests=replayed.append,
+            )
+            native.Scheduler._process_deferred_reqs(scheduler)
+            native.Scheduler._process_deferred_reqs(scheduler)
+            self.assertEqual(replayed, [["req-a", "req-b"]])
+            self.assertEqual(scheduler._forward_deferred_reqs, [])
+        finally:
+            if had:
+                native.Scheduler._process_deferred_reqs = saved
+            elif hasattr(native.Scheduler, "_process_deferred_reqs"):
+                delattr(native.Scheduler, "_process_deferred_reqs")
+
+    def test_host_deferred_replay_is_not_overwritten(self):
+        sentinel = object()
+        had = hasattr(native.Scheduler, "_process_deferred_reqs")
+        saved = getattr(native.Scheduler, "_process_deferred_reqs", None)
+        native.Scheduler._process_deferred_reqs = sentinel
+        try:
+            SC.register_hooks()
+            self.assertIs(native.Scheduler._process_deferred_reqs, sentinel)
+        finally:
+            if had:
+                native.Scheduler._process_deferred_reqs = saved
+            elif hasattr(native.Scheduler, "_process_deferred_reqs"):
+                delattr(native.Scheduler, "_process_deferred_reqs")
+
 
 class ReceiverMetadataFiltering(unittest.TestCase):
     """`spec_metadata` may only reach receivers that declare it.

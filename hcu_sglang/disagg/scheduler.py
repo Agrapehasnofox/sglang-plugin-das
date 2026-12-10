@@ -310,6 +310,22 @@ def register_hooks():
             _begin_scheduler_iteration_default
         )
 
+    # event_loop_normal_disagg_prefill replays the requests that the Hygon-internal
+    # forward-ingress thread deferred while a forward was running. That ingress
+    # path (`_forward_with_waiting_queue_ingress`, `_forward_deferred_reqs`) exists
+    # only in the internal fork, so official v0.5.22 dies at the first scheduler
+    # iteration with AttributeError. Nothing is deferred without the ingress
+    # thread, so the fallback is a no-op; a host build with the method keeps it.
+    def _process_deferred_reqs_default(self):
+        deferred_reqs = getattr(self, "_forward_deferred_reqs", None)
+        if not deferred_reqs:
+            return
+        self._forward_deferred_reqs = []
+        self.process_input_requests(deferred_reqs)
+
+    if not hasattr(native.Scheduler, "_process_deferred_reqs"):
+        native.Scheduler._process_deferred_reqs = _process_deferred_reqs_default
+
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
         init_disaggregation,
