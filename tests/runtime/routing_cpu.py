@@ -55,10 +55,25 @@ class RoutingContractTests(unittest.TestCase):
         from hcu_sglang.layers.moe import topk_source as T
         from sglang.srt.layers.moe import utils as U
         config=S(moe=S(enable_eplb=False,init_expert_location='trivial',ep_num_redundant_experts=0))
-        with patch.object(T,'get_server_args',return_value=object()),patch.object(T,'get_exec',return_value=config),patch.object(T,'get_moe_a2a_backend',return_value=U.MoeA2ABackend.DEEPEP),patch.object(T,'get_deepep_mode',return_value=U.DeepEPMode.LOW_LATENCY):
+        with patch.multiple(T,_use_lightop_moe_gate_pad_int64_fusion=True,_use_aiter=False,_skip_hip_pad_mask=False),patch.object(T,'get_server_args',return_value=object()),patch.object(T,'get_exec',return_value=config),patch.object(T,'get_moe_a2a_backend',return_value=U.MoeA2ABackend.DEEPEP),patch.object(T,'get_deepep_mode',return_value=U.DeepEPMode.LOW_LATENCY):
             self.assertTrue(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
             config.moe.enable_eplb=True
             self.assertFalse(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
+            config.moe.enable_eplb=False
+            for name,value in [('_use_lightop_moe_gate_pad_int64_fusion',False),('_use_aiter',True),('_skip_hip_pad_mask',True)]:
+                with patch.object(T,name,value):
+                    self.assertFalse(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
+
+    def test_hcu_topk_postprocess_folds_padding_into_compiled_remap(self):
+        import torch
+        from hcu_sglang.layers.moe import topk_source as T
+        implementation=getattr(T._topk_ids_postprocess_torch,'_torchdynamo_orig_callable',T._topk_ids_postprocess_torch)
+        ids=torch.arange(12,dtype=torch.int32).reshape(4,3)
+        count=torch.tensor(2,dtype=torch.int32)
+        with patch.object(T,'_is_hip',False),patch.object(T,'_is_hcu',True),patch.object(T,'topk_ids_logical_to_physical',side_effect=lambda value,_:value.clone()),patch.object(T,'_mask_topk_ids_padded_region',side_effect=AssertionError('HCU must keep padding in the compiled remap')):
+            result=implementation(ids,None,count)
+        torch.testing.assert_close(result[:2],ids[:2],rtol=0,atol=0)
+        torch.testing.assert_close(result[2:],torch.full_like(result[2:],-1),rtol=0,atol=0)
 
     def test_non_hcu_around_preserves_effective_prior_callable(self):
         from hcu_sglang.layers.moe import routing as R
