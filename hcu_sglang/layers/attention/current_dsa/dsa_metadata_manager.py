@@ -52,6 +52,9 @@ class DSAMetadataManagementMixin:
         supported = kpool_metadata_fusion_supported(
             self.dsa_index_kpool, self.physical_page_size, self.dsa_index_topk
         )
+        # physical_page_size 修复成 64 后，supported 在 CUDA 上会从 False 翻 True，
+        # 静默启用 experimental_kpool_metadata_fusion（换用 dsa_kpool_metadata.* 内核）；
+        # HCU 上仍被下面 is_cuda() and not is_hip() 短路，无影响。
         self.experimental_kpool_metadata_fusion = (
             requested and supported and is_cuda() and not is_hip()
         )

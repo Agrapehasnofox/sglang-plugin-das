@@ -275,7 +275,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
 
         # Transform page table if needed
-        if self.physical_page_size > 1:
+        if self.pooled_page_size > 1:  # 池化页：与 backend.py 的 pooled_page_size 判断对齐
             real_page_table = self._transform_table_1_to_real(page_indices)
         else:
             real_page_table = None  # Will use page_indices directly
@@ -426,7 +426,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
 
         # Transform page table
-        if self.physical_page_size > 1:
+        if self.pooled_page_size > 1:  # 池化页：与 backend.py 的 pooled_page_size 判断对齐
             real_page_table = self._transform_table_1_to_real(page_indices)
         else:
             real_page_table = None
