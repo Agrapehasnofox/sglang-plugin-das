@@ -442,8 +442,7 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
-        self.pooled_page_size = model_runner.page_size // self.dsa_index_kpool  # 池化页 16
-        self.physical_page_size = model_runner.page_size  # 物理页 64
+        self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self._init_kpool_metadata_fusion()
         self.max_context_len = model_runner.model_config.context_len
         self._memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1089,7 +1088,7 @@ class DeepseekSparseAttnBackend(
         return self.req_to_token.shape[1]
 
     def _transform_table_1_to_real(self, page_table: torch.Tensor) -> torch.Tensor:
-        page_size = self.pooled_page_size  # 池化页 16：池化页表转换的步长/除数，不是物理页 64
+        page_size = self.physical_page_size
         if page_size == 1:
             return page_table
         max_seqlen_k = page_table.shape[1]
@@ -1496,7 +1495,7 @@ class DeepseekSparseAttnBackend(
             )
 
         metadata = DSAMetadata(
-            page_size=self.pooled_page_size,  # 池化页 16
+            page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
             max_seq_len_q=max_seqlen_q,
             max_seq_len_k=max_seqlen_k,
@@ -1912,7 +1911,7 @@ class DeepseekSparseAttnBackend(
             )
 
         metadata = DSAMetadata(
-            page_size=self.pooled_page_size,  # 池化页 16
+            page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
             max_seq_len_q=max_seqlen_q,
             max_seq_len_k=max_seqlen_k,
@@ -2258,8 +2257,8 @@ class DeepseekSparseAttnBackend(
             )
         # NOTE(dark): (dsa-) cu_seqlens_q is always arange, no need to copy
 
-        assert self.pooled_page_size == metadata.page_size  # 池化页 16
-        if self.pooled_page_size > 1:
+        assert self.physical_page_size == metadata.page_size
+        if self.physical_page_size > 1:
             if not used_fused_metadata_generation:
                 real_table = self._transform_table_1_to_real(page_indices)
                 new_rows = real_table.shape[0]
