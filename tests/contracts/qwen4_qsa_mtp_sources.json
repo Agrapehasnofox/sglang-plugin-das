@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "repository": "sgl-project/sglang",
+  "source_head": "168f85b3a1d85935da845cef2dd7fdd777329db1",
+  "pull_request": 55182,
+  "license_spdx": "Apache-2.0",
+  "source_license_sha256": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747",
+  "license_copy": "licenses/sglang-das.LICENSE",
+  "files": [
+    {
+      "target": "hcu_sglang/models/qwen/qsa_mtp_graph.py",
+      "target_sha256": "bcc6ff58d62790bddd5302baa708fb5783675d76d66ff845d104105f79b432d8",
+      "sources": [
+        {
+          "source": "python/sglang/srt/layers/attention/qsa/graph_metadata.py",
+          "source_sha256": "aa5925eb0f0984708c227d808b2e46f7507d87841d20b4282f0aeb5484b29683",
+          "source_header_lines": [],
+          "definitions": [
+            "_qsa_graph_row_metadata_kernel",
+            "_qsa_draft_graph_metadata_kernel",
+            "launch_graph_metadata",
+            "prepare_draft_graph_metadata",
+            "launch_draft_graph_metadata"
+          ]
+        }
+      ]
+    },
+    {
+      "target": "hcu_sglang/models/qwen/qsa_mtp_ring.py",
+      "target_sha256": "716bff1a433d16352632af9bacea74e89ef79a425b46e01a4c18e92dd8814f39",
+      "sources": [
+        {
+          "source": "python/sglang/srt/mem_cache/qsa_kv_pool.py",
+          "source_sha256": "6f95c76a6d0be88ae20f46c829c14201580f239530d58506a9a4cf184db61fbc",
+          "source_header_lines": [],
+          "definitions": [
+            "qsa_pending_ring_size",
+            "QSATokenToKVPool"
+          ]
+        },
+        {
+          "source": "python/sglang/srt/layers/attention/qsa/metadata.py",
+          "source_sha256": "84105bc31aa3621887ef92fe44724b9077c175b54a9c95928bc97081cddca889",
+          "source_header_lines": [],
+          "definitions": [
+            "build_pending_ring_slots",
+            "build_group_ring_slots"
+          ]
+        }
+      ]
+    }
+  ],
+  "plugin_port_head": "8da175aa6d2a65130fef0662f5a73a7c25e94f32"
+}

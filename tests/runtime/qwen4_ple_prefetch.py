@@ -11,6 +11,94 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 N = ple.N
 
 
+def _qwen4_35b_config():
+    return SimpleNamespace(
+        model_type="qwen4_exp_text", num_hidden_layers=40, hidden_size=2048,
+        num_experts=256, num_experts_per_tok=8, moe_intermediate_size=512,
+        ple_layer_ids=[2], ngram_vocab_size_base=10_000_000,
+        ngram_size=3, heads_per_ngram=8, vocab_size=1000, eos_token_id=1,
+        make_ngram_vocab_size_divisible_by=128, ple_offload_embedding=True,
+    )
+
+
+@pytest.mark.parametrize("value, pin, changes, expected", [
+    (None, "auto", {}, False),
+    ("1", "auto", {}, False),
+    ("0", "off", {}, False),
+    ("0", "auto", {}, True),
+    ("0", "auto", {"model_type": "qwen4_moe_text"}, True),
+    ("0", "auto", {"model_type": "other"}, False),
+    ("0", "auto", {"num_hidden_layers": 48}, False),
+    ("0", "auto", {"ngram_vocab_size_base": 20_000_000}, False),
+])
+def test_bf16_ple_manual_opt_in(monkeypatch, value, pin, changes, expected):
+    config = _qwen4_35b_config()
+    vars(config).update(changes)
+    if value is None:
+        monkeypatch.delenv("HSA_USERPTR_FOR_PAGED_MEM", raising=False)
+    else:
+        monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", value)
+    monkeypatch.setenv("SGLANG_PLE_PIN_MEMORY", pin)
+    assert ple._prefer_pinned_bf16_ple(config) is expected
+    assert os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == value
+
+
+@pytest.mark.skipif(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") != "1" or not torch.cuda.is_available(), reason="HCU GPU lane required")
+@pytest.mark.parametrize("mode", ["pinned", "oom", "default"])
+def test_bf16_ple_offload_from_meta(monkeypatch, mode):
+    if mode == "default":
+        monkeypatch.delenv("HSA_USERPTR_FOR_PAGED_MEM", raising=False)
+    else:
+        monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    monkeypatch.delenv("SGLANG_PLE_PIN_MEMORY", raising=False)
+    monkeypatch.setattr(ple, "_use_attn_tp_ngram", lambda: False)
+    monkeypatch.setattr(ple, "is_dp_attention_enabled", lambda: False)
+    monkeypatch.setattr(ple, "_ple_etp_reduce_scatter_enabled", lambda *args: False)
+
+    def make_shard(vocab, dim, *, params_dtype, **kwargs):
+        shard = torch.nn.Module()
+        for name in ple.Qwen4ExpPinnedHostEmbedding._COPIED_ATTRIBUTES:
+            setattr(shard, name, None)
+        shard.tp_size, shard.num_added_embeddings, shard.embedding_dim = 2, 0, dim
+        shard.shard_indices = SimpleNamespace(org_vocab_start_index=16, org_vocab_end_index=32)
+        shard.quant_method = ple.UnquantizedEmbeddingMethod.__new__(ple.UnquantizedEmbeddingMethod)
+        shard.weight = torch.nn.Parameter(torch.zeros((16, dim), dtype=params_dtype), requires_grad=False)
+        assert shard.weight.is_meta
+        shard.weight.output_dim = 0
+        return shard
+
+    monkeypatch.setattr(ple, "VocabParallelEmbedding", make_shard)
+    empty = torch.empty
+    attempts = []
+
+    def allocate(shape, *args, **kwargs):
+        if shape == (16, 8) and kwargs.get("pin_memory"):
+            attempts.append(shape)
+            if mode == "oom":
+                raise RuntimeError("hipErrorOutOfMemory")
+        return empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    register = Mock(wraps=ple._register_table_for_uva)
+    monkeypatch.setattr(ple, "_register_table_for_uva", register)
+    layer = N.Qwen4ExpNGramEmbedding.__new__(N.Qwen4ExpNGramEmbedding)
+    ple.NGramMethods.__init__(layer, _qwen4_35b_config(), 128)
+    provider = layer.ngram_embedding
+    assert attempts == ([] if mode == "default" else [(16, 8)])
+    assert register.call_count == (0 if mode == "pinned" else 1)
+    assert provider.weight.output_dim == 0
+    assert provider.weight.weight_loader.__self__ is provider
+    assert provider._device_weight_view is not None
+    if mode == "pinned":
+        assert provider.weight.is_pinned()
+    checkpoint = torch.arange(128, dtype=torch.bfloat16).view(16, 8)
+    provider.weight.data.copy_(checkpoint)
+    ids = torch.tensor([16, 17, 31, 32], device="cuda")
+    expected = torch.cat((checkpoint[[0, 1, 15]], torch.zeros_like(checkpoint[:1])))
+    out = torch.empty_like(expected, device="cuda")
+    torch.testing.assert_close(provider.gather(ids, out=out).cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.fixture
 def registered(monkeypatch):
     records = []

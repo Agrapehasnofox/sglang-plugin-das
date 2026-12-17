@@ -40,10 +40,11 @@ def around_cuda_host_register(original, buffer, registration_granularity_bytes=N
         _cuda_host_unregister_ranges,
     )
 
-    try:
-        from hcu_adapter.infra.mapped_host_dtk import register_mapped_host_chunks
-    except ImportError:
-        from hcu_adapter.mapped_host_dtk import register_mapped_host_chunks
+    from hcu_sglang.utils.adapter_modules import adapter_module
+
+    register_mapped_host_chunks = adapter_module(
+        "hcu_adapter.infra.mapped_host_dtk", "hcu_adapter.mapped_host_dtk"
+    ).register_mapped_host_chunks
 
     cudart = torch.cuda.cudart()
     registered_ranges: list[tuple[int, int]] = []

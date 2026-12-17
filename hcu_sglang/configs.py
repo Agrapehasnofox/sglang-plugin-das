@@ -60,3 +60,7 @@ def register_hooks():
         after_normalize_deepseek_v41_config,
         HookType.AFTER,
     )
+    if is_hcu():
+        from hcu_sglang.models.qwen import released_config
+
+        released_config.register_hooks()

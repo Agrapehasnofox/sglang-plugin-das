@@ -64,6 +64,8 @@
 - [2026-12-01：MiniMax H3 HTTP Spectrum 采样参数](#2026-12-01-minimax-h3-http-spectrum-采样参数)
 - [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
+- [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
+- [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6438,3 +6440,106 @@ rank 0 发送」，aux 没有同等处理。插件新增 AROUND hook，在 `send
 开关 `SGLANG_HCU_PD_AUX_SINGLE_SENDER` 缺省为 `0`，需显式开启。5 项单测与 L0 门禁
 通过；真实服务的写者计数、精度与性能复验未执行，见
 [验证记录](pd-aux-single-sender-validation-20261208.md)。
+
+## 2026-12-08 Qwen4-35B BF16 PLE 主机内存分配
+
+基于 `release/sglang_v0.5.22` 的 `80f4621`。启动进程前手动执行
+`export HSA_USERPTR_FOR_PAGED_MEM=0`，并沿用 `--ple-offload-embedding`。
+该变量由 HSA 在进程级读取，Plugin 和 Adapter 均不代设。Plugin 仅在
+Qwen4-35B-A3B 的 BF16 ngram 表构造时改变分配策略。其他模型的分配代码保持原样。
+
+`hcu_sglang/models/qwen/ple.py` 根据文本配置识别正式权重和 model-view。
+从 meta 占位权重直接创建 `torch.empty(..., device="cpu", pin_memory=True)`，
+随后由原加载器写入权重。未设置变量、值非 `0` 或 `SGLANG_PLE_PIN_MEMORY=off`
+时沿用普通 CPU 表和 hostRegister。分配遇到 OOM 时记录告警并回退到这条路径，
+此时表仍可能使用 USERPTR。映射、权重加载、Graph gather 和 INT8/FP8 路径不变。
+
+在 gfx936、PyTorch 2.13.0 和原版 Adapter `68487b3` 上，跟踪 HIP 和 KFD 分配。
+64 MiB 普通 CPU 张量调用 `.pin_memory()` 后得到新地址，128 MiB 直接分配的
+张量也调用了 `hipHostMalloc`。两种写法在变量为 `0` 时均得到 GTT，为 `1`
+时均得到 USERPTR，两种内存的 `is_pinned()` 都为真。meta 张量不能直接 pin。
+
+`tests/runtime/qwen4_ple_prefetch.py` 新增 11 项，覆盖环境变量、模型匹配、
+meta 构造、OOM 回退、权重加载器绑定和分片内外的读取。与 PLE probe、activation
+合跑时，修改前 14 项通过，修改后 25 项通过。两次相同的 5 项 activation 失败：
+当前镜像中 SGLang 的 `_short_conv` 与 Plugin 的源码指纹不匹配。
+
+全尺寸探针使用 model-view 配置和 SGLang 的词表分片构造器，提供 TP2 的逻辑
+rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形状为
+`[80001792, 128]`，有效大小约 19.07 GiB，PyTorch 向 HIP 申请了 32 GiB。
+单进程切卡时，默认捕获流在第二张卡上仍指向第一张卡，变更输入后读到旧结果。
+仅用 PyTorch 加法即可复现，显式为每张卡指定本卡捕获流后两卡均正确。
+按每卡一个独立进程复测，两块表均为 GTT，未触发大表 hostRegister。
+每个进程写入首、中、末三行，改变两次索引顺序后 Graph 回放均与预期逐位一致。
+未重启线上服务，未验证整模生成、吞吐和秒级停顿是否消失。
+
+## 2026-12-06 Qwen4 正式 checkpoint 与 QSA 多行验证
+
+基于 release/sglang_v0.5.22 的 2859f07，使用 SGLang v0.5.22 官方
+baa9befa3815。插件从原始 Qwen4-35B-A3B 的 qwen4_moe 配置构建
+Qwen4ExpConfig，保留来源模型类型。Flash-Next BF16 配方识别其原有
+checkpoint，带 Qwen4 来源标识的配置沿用显式 TP 参数。
+
+主 attention 的 K、V 在投影与 RoPE 后、缓存写入前走 FP4 舍入。KV
+存储格式继续由启动参数选择。已有原生 FP4 实现的框架继续运行原实现。
+聚合部署在旧版 QSA 上按验证行数扩展 pending ring，并将同一槽距用于
+索引、eager metadata 和 Graph capture/replay。MTP 3/1/4 时槽数为 8。
+源码来源见 [QSA 来源清单](../tests/contracts/qwen4_qsa_mtp_sources.json)。
+
+nmz26 gfx938、DTK 26.10 实测使用 20261205-2238 镜像，加载原始 checkpoint。
+配置为 TP2 / EP1、BF16 权重、FP8 E5M2 KV、EAGLE 3/1/4、extra_buffer、
+PLE offload、73,728 上下文和 294,912 token KV 池。两个 rank 均报告
+torch.float8_e5m2 和八槽状态环，并完成 breakable Prefill Graph 与
+BS48 VERIFY Graph 捕获。原生和 OpenAI 文本请求均正确回答 391。
+3,898 token 的检索请求正确返回 48217，均正常停止。自然 MTP 在另一条
+40-token 输出中执行 10 轮 VERIFY，接受 29/30 个 draft token。
+48 条短请求均生成 64 token，17 步命中 BS48 Graph。
+
+原装镜像的 Adapter 在 gfx938 Prefill Graph 捕获中请求 67,584 B LDS，
+超过 65,536 B 上限。验证容器沿用既有的 Adapter 局部修复，将 QSA
+prefill 的 gfx936 LDS 保护扩展到 gfx938。Plugin 候选代码保持相同，
+SGLang 核心沿用镜像原装文件。启动使用 checkpoint 自带的
+tokenizer-compat/chat_template.jinja。源码哈希、启动参数、服务日志、
+原始请求和响应保存在验证目录。
+
+配置及 FP4 定向测试 31 项通过，容器内 QSA 状态环专项 5 项通过。
+Windows unittest 全量与固定基线的 2 项失败、62 项错误及 37 项跳过一致。
+本次验证覆盖单节点聚合部署及文本生成。跨节点 P/D、多模态、全量准确率
+及性能留待独立验证。
+
+## 2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线
+
+基于 `release/sglang_v1.0.0` 的 `49f9c3d`，上游 v1.0.0 为 `168f85b3`。正式权重
+`Qwen/Qwen4-35B-A3B`（`model_type: qwen4_moe`）在这条线上无法启动：`qwen4_moe`
+别名、`slimquant_w8a8` 转换、KV FP4 回环和 QSA MTP pending 环此前只存在于
+`release/sglang_v0.5.22`。owner 于 2026-12-17 决定正式权重纳入 1.0.0。本次从
+0.5.22 线挑入 `932d32a`（#213）、`8da175a`（#197）和 `0f61fa0`，保留原作者；
+`perf(qwen4)` 各笔、`recipes.py` 和 `launch_configs/` 不随带，优化点进 main。
+
+与 0.5.22 的差异有三处。`HfModelConfigParser.parse` 位于
+`sglang.srt.hf_transformers.config`，配置钩子随之迁移；`fake_quant_compressed_kv`
+位于 `sglang.kernels.ops.quantization.fp4_fake_quant`，导入时保留 0.5.22 的路径
+回退；[QSA 来源清单](../tests/contracts/qwen4_qsa_mtp_sources.json) 按上游 v1.0.0
+的 `graph_metadata.py`、`qsa_kv_pool.py` 和 `metadata.py` 记录哈希，2 个目标文件、
+3 个来源文件和许可证哈希均已对账。清单本身不由单测读取。
+
+adapter-das #152 把 `mapped_host_dtk`、`hcu_env` 和 `lightop_metadata` 挪到
+`hcu_adapter.infra`，1.0.0 线的 adapter 只在新路径提供。`ple.py` 的 5 处、
+`layer_split_pipeline.py`、`detection.py` 和 `hisparse_host_registration.py` 改为
+经 `hcu_sglang/utils/adapter_modules.py` 解析：先取当前名，模块缺失才回退旧名，
+模块存在但自身导入失败时原样抛出。本树全部 `hcu_adapter` 导入在 adapter 的
+`release/sglang_v1.0.0` 和 `main` 上均可解析（静态审计）。
+
+在回归镜像 `sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261215-1815` 的 CPU 容器内
+（nmz26，本树优先于镜像内插件），`tests/test_qwen4_ple_mapped_host.py` 4 项、
+`tests/runtime/qwen4_ple_prefetch.py` 10 项通过、5 项因无卡跳过、
+`tests/runtime/test_qwen4_released_config.py` 6 项、`tests/test_qwen4_kv_fp4.py`
+2 项（7 个子测试）、`tests/runtime/test_qwen4_qsa_pending_ring.py` 5 项、
+`tests/test_adapter_modules.py` 6 项通过。L0 通过（1109 个 Python 文件）。
+
+真卡验证未执行：截至 10:20，nmz26、nmz20、nmz16 的八张卡均被其他任务占用。
+`qwen4_ple_prefetch.py` 的 GPU 通道红绿，以及按 dashhub-143 参数（TP2、EAGLE
+3/1/4、FP8 E4M3 KV、PLE offload）的整模启动，均未取得结果。本线首个请求路径
+仍停在 `hcu_sglang/prefill_admission.py:433`（见 #290），整模生成、吞吐和精度
+均未验证。对比报告中 dashhub 配方使用的 `--enable-dp-attention` 与
+`--disable-cuda-graph` 在 SGLang 1.0 已改名，由配方负责人处理。
