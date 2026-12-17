@@ -49,7 +49,10 @@ class RequestAndBatchLifecycleTests(unittest.TestCase):
     def test_multimodal_counts_scan_once_then_accumulate_new_items(self):
         req = self.req()
         merge = Mock()
-        media = SimpleNamespace(compute_mm_token_counts=Mock(return_value=(3, 2, 1)), merge=merge)
+        # mm_items: upstream v1.0.0 binds the cache namespace to them after every extend
+        media = SimpleNamespace(
+            compute_mm_token_counts=Mock(return_value=(3, 2, 1)), merge=merge, mm_items=()
+        )
         req.multimodal_inputs = media
         self.assertEqual(req.get_mm_token_counts(), (3, 2, 1))
         self.assertEqual(req.get_mm_token_counts(), (3, 2, 1))
@@ -61,6 +64,10 @@ class RequestAndBatchLifecycleTests(unittest.TestCase):
         other = self.req()
         other.inherit_mm_token_counts(req)
         self.assertEqual(other.get_mm_token_counts(), (7, 2, 3))
+        # upstream v1.0.0 scopes the KV lookup to the media identities on every extend
+        media.mm_items = [SimpleNamespace(cache_key=b"image-0")]
+        req.extend_image_inputs(added)
+        self.assertTrue(req.cache_salt.startswith("sglang-mm-v1:"))
 
     def test_pd_hidden_prefix_cap_is_part_of_actual_request_matching_bound(self):
         req = self.req()

@@ -33,8 +33,10 @@ def forward_batch_generation(
     skip_attn_backend_init: Optional[bool] = None,  # deprecated
     *,
     capture_hidden_mode: Optional[CaptureHiddenMode] = None,
+    pp_loras: Optional[set[Optional[str]]] = None,
+    return_iteration_ids: bool = False,
+    input_ids_from_graph: bool = False,
     return_hidden_states_before_norm: bool = False,
-    return_kv_loc_plan: bool = False,
 ) -> GenerationBatchResult:
     # Get forward batch from schedule batch
     folded = None
@@ -61,6 +63,8 @@ def forward_batch_generation(
             self.model_runner,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
+            input_ids_from_graph=input_ids_from_graph,
+            pp_loras=pp_loras,
         )
         if folded is not None:
             apply_folded_extend(folded, forward_batch)
@@ -76,6 +80,14 @@ def forward_batch_generation(
 
     if self.is_dllm():
         return self._forward_batch_generation_dllm(forward_batch, batch)
+
+    # Taken out before the forward: the model and its CUDA graphs only
+    # handle the proxy keys they allocate buffers for.
+    relayed_routed_experts = (
+        None
+        if pp_proxy_tensors is None
+        else pp_proxy_tensors.tensors.pop(N.PP_ROUTED_EXPERTS_KEY, None)
+    )
 
     if self.pp_group.is_last_rank:
         out = self.model_runner.forward(
@@ -102,18 +114,31 @@ def forward_batch_generation(
             logits_output=logits_output,
             can_run_cuda_graph=can_run_cuda_graph,
             expert_distribution_metrics=out.expert_distribution_metrics,
-            routed_experts_output=out.routed_experts_output,
+            routed_experts_output=N.merge_relayed_routed_experts(
+                output=out.routed_experts_output, relayed=relayed_routed_experts
+            ),
             indexer_topk_output=out.indexer_topk_output,
-            kv_loc_plan=(
+            iteration_ids=(
                 None
-                if not return_kv_loc_plan
+                if not return_iteration_ids
                 # A folded forward also wrote the replay rows; the caller's
                 # plan covers the batch it scheduled.
-                else forward_batch.kv_loc_plan
+                else forward_batch.iteration_ids
                 if folded is None
-                else self.model_runner.kv_index_translator.own_plan(batch)
+                else self.model_runner.runner_ids.own_plan(batch)
             ),
+            kv_weight_version_record=out.kv_weight_version_record,
         )
+        if (
+            batch is not None
+            and (observer := self.model_runner.forward_observer) is not None
+        ):
+            batch_result.forward_auxiliary_output = observer.after_forward(
+                batch,
+                forward_batch,
+                logits_output,
+                can_run_graph=can_run_cuda_graph,
+            )
 
         N.capture_pre_sample_logits(batch, forward_batch, logits_output)
 
@@ -175,12 +200,17 @@ def forward_batch_generation(
             pp_proxy_tensors=pp_proxy_tensors,
         )
         pp_proxy_tensors, can_run_cuda_graph = out.logits_output, out.can_run_graph
+        routed_experts_output = N.merge_relayed_routed_experts(
+            output=out.routed_experts_output, relayed=relayed_routed_experts
+        )
+        if routed_experts_output is not None:
+            pp_proxy_tensors[N.PP_ROUTED_EXPERTS_KEY] = routed_experts_output.topk
         return N.GenerationBatchResult(
             pp_hidden_states_proxy_tensors=pp_proxy_tensors,
             can_run_cuda_graph=can_run_cuda_graph,
             expert_distribution_metrics=out.expert_distribution_metrics,
+            routed_experts_output=routed_experts_output,
         )
-
 
 def around_generation(original, self, *args, **kwargs):
     if not is_hcu():

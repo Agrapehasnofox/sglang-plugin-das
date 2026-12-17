@@ -63,11 +63,9 @@ class CacheRetentionTests(unittest.TestCase):
         from hcu_sglang.mem_cache import cache_builder as B
         from sglang.srt.mem_cache import kv_cache_builder as N
         from sglang.srt.plugins.hook_registry import HookRegistry
-        HookRegistry.reset()
-        C.register_hooks()
-        HookRegistry.apply_hooks()
         group=S(cpu_group=object())
-        parallel=S(dcp_enabled=False,pp_rank=0,pp_size=1,attn_cp_rank=0,attn_cp_size=1,tp_size=1,tp_rank=0,tp_group=group,attn_cp_group=group,attn_tp_group=group,pp_group=group)
+        # pp_async_batch_depth is a v1.0.0 parallel field the resynced builder forwards
+        parallel=S(dcp_enabled=False,pp_rank=0,pp_size=1,attn_cp_rank=0,attn_cp_size=1,tp_size=1,tp_rank=0,tp_group=group,attn_cp_group=group,attn_tp_group=group,pp_group=group,pp_async_batch_depth=0)
         memory=S(disable_radix_cache=False,radix_eviction_policy='lru',radix_eviction_policy_config=None,enable_session_radix_cache=False)
         schedule=S(chunked_prefill_size=32)
         exec_config=S(features=S(enable_decoder_swa_bounded_replay=False),mamba=S(enable_mamba_extra_buffer=False,enable_mamba_extra_buffer_lazy=False))
@@ -78,7 +76,12 @@ class CacheRetentionTests(unittest.TestCase):
             seen.append(context.params)
             return 'tree'
         with ExitStack() as stack:
+            # registration is gated by the device: open the gate before registering, so the
+            # plugin builder is the one that runs on a machine without a card as well
             for module in (B,C):stack.enter_context(patch.object(module,'is_hcu',return_value=True)) if hasattr(module,'is_hcu') else None
+            HookRegistry.reset()
+            C.register_hooks()
+            HookRegistry.apply_hooks()
             for name,value in [('get_parallel',parallel),('get_memory',memory),('get_schedule',schedule),('get_exec',exec_config),('get_disagg',S(disaggregation_decode_enable_radix_cache=False))]:
                 stack.enter_context(patch.object(B,name,return_value=value))
             stack.enter_context(patch.object(B,'get_resolved_model_impl',return_value=None))
@@ -86,13 +89,16 @@ class CacheRetentionTests(unittest.TestCase):
             stack.enter_context(patch.object(B,'is_deepseek_dsa',return_value=False))
             stack.enter_context(patch.object(B,'resolve_decode_retraction_backup',return_value='none'))
             stack.enter_context(patch.object(B,'is_swa_req_ring',return_value=False))
+            # upstream v1.0.0 binds the window retention on the KV storage before the tree is built
+            stack.enter_context(patch.object(B,'kv_storage_of',return_value=S(bind_window_retention=Mock()),create=True))
             stack.enter_context(patch.object(B,'get_dp_tp_group',return_value=group))
             stack.enter_context(patch.object(B,'auto_size_hicache',return_value=nullcontext()))
             stack.enter_context(patch.object(B,'create_tree_cache',side_effect=create))
             stack.enter_context(patch.object(B,'init_mm_embedding_cache'))
             scheduler=S(draft_worker=S(draft_swa_window=128))
             def initialize(self):
-                return N.build_kv_cache(server_args=S(),model_config=model,tp_worker=worker,page_size=4,spec_algorithm=S(is_eagle=lambda:False),enable_metrics=False,enable_kv_cache_events=False,enable_hierarchical_cache=False)
+                # the keyword set of the v1.0.0 scheduler (draft_window_reaches is always passed)
+                return N.build_kv_cache(server_args=S(),model_config=model,tp_worker=worker,page_size=4,spec_algorithm=S(is_eagle=lambda:False),enable_metrics=False,enable_kv_cache_events=False,enable_hierarchical_cache=False,draft_window_reaches=None)
             result=C.around_scheduler_init(initialize,scheduler)
         self.assertEqual(result.tree_cache,'tree')
         self.assertEqual(seen[0].draft_swa_window,128)

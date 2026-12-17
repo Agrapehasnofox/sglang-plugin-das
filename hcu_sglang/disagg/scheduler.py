@@ -24,6 +24,11 @@ def init_disaggregation(self):
 
     self.mm_receiver = None
     self.disagg_prefill_bootstrap_queue = None
+    # The scheduler core reads this list in every mode (request_lists, abort bookkeeping).
+    # release 1.0.0 (2026-12-16): without it the scheduler died at its first idle iteration.
+    self.disagg_prefill_transfer_queue = native.IndexedReqList(
+        native.ListKind.PD_SENDING, abort=self._abort_prefill_transfer
+    )
     self.disagg_prefill_inflight_queue = None
     self.disagg_decode_prealloc_queue = None
     self.disagg_decode_transfer_queue = None

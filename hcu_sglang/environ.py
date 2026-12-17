@@ -300,6 +300,21 @@ def _install_field(name: str, field_type: type, default: Any, *, replace: bool) 
     setattr(Envs, name, field)
 
 
+def _refused_by_sglang(name: str) -> bool:
+    """Whether this SGLang stops the server while `name` is set.
+
+    SGLang 1.0 rejects every name it removed and every legacy `SGL_` spelling of a field it
+    still has (validate_removed_options); the hosts before it let both through.
+    """
+    environ = sys.modules.get("sglang.srt.environ")
+    removed = getattr(environ, "REMOVED_ENVS", None)
+    if removed is None:
+        return False
+    return name in removed or (
+        name.startswith("SGL_") and hasattr(getattr(environ, "envs", None), "SGLANG_" + name[4:])
+    )
+
+
 def register_envs() -> None:
     """Install fork-only fields and HCU-specific default overrides."""
     import os
@@ -312,6 +327,9 @@ def register_envs() -> None:
     ):
         if legacy in os.environ:
             os.environ.setdefault(current, os.environ[legacy])
+            if _refused_by_sglang(legacy):
+                # The value lives on in the current name; the old one would stop the launch.
+                del os.environ[legacy]
 
     for name, alias in {
         "SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK": "SGLANG_USE_LIGHTOP_MASK_TOPK",
