@@ -647,6 +647,8 @@ class ScheduleBatch(_NativeScheduleBatch):
 
 
     def copy(self):
+        if not hasattr(self, "fpm_start_time"):
+            return super().copy()
         # Only contain fields that will be used by process_batch_result.
         # Shallow-copy the reqs list as a defensive snapshot. filter_batch and
         # merge_batch historically mutated the list in place; they now rebind

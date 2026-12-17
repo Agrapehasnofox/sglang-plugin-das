@@ -270,7 +270,20 @@ class Qwen3Attention(nn.Module):
                 epsilon=self.q_norm.variance_epsilon,
             )
         else:
-            q, k = apply_qk_norm(
+            if hasattr(upstream, "apply_qk_norm_rope"):
+                q, k = upstream.apply_qk_norm_rope(
+                    q=q,
+                    k=k,
+                    q_norm=self.q_norm,
+                    k_norm=self.k_norm,
+                    rotary_emb=self.rotary_emb,
+                    positions=positions,
+                    head_dim=self.head_dim,
+                    alt_stream=self.alt_stream,
+                    use_jit=False,
+                )
+                return q, k, v
+            q, k = upstream.apply_qk_norm(
                 q=q,
                 k=k,
                 q_norm=self.q_norm,

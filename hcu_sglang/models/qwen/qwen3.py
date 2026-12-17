@@ -28,6 +28,7 @@ def around_init(original, attention, *args, **kwargs):
         return original(attention, *args, **kwargs)
     import types
     from hcu_sglang.models.qwen.qwen3_source import Qwen3Attention
+    kwargs.pop("enable_prefill_qk_norm_rope", None)
     Qwen3Attention.__init__(attention, *args, **kwargs)
     for name in ("forward_prepare_native", "forward_prepare_npu", "forward_prepare_aiter_fused"):
         setattr(attention, name, types.MethodType(getattr(Qwen3Attention, name), attention))

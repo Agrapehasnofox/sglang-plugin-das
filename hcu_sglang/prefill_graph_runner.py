@@ -462,6 +462,19 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         num_tokens: Optional[int] = None,
         raw_num_tokens: Optional[int] = None,
     ):
+        # SGLang 1.0 RadixAttention reads the upstream scope to break out of
+        # capture and use live page tables. Keep the HCU scope for plugin ops.
+        if hasattr(N, "SharedReadEnds") and hasattr(N, "prefill_graph_scope"):
+            with (
+                prefill_graph_scope(
+                    full_graph=self._is_full_backend, raw_num_tokens=raw_num_tokens
+                ),
+                super()._prefill_forward_context(
+                    forward_batch, num_tokens=num_tokens, raw_num_tokens=raw_num_tokens
+                ),
+            ):
+                yield
+            return
         with (
             N.set_forward_batch(forward_batch),
             prefill_graph_scope(
@@ -1019,11 +1032,14 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             ),
             max_seq_len_override=self.max_context_size,
         )
-        forward_batch.kv_loc_plan.bind_replay(
-            static_forward_batch,
-            self.model_runner.kv_index_translator,
-            slots=out_cache_loc,
-        )
+        if hasattr(forward_batch, "iteration_ids"):
+            plan = forward_batch.iteration_ids
+            runner_ids = self.model_runner.runner_ids
+            static_forward_batch.engram_staged_rows = forward_batch.engram_staged_rows
+        else:
+            plan = forward_batch.kv_loc_plan
+            runner_ids = self.model_runner.kv_index_translator
+        plan.bind_replay(static_forward_batch, runner_ids, slots=out_cache_loc)
         # The n-gram hasher runs outside the graph and reads this at replay.
         static_forward_batch.ngram_embedding_info = forward_batch.ngram_embedding_info
         static_forward_batch.engram_history = forward_batch.engram_history

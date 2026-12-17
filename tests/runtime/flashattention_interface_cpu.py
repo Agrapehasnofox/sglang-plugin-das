@@ -11,6 +11,45 @@ from hcu_sglang.mem_cache import hcu_mha_pool as P
 
 
 class FlashAttentionInterfaceTests(unittest.TestCase):
+    def test_fa3_dispatch_replaces_only_v3_for_both_layouts(self):
+        from types import SimpleNamespace
+        from hcu_sglang.layers.attention import flashattention_backend as backend
+
+        for hcu_layout in (False, True):
+            fa4 = (object(), object())
+            instance = SimpleNamespace(_fa_kernels={3: (None, None), 4: fa4})
+            with (
+                self.subTest(hcu_layout=hcu_layout),
+                patch.object(backend, "is_hcu", return_value=True),
+                patch.object(P, "_layout_enabled", return_value=hcu_layout),
+                patch("hcu_sglang.utils.detection.get_gcn_arch", return_value="gfx936"),
+            ):
+                backend.around_init(lambda obj: None, instance)
+                self.assertEqual(
+                    instance._fa_kernels[3],
+                    (F.flash_attn_varlen_func, F.flash_attn_with_kvcache),
+                )
+                self.assertIs(instance._fa_kernels[4], fa4)
+
+    def test_fa3_fp8_kv_restores_half_activation_but_not_lse(self):
+        from types import SimpleNamespace
+        from hcu_sglang.layers.attention import flashattention_backend as backend
+
+        instance = SimpleNamespace(fa_impl_ver=3, kv_cache_dtype=torch.float8_e4m3fn)
+        q = torch.ones(2, 16, dtype=torch.float16)
+        bf16 = q.bfloat16()
+        lse = torch.randn(2, dtype=torch.float32)
+        with patch.object(backend, "is_hcu", return_value=True):
+            for hook in (backend.around_forward_extend, backend.around_forward_decode):
+                with self.subTest(hook=hook.__name__):
+                    result = hook(Mock(return_value=bf16), instance, q)
+                    torch.testing.assert_close(result, q)
+                    result, stats = hook(Mock(return_value=(bf16, lse)), instance, q=q)
+                    torch.testing.assert_close(result, q)
+                    self.assertIs(stats, lse)
+                    self.assertIs(hook(Mock(return_value=bf16), instance, bf16), bf16)
+                    self.assertIs(hook(Mock(return_value=q), instance, q), q)
+
     def test_layout_default_and_explicit_override_select_matching_pool(self):
         for value, expected in ((None, False), ("0", False), ("false", False), ("1", True), ("true", True)):
             with (

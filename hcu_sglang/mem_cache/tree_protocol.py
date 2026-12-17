@@ -140,6 +140,8 @@ def register_hooks():
     global _REGISTERED
     if _REGISTERED or not is_hcu():
         return
+    if hasattr(N.UnifiedTreeCore, "_create_match_validators"):
+        return
     for name, raw in vars(_TreeMethods).items():
         if not isinstance(raw, types.FunctionType):
             continue

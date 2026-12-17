@@ -67,6 +67,9 @@
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
 
+- [2026-12-17 Qwen3-8B 单卡适配](#2026-12-17-qwen3-8b-单卡适配)
+- [2026-12-17 Qwen3 MoE、双卡与图文回归](#2026-12-17-qwen3-moe双卡与图文回归)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -6679,3 +6682,23 @@ target(s) absent in this SGLang build` 中。已变与已删的 141 个里只有
 `DeepEPDispatcher.__init__`（`runner_backend`）、`BufferModePipeline.__init__`（第二个位置
 参数改名，另加 `further_window_components`）。这四处都没有动：PD 分离、DeepEP、SWA 三条
 路径本轮验证不了，签名之外是否还有属性级的漂移也没有查。
+
+## 2026-12-17 Qwen3-8B 单卡适配
+
+- 基线：Plugin e356301、Adapter 5055932、镜像 SGLang 1.0.0。适配 Qwen3 构造参数与 QK Norm/RoPE；按上游接口保留新版缓存匹配、调度、ForwardBatch 初始化及 ScheduleBatch.copy。同步 FA 内核注册与查询参数、Prefill Graph 回放参数。
+- BW1100 单卡 BF16、TP1、page size 64、Triton、关闭 Prefill Graph，保留 Decode Graph 和前缀缓存。源码调试显式设置 HCU_USE_INSTALLED_NATIVE=1 复用镜像扩展。短请求 4/4，重复 208-token 请求 2/2（第二次缓存 192 token），4 并发共享前缀算术 16/16，随后 /health 200。
+- 首轮遗留（后续见下）：FA3 路径出现过分页内核 VMFault 或重复输出；Triton 开启 Prefill Graph 时重复前缀曾触发 VMFault。以上仅为功能冒烟，不代表正式精度、性能、多卡或全量 CI 通过。
+
+### 同日复验：Qwen3-8B FA3 与 Breakable Prefill Graph
+
+- 1.0 按 `_fa_kernels` 分派。为两种布局绑定 HCU 的 v3 接口，保留其他版本；标准 BSHD 实机验证，BHSD 仅接口测试。
+- 旧 runner 仅设置插件自己的图上下文，上游 RadixAttention 无法据此选择图断点。新版在保留插件上下文的同时进入上游 `_prefill_forward_context`，由上游管理实时请求与有效 token 范围。旧接口分支保留。
+- BW1100 单卡 BF16、TP1、page size 64：先关闭 Prefill Graph 验证 HCU FA，再启用 Prefill/Decode Graph 与 Radix Cache。跟踪记录 `fa_varlen_bshd`；短请求 4/4，重复前缀 2/2（命中 192 token 且图回放开启），4 并发 16/16，64 至 2048 六组边界前后各两次 36/36，健康检查 200，无 VMFault。FA 接口 6 项及图上下文 1 项通过。未覆盖其他模型、多卡、量化、全量 CI，未复测 Triton 开启 Prefill Graph。
+
+## 2026-12-17 Qwen3 MoE、双卡与图文回归
+
+- 首轮验证基于 e356301，临时保留上游共享专家路由，避免向新版 TopKConfig 传入 num_fused_shared_experts。发布分支已通过 #296 更新路由实现，本次集成保留 56d5f06 的路由和测试，不再提交临时绕行。
+- `layers/attention/flashattention_backend.py`：HCU FA3 + FP8 KV 路径无 out 时可能返回 BF16，导致 FP16 o_proj 在 decode 捕获时失败。按量化前的 Q 类型恢复 FP16 输出，不转换 LSE。增加 FA3 分派、图上下文与输出类型回归测试。
+- BW1100 96 GiB，镜像 SGLang 1.0.0，FA3，page size 64。Qwen3-30B-A3B TP1 FP16、Qwen3-32B TP2 BF16 均用 E4M3 KV、默认 scale 1.0；各 13 个基础/前缀/并发和 36 个跨页边界请求通过，Prefill/Decode Graph 开启。Qwen3-VL-4B-Instruct BF16 TP1 15/15，含红蓝纯色图片，运行时未开启 Prefill Graph。三者健康检查 200。FA 接口 7 项、路由定向 2 项通过。
+- 验证范围不含 VL TP4、复杂视觉、其他 MoE 架构、正式精度与性能；不是全量 CI。复现记录在容器 debug/20261217-models。
+- 集成复测：保留 #296 路由后，Qwen3-30B-A3B 使用相同配置重启，基础与并发 13/13、跨页 36/36，健康检查 200。其余模型的结果来自集成前。

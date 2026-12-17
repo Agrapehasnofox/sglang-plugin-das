@@ -73,7 +73,15 @@ class PrefillGraphCpuTests(unittest.TestCase):
         from hcu_sglang import prefill_graph_policy as P
         obj=self.runner(model_runner=S(attn_backend=object()),attention_layers=[],moe_layers=[],moe_fusions=[],dsa_indexers=[],mha_companion_layers=[],quant_config=None)
         with patch.object(N,'set_forward_batch',return_value=nullcontext()),patch.object(N,'forward_context',return_value=nullcontext()),patch.object(N,'set_tc_piecewise_forward_context',return_value=nullcontext()):
-            with obj._prefill_forward_context(S(),num_tokens=8,raw_num_tokens=3):self.assertTrue(P.is_in_prefill_graph_scope());self.assertEqual(P.get_prefill_raw_num_tokens(),3)
+            with obj._prefill_forward_context(S(), num_tokens=8, raw_num_tokens=3):
+                self.assertTrue(P.is_in_prefill_graph_scope())
+                self.assertEqual(P.get_prefill_raw_num_tokens(), 3)
+                if hasattr(N, "SharedReadEnds"):
+                    from sglang.srt.model_executor.runner_utils import prefill_graph as upstream
+                    self.assertTrue(upstream.is_in_prefill_graph_scope())
+                    self.assertEqual(upstream.get_prefill_raw_num_tokens(), 3)
+            if hasattr(N, "SharedReadEnds"):
+                self.assertFalse(upstream.is_in_prefill_graph_scope())
         self.assertFalse(P.is_in_prefill_graph_scope())
 
     def test_both_context_limits_gate_local_vote_and_dsa_prefix_exception(self):
