@@ -133,7 +133,8 @@ def _active_dcp_backend(runner):
 
     from hcu_sglang.layers.attention.current_dsa.backend import DeepseekSparseAttnBackend
 
-    if runner.enable_pdmux or not has_forward_context() or get_is_capture_mode():
+    # SGLang 1.0 removed PD multiplexing and with it the runner's copy of the switch: absent means off.
+    if getattr(runner, "enable_pdmux", False) or not has_forward_context() or get_is_capture_mode():
         return None
     backend = get_attn_backend()
     if isinstance(backend, DeepseekSparseAttnBackend) and backend.dcp_enabled:

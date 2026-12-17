@@ -6537,9 +6537,31 @@ adapter-das #152 把 `mapped_host_dtk`、`hcu_env` 和 `lightop_metadata` 挪到
 2 项（7 个子测试）、`tests/runtime/test_qwen4_qsa_pending_ring.py` 5 项、
 `tests/test_adapter_modules.py` 6 项通过。L0 通过（1109 个 Python 文件）。
 
-真卡验证未执行：截至 10:20，nmz26、nmz20、nmz16 的八张卡均被其他任务占用。
-`qwen4_ple_prefetch.py` 的 GPU 通道红绿，以及按 dashhub-143 参数（TP2、EAGLE
-3/1/4、FP8 E4M3 KV、PLE offload）的整模启动，均未取得结果。本线首个请求路径
-仍停在 `hcu_sglang/prefill_admission.py:433`（见 #290），整模生成、吞吐和精度
-均未验证。对比报告中 dashhub 配方使用的 `--enable-dp-attention` 与
+真卡验证在 nmz16 的 gpu6、gpu7 上进行（镜像同上，修复树优先于镜像内插件）。
+`tests/runtime/qwen4_ple_prefetch.py` 带 `HCU_PLUGIN_RUN_GPU_TESTS=1`：在只含 #290 的
+树上 2 项通过、2 项失败（两条 live graph 用例报 `No module named
+'hcu_adapter.mapped_host_dtk'`），在含本次改动的树上 15 项通过。
+`tests/runtime/test_qwen4_qsa_pending_ring.py` 5 项通过。镜像的 adapter 只在
+`hcu_adapter.infra` 下提供该模块。
+
+发布版权重按 dashhub-143 参数启动（TP2、EAGLE 3/1/4、FP8 E4M3 KV、PLE offload、
+`HSA_USERPTR_FOR_PAGED_MEM=0`）：已越过 `KeyError: 'qwen4_moe'`，配置被别名到
+`qwen4_exp`（日志 `Setting page size to 64 for compressed QSA`）。此后暴露两处，
+都是本线对上游 v1.0.0 的适配欠账。其一，`hcu_sglang/mem_cache/gdn_ssm_replay.py`
+的启动校验读取 v1.0.0 已删除的 `enable_dp_attention`，凡带 `--enable-gdn-ssm-replay`
+的启动都停在 `resolve_once`；`current_dsa/dcp.py` 与 `layers/attention/hisparse.py`
+读取同样已被删除的 `enable_pdmux`。三处改为按宿主有的名字读取，各带回归测试；上游
+v0.5.22 有而 v1.0.0 没有的 12 个 ServerArgs 字段，本树已不再访问。其二，修后进入
+模型构建，`Load weight begin` 之后停在 `hcu_sglang/layers/moe/topk_source.py:846`：
+`TypeError: TopKConfig.__init__() got an unexpected keyword argument
+'num_fused_shared_experts'`。`hcu_sglang/layers/moe/routing.py` 在 HCU 上无条件用这份
+拷贝替换上游的 `TopK.__init__`、`forward_cuda`、`select_experts` 等，拷贝的底是上游
+v0.5.22 的 `topk.py`；v1.0.0 把 `TopKConfig.num_fused_shared_experts` 换成了
+`shared_experts`，并新增 `runner_backend`、`routing_method_type`、`layer_id`。按函数
+比对，拷贝所替换的 12 个函数里有 10 个上游与 HCU 两侧都改过。这一处未修：发布版权重
+没有加载成功；同一钩子对所有 MoE 模型生效，按代码路径它们都会停在这里，真卡上只在
+Qwen4-35B-A3B 观察到。
+
+本线首个请求路径仍停在 `hcu_sglang/prefill_admission.py:433`（见 #290），整模生成、
+吞吐和精度均未验证。对比报告中 dashhub 配方使用的 `--enable-dp-attention` 与
 `--disable-cuda-graph` 在 SGLang 1.0 已改名，由配方负责人处理。

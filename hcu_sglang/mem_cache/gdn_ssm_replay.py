@@ -69,9 +69,14 @@ def _validate_replay_mode(cfg):
         )
 
 
+def _dp_attention(cfg):
+    """Attention data parallelism under the name the host has: the former flag, or --attn-dp-size (SGLang 1.0)."""
+    return getattr(cfg, "enable_dp_attention", False) or getattr(cfg, "attn_dp_size", 1) > 1
+
+
 def validate_config(cfg):
     _validate_replay_mode(cfg)
-    if cfg.tp_size != 2 or cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.enable_dp_attention:
+    if cfg.tp_size != 2 or cfg.pp_size != 1 or cfg.attn_cp_size != 1 or _dp_attention(cfg):
         raise ValueError(f"{STRATEGY} requires TP2, PP1, attention CP1 and no DP attention")
     if cfg.page_size != 64:
         raise ValueError(f"{STRATEGY} requires --page-size 64")

@@ -82,6 +82,17 @@ class GdnSsmReplayTest(unittest.TestCase):
         replay.validate_config(config())
         replay.validate_config(config(speculative_algorithm="EAGLE"))
 
+    def test_dp_attention_is_read_under_the_name_the_host_has(self):
+        # SGLang 1.0 has no enable_dp_attention: attention DP is --attn-dp-size there. With the flag absent, every
+        # --enable-gdn-ssm-replay launch stopped with AttributeError in validate_resolution (1.0.0 image, 2026-12-17).
+        modern = {name: value for name, value in vars(config()).items() if name != "enable_dp_attention"}
+        replay.validate_config(SimpleNamespace(**modern, attn_dp_size=1))
+        for overrides in ({"attn_dp_size": 2}, {"attn_dp_size": 2, "enable_dp_attention": False}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, "no DP attention"):
+                replay.validate_config(SimpleNamespace(**(modern | overrides)))
+        with self.assertRaisesRegex(ValueError, "no DP attention"):
+            replay.validate_config(config(enable_dp_attention=True))
+
     def test_radix_policy_is_validated_without_rewriting(self):
         for overrides in (
             {"mamba_radix_cache_strategy": "extra_buffer"},
