@@ -172,12 +172,11 @@ def __init__(
     else:
         # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
         topk_kwargs = dict(
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            top_k=config.num_experts_per_tok,
             layer_id=self.layer_id,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=True,
             num_expert_group=config.n_group,
-            num_fused_shared_experts=self.num_fused_shared_experts,
             topk_group=config.topk_group,
             scoring_func=config.scoring_func,
             correction_bias=self.gate.e_score_correction_bias,
@@ -213,6 +212,13 @@ def __init__(
                 ),
             )
         self.topk = N0.TopK(**topk_kwargs)
+        self.topk.bind_runner_backend(
+            self.experts.runner_backend,
+            routing_method_type=self.experts.routing_method_type,
+        )
+        self.routed_scaling_factor_fused_in_topk = (
+            N0.is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
+        )
 
     self.shared_experts_is_int8 = False
     self.shared_experts_is_fp8 = False

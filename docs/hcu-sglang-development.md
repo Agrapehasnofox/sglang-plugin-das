@@ -6702,3 +6702,9 @@ target(s) absent in this SGLang build` 中。已变与已删的 141 个里只有
 - BW1100 96 GiB，镜像 SGLang 1.0.0，FA3，page size 64。Qwen3-30B-A3B TP1 FP16、Qwen3-32B TP2 BF16 均用 E4M3 KV、默认 scale 1.0；各 13 个基础/前缀/并发和 36 个跨页边界请求通过，Prefill/Decode Graph 开启。Qwen3-VL-4B-Instruct BF16 TP1 15/15，含红蓝纯色图片，运行时未开启 Prefill Graph。三者健康检查 200。FA 接口 7 项、路由定向 2 项通过。
 - 验证范围不含 VL TP4、复杂视觉、其他 MoE 架构、正式精度与性能；不是全量 CI。复现记录在容器 debug/20261217-models。
 - 集成复测：保留 #296 路由后，Qwen3-30B-A3B 使用相同配置重启，基础与并发 13/13、跨页 36/36，健康检查 200。其余模型的结果来自集成前。
+
+## Kimi K2.7 Code：HCU 自动选择 W4A16 MoE
+
+SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路由专家数并绑定专家后端。MLA 初始化同步 CP decode 的延迟归约配置。HCU 以 CUDA 平台语义运行时，compressed-tensors 的自动分支可能选择 CUDA Marlin。插件复用上游 Triton 支持判定，仅对 pack-quantized、无输入量化的静态对称 INT4 分组权重（32/128、无 actorder）在 auto 下选择 WNA16 Triton；保留显式选择和原 W4A8 路由。
+
+验证：BW1100 TP2 使用真实前两层权重，显式 Triton 和 auto 均完成加载；运行 compressed_w4a8_int8 的分组路由、未命中回退及 W4A8 选择测试，3 项通过。另在 8×96 GiB BW1100 完成 61 层 TP8 加载、预热和两条对话冒烟验证（FP8 KV、关闭图模式）。未覆盖全模型精度、性能及分布式专家并行。

@@ -130,6 +130,34 @@ class CompressedW4A8Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires --moe-runner-backend triton"):
                 Q.around_get_moe_scheme(Mock(), config, torch.nn.Module(), "model.layers.0.mlp.experts")
 
+    def test_group_int4_auto_uses_triton_only_on_supported_hcu(self):
+        from sglang.srt.layers.moe import MoeRunnerBackend
+
+        for hcu, backend, size, expected in (
+            (True, MoeRunnerBackend.AUTO, 32, True),
+            (True, MoeRunnerBackend.AUTO, 128, True),
+            (True, MoeRunnerBackend.AUTO, 64, False),
+            (False, MoeRunnerBackend.AUTO, 32, False),
+            (True, MoeRunnerBackend.TRITON, 32, False),
+        ):
+            config = quant_config()
+            entry = next(iter(config.target_scheme_map.values()))
+            entry["input_activations"] = None
+            entry["weights"] = QuantizationArgs(
+                num_bits=4, type="int", strategy="group", group_size=size, symmetric=True,
+            )
+            original = Mock(return_value="original")
+            with self.subTest(hcu=hcu, backend=backend, size=size), patch.object(
+                Q, "is_hcu", return_value=hcu
+            ), patch("sglang.srt.layers.moe.get_moe_runner_backend", return_value=backend):
+                result = Q.around_get_moe_scheme(original, config, torch.nn.Module(), "model.layers.0.mlp.experts")
+                if expected:
+                    self.assertIsInstance(result, Q.CompressedTensorsWNA16TritonMoE)
+                    original.assert_not_called()
+                else:
+                    self.assertEqual(result, "original")
+                    original.assert_called_once()
+
     def test_missed_guard_retains_original(self):
         layer = torch.nn.Module()
         for change in ("fp8", "w8", "group", "no_activation", "ignored"):

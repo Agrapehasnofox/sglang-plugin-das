@@ -114,6 +114,10 @@ def __init__(
     self._hcu_glm_gemm = C._is_hcu and model_matches(config) and N0.envs.SGLANG_GLM_HCU_GEMM.get()
     attn_tp_size = N0.get_parallel().attn_tp_size
     self.use_dsa = N0.is_deepseek_dsa(config)
+    self.defer_cp_decode_attn_tp = (
+        self.use_dsa and q_lora_rank is not None and not reduce_results
+        and N0.can_defer_cp_decode_attn_tp()
+    )
     self.dcp_size = (
         1
         if (is_nextn and self.use_dsa and not C._is_hcu)
@@ -241,6 +245,8 @@ def __init__(
         prefix=N0.add_prefix("o_proj", prefix),
         parallel_group="attn_tp",
     )
+    if self.q_lora_rank is not None:
+        N0.configure_cp_decode_attn_tp(self.o_proj, defer_all_reduce=self.defer_cp_decode_attn_tp)
     self.kv_a_layernorm = N0.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
     from hcu_sglang.layers.fused_rms_quant import (
         is_lightop_sglang_mla_qkv_a_rms_quant_available,

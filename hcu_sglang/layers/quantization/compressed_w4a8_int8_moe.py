@@ -11,6 +11,7 @@ from torch.nn import Parameter
 
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16_moe import (
     CompressedTensorsWNA16MoE,
+    CompressedTensorsWNA16TritonMoE,
 )
 
 from hcu_sglang.utils.detection import is_hcu
@@ -18,7 +19,7 @@ from hcu_sglang.utils.detection import is_hcu
 logger = logging.getLogger(__name__)
 
 
-def _channel_int4_token_int8(config, layer, prefix):
+def _packed_moe_scheme(config, layer, prefix):
     if config.quant_format != "pack-quantized" or prefix is None:
         return None
     config._add_fused_moe_to_target_scheme_map()
@@ -29,7 +30,10 @@ def _channel_int4_token_int8(config, layer, prefix):
     scheme = schemes[0]
     if scheme is None or any(item != scheme for item in schemes[1:]):
         return None
-    weight, activation = scheme.get("weights"), scheme.get("input_activations")
+    return scheme
+
+
+def _channel_int4_token_int8(weight, activation):
     if weight is None or activation is None:
         return None
     if not (
@@ -46,10 +50,22 @@ def _channel_int4_token_int8(config, layer, prefix):
 
 
 def around_get_moe_scheme(original, config, layer, layer_name=None):
-    weight = _channel_int4_token_int8(config, layer, layer_name) if is_hcu() else None
-    if weight is None:
+    scheme = _packed_moe_scheme(config, layer, layer_name) if is_hcu() else None
+    if scheme is None:
         return original(config, layer, layer_name)
-    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
+    weight, activation = scheme.get("weights"), scheme.get("input_activations")
+    from sglang.srt.layers.moe import get_moe_runner_backend
+
+    if (
+        weight is not None and activation is None and not weight.dynamic
+        and config._is_wna16_triton_moe_supported(weight)
+        and get_moe_runner_backend().is_auto()
+    ):
+        logger.info("Using CompressedTensorsWNA16TritonMoE for %s (HCU auto)", layer_name)
+        return CompressedTensorsWNA16TritonMoE(config, weight_quant=weight)
+    if _channel_int4_token_int8(weight, activation) is None:
+        return original(config, layer, layer_name)
+    from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.runtime_context import get_parallel
 
     backend = get_moe_runner_backend()
