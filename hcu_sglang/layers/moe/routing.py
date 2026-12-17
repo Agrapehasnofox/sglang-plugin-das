@@ -21,7 +21,7 @@ def register_hooks():
         ("sglang.srt.layers.moe.topk.biased_grouped_topk_gpu", T.biased_grouped_topk_gpu),
         ("sglang.srt.layers.moe.topk._post_process_topk_ids", T._post_process_topk_ids),
         ("sglang.srt.layers.moe.topk.select_experts", T.select_experts),
-        ("sglang.srt.layers.moe.topk.precomputed_topk_postprocess_is_noop", T.precomputed_topk_postprocess_is_noop),
+        ("sglang.srt.layers.moe.topk.can_postprocess_precomputed_topk", T.can_postprocess_precomputed_topk),
         ("sglang.srt.layers.moe.topk.TopK.__init__", T.TopK.__init__),
         ("sglang.srt.layers.moe.topk.TopK.forward_cuda", T.TopK.forward_cuda),
         ("sglang.srt.layers.moe.topk.TopK.forward_npu", T.TopK.forward_npu),

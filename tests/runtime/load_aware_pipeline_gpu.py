@@ -27,7 +27,10 @@ class LoadAwarePipelineGpuTests(unittest.TestCase):
         config=S(moe=S(moe_a2a_backend='deepep',ep_dispatch_algorithm='load_aware',enable_waterfill=False,ep_num_redundant_experts=4,enable_eplb=True,init_expert_location='trivial'))
         parallel=S(moe_ep_size=2,moe_ep_rank=0,moe_ep_group=None,tp_group=None)
         resources=S(lplb_solvers={})
-        for module,name,value in [(I,'get_global_expert_location_metadata',metadata),(O,'get_global_expert_location_metadata',metadata),(O,'get_exec',config),(O,'get_parallel',parallel),(R,'get_exec',config),(R,'get_parallel',parallel),(L,'get_resources',resources),(N,'get_resources',resources),(T,'get_exec',config),(H,'get_exec',config),(T,'get_parallel',parallel),(H,'get_parallel',parallel),(T,'get_server_args',object()),(T,'get_moe_a2a_backend',U.MoeA2ABackend.DEEPEP),(U,'get_moe_a2a_backend',U.MoeA2ABackend.DEEPEP),(T,'get_moe_runner_backend',U.MoeRunnerBackend.DEEP_GEMM),(T,'get_deepep_mode',U.DeepEPMode.LOW_LATENCY),(T,'is_allocation_symmetric',False)]:
+        # since SGLang 1.0 the routers take the shared-expert layout from the model
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        model=S(shared_experts=SharedExpertsConfig())
+        for module,name,value in [(I,'get_global_expert_location_metadata',metadata),(O,'get_global_expert_location_metadata',metadata),(O,'get_exec',config),(O,'get_parallel',parallel),(R,'get_exec',config),(R,'get_parallel',parallel),(L,'get_resources',resources),(N,'get_resources',resources),(T,'get_exec',config),(H,'get_exec',config),(T,'get_parallel',parallel),(H,'get_parallel',parallel),(T,'get_model',model),(H,'get_model',model),(T,'get_server_args',object()),(T,'get_moe_a2a_backend',U.MoeA2ABackend.DEEPEP),(U,'get_moe_a2a_backend',U.MoeA2ABackend.DEEPEP),(T,'get_moe_runner_backend',U.MoeRunnerBackend.DEEP_GEMM),(T,'get_deepep_mode',U.DeepEPMode.LOW_LATENCY),(T,'is_allocation_symmetric',False)]:
             stack.enter_context(patch.object(module,name,return_value=value))
         recorder=S(on_select_experts=lambda **kw:None)
         for module in [T,H]:stack.enter_context(patch.object(module,'get_global_expert_distribution_recorder',return_value=recorder))
@@ -60,7 +63,8 @@ class LoadAwarePipelineGpuTests(unittest.TestCase):
         from sglang.srt.utils import is_hip
         stack,solver,info,physical=self.fixture()
         with stack,torch.device('cuda'):
-            obj=N.HashTopK(2,4,0,3,layer_id=0)
+            # since SGLang 1.0 HashTopK takes vocab_size as a keyword and topk counts routed experts only
+            obj=N.HashTopK(2,4,vocab_size=3,routed_scaling_factor=3,layer_id=0,is_draft=False)
             obj.tid2eid.copy_(torch.tensor([[0,1],[2,3],[0,0]],device='cuda',dtype=torch.int32))
             logits=torch.randn(3,4,device='cuda');inputs=torch.arange(3,device='cuda',dtype=torch.int64)
             count=torch.tensor(2,device='cuda',dtype=torch.int32)

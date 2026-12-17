@@ -6565,3 +6565,117 @@ Qwen4-35B-A3B 观察到。
 本线首个请求路径仍停在 `hcu_sglang/prefill_admission.py:433`（见 #290），整模生成、
 吞吐和精度均未验证。对比报告中 dashhub 配方使用的 `--enable-dp-attention` 与
 `--disable-cuda-graph` 在 SGLang 1.0 已改名，由配方负责人处理。
+
+## 2026-12-17 路由拷贝对齐 SGLang 1.0.0
+
+基于 `release/sglang_v1.0.0` 的 `e356301`，上游 v1.0.0 为 `168f85b3`。上一章留下的断点：
+`hcu_sglang/layers/moe/routing.py` 在 HCU 上把 `topk_source.py`、`hash_topk_source.py`
+的 12 个属性挂到上游路由模块上，拷贝的底是上游 v0.5.22 的 `topk.py`、`hash_topk.py`，
+在 1.0.0 镜像上 MoE 模型停在模型构建（`TypeError: TopKConfig.__init__() got an
+unexpected keyword argument 'num_fused_shared_experts'`）。本次以 v1.0.0 的两个文件为底，
+把 HCU 相对 v0.5.22 的改动逐函数搬过来，整文件替换拷贝；`routing.py` 只改一处目标名。
+12 个被替换的属性里有 10 个上游与 HCU 两侧都改过。
+
+逐行合并会留下四处文本合得上、语义已经坏了的地方，都改为以 v1.0.0 的函数文本重建：
+
+- `TopK.__init__`：模拟均衡（`SGLANG_SIMULATED_EXPERT_BALANCE`）的校验读 waterfill
+  开关，v1.0.0 把这个开关挪到 `get_model().shared_experts` 之后一行才赋值。
+- `_post_process_topk_ids`、`select_experts`：v1.0.0 把局部变量 `num_fused_shared_experts`
+  改名为 `num_shared_topk_slots`，HCU 行按新名跟随。
+- `precomputed_topk_postprocess_is_noop` 改名为 `can_postprocess_precomputed_topk`，钩子
+  目标与[来源对齐清单](../tests/contracts/hcu_source_alignment_targets.json) 同步；HCU 对
+  它的附加条件（模拟均衡开启时返回 False）保留。
+- `select_experts` 经局部别名 `_biased_topk` 调用四个后端实现：HCU 行里这个调用的关键字
+  一并跟了局部变量的新名，被调函数的形参却仍叫 `num_fused_shared_experts`，真卡上
+  `routing_gpu` 3 项红（`TypeError: … unexpected keyword argument 'num_shared_topk_slots'`）。
+  关键字保持被调函数的形参名；对账测试为此加一项（见下）。
+
+有意丢弃的只有三条 `ImportError` 包装，它们包着的 `trtllm_lora_temp`、JIT Kimi 融合门和
+`eplb_map_record_fused` 在 v1.0.0 的这些路径上已不再到达。`TopKConfig`、
+`StandardTopKOutput` 等类型不再在拷贝里定义，改为从上游模块取别名（`TopKConfig =
+N.TopKConfig`），路由输出类型只此一份。
+
+审计按行多重集合比对：`topk_source.py` 3255 行（v1.0.0 上游 2678 行），HCU 增量
++754/−151 行全部在，缺的 7 行即上面三条包装；上游 v1.0.0 新增行缺 24 行，是类型定义换成
+别名、CUDA 分支的 LP 段换成 HCU 变体；上游已删行回流 0；拷贝相对 v1.0.0 上游 +732/−155 行。
+`hash_topk_source.py` 343 行（上游 296 行），对上游的差恰好是 HCU 增量 +58/−11。两份拷贝读取而未绑定的名字 0、
+v1.0.0 已没有的导入 0、调用关键字越界 0、读取 v1.0.0 没有的 `TopKConfig` 字段 0。
+`multimodal/dsv41/vl_routing.py` 从拷贝导入 7 个名字、按关键字调用 `_post_process_topk_ids`，
+均仍在且签名未变（静态核对，DSV4.1 未运行）。
+
+测试三部分。`tests/test_topk_source_parity.py`（新增）只读已安装的上游源码、不导入：
+拷贝与上游共有的函数签名一致，只多出 HCU 自己带默认值的参数；`TopKConfig` 只用上游有的
+字段构造和读取；12 个挂钩目标上游与拷贝都有且已声明；无未绑定名；拷贝调用自己的函数时
+（含经局部别名的调用）只传被调函数收下的关键字和位置参数。以 v1.0.0 源码为准，旧拷贝 8 项
+里 5 项红，新拷贝 8 项通过。`tests/runtime/routing_cpu.py`、`routing_gpu.py`
+随 v1.0.0 的接口改写：共享专家布局取自 `get_model().shared_experts`，`HashTopK` 的 topk
+只数路由专家，`is_draft` 取代范围开关。`tests/runtime/topk_differential_gpu.py`（新增）：
+同一批输入分别走上游函数和挂钩后的模块，选中的专家及权重须一致。上游参照在挂钩前取自
+已安装模块并存进容器（`HookRegistry` 会把仍持有被替换函数的模块属性一并改写，`reset()`
+不还原），跑参照时把 12 个上游属性放回原位——上游 `TopK.forward_cuda` 按模块全局名调
+`select_experts`，不还原比的是拷贝对拷贝。上游自己的内核路径在这块卡上跑不了的用例按
+跳过处理并写明报错，不计为通过。
+
+真卡（nmz26，BW1100 两张卡，1.0.0 回归镜像，本树优先于镜像内的插件）：
+
+| 轮 | 树 | 结果 |
+|---|---|---|
+| q4g1 | 发版线 + 重建的拷贝（差分测试修正前） | 对账 8 过；`routing_cpu` 7 过；`routing_gpu` 8 过；差分 6 过 2 败；填充 2 过；DSV4 算子 6 过；负载感知流水 2 过 |
+| q4h1 | 同上 + 差分测试两处修正 | 差分 8 过、0 跳过：上游参照在卡上实际跑通 |
+| q4g1 对照 | 发版线原拷贝跑同一批新测试 | `routing_cpu` 4 败 3 过；`routing_gpu` 7 败 1 过；差分在收集期即错（`module 'sglang.srt.layers.moe.topk' has no attribute 'precomputed_topk_postprocess_is_noop'`） |
+
+差分的两处修正都在测试里：`HashTopK` 取错了模块；"挂钩前取到的上游函数"这条守卫按函数名
+判断，被 torch.compile 包装过的函数换了名字，改为按所在文件判断。
+
+整模型两轮。发布版权重的 Qwen4-35B-A3B（dashhub-143 参数，TP2）越过模型构建与权重加载
+（`Load weight end`，34.43 GB），此后停在另一份拷贝，见下一章。图捕获下的运行另用 4 层、
+8 专家、top-2 的 Qwen3MoE 小配置（随机权重，`--load-format dummy`）验证：模型构建、prefill
+图捕获 42 档（122 s）、decode 图捕获 bs 1–48、`Application startup complete` 均完成；就绪后
+调度器第一轮即停在本线既有的终点 `hcu_sglang/prefill_admission.py:433`（#290 已记），
+整模生成、吞吐与精度仍未验证。
+
+未覆盖：[来源对齐清单](../tests/contracts/hcu_source_alignment_targets.json) 的 `official_sha`
+仍记上游 v0.5.22（`baa9befa`），清单本身没有对 1.0.0 重出；main 上的两份拷贝仍是 v0.5.22
+版，随 1.0.0 适配挑回 main 时带上这一章的拷贝与测试。
+
+## 2026-12-17 Mamba 池拷贝对齐 SGLang 1.0.0
+
+上一章的发布版权重越过模型构建后停在 `hcu_sglang/mem_cache/mamba_pool.py:536`：
+`TypeError: __init__() got an unexpected keyword argument 'replayssm_request_ring'`。
+`mamba_pool.py` 在 HCU 上用自己的 `MambaPool.__init__`、`_should_fuse_slot_ops`、
+`conv_window_dedup_enabled` 盖住上游的同名函数（以 `types.FunctionType` 绑进上游模块的
+命名空间执行），构造函数的底是上游 v0.5.22；v1.0.0 加了 `replayssm_request_ring`、
+`allocate_intermediate_ssm` 两个参数，并设 `self.replayssm_request_ring` 供注意力后端读。
+
+做法同上一章：以 v1.0.0 的构造函数为底，把 HCU 相对 v0.5.22 的 8 处改动（GDN SSM 重放、
+HCU 的 KDA 重放路径）搬过来，脚本逐处精确替换，每处必须恰好命中一次。对拷贝 +43/−16 行，
+恰是上游两个 tag 之间的改动量；HCU 增量合并前后都是 +37/−5，没有丢行。两侧改到同一行的
+只有一处——逐 draft 的中间态 SSM 缓存开关，GDN 重放开启或调用方不分配时都不分配——取并集。
+另两个函数上游在两个 tag 之间没有变化。
+
+`tests/test_mamba_pool_source_parity.py`（新增）同样只读已安装的上游源码、不导入：模块里的
+三份拷贝签名与上游一致；构造函数设到 `self` 上的属性不缺上游的任何一项（只对签名的话，
+属性没设会晚一步才在注意力后端里炸）；三个挂钩目标在来源对齐清单里。1.0.0 镜像上旧拷贝
+2 败 1 过，新拷贝 3 过。发布版权重的 Qwen4-35B-A3B 越过池构造（`Mamba Cache is allocated.
+max_mamba_cache_size: 705`，GDN 重放下中间态缓存 0.00 GB；`KV Cache is allocated`）。
+上游 v1.0.0 两个新参数背后的 ReplaySSM 路径、HCU 的 KDA 重放路径没有运行。
+
+下一处断点没有修：`hcu_sglang/layers/attention/linear/kda_backend.py:1231` 读
+`pool.mamba_translate_is_fusable`，这是上游 v0.5.22 `HybridReqToTokenPool` 的属性，v1.0.0
+已删。插件的线性注意力后端是上游方法级的整套拷贝（该文件 2200 行），上游
+`layers/attention/linear/` 在两个 tag 之间改了 21 个文件、+2129/−358 行，属于 fork 特性对
+v1.0.0 的语义适配，与 `prefill_admission.py:433` 同类。混合线性注意力的模型（发布版权重的
+Qwen4-35B-A3B、Qwen3.5/3.6-35B-A3B、Qwen3.8-Flash-Next）在这条线上都停在注意力后端初始化，
+到不了图捕获。
+
+顺带做了一次签名审计（本机，只读两个 tag 的源码，脚本不入仓）：来源对齐清单的 890 个
+挂钩目标里，对 v1.0.0 签名未变 649、已变 113、上游已删 28，另有 100 个在 v0.5.22 上也解析
+不到（条件定义或别名导出的名字）。已删的 28 个里 17 个出现在启动日志的 `skipped 29 hook
+target(s) absent in this SGLang build` 中。已变与已删的 141 个里只有 53 个能在字面量写目标名
+的 `HookRegistry.register` 调用里对上钩子类型（AROUND 31、REPLACE 20、AFTER 4），其余经
+循环拼接登记，静态对不上。字面量登记的 REPLACE 里有 4 个替换函数缺上游 v1.0.0 的参数：
+`PrefillBootstrapQueue.__init__`（`draft_kv_ring`）、
+`SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk`（`allow_send`）、
+`DeepEPDispatcher.__init__`（`runner_backend`）、`BufferModePipeline.__init__`（第二个位置
+参数改名，另加 `further_window_components`）。这四处都没有动：PD 分离、DeepEP、SWA 三条
+路径本轮验证不了，签名之外是否还有属性级的漂移也没有查。

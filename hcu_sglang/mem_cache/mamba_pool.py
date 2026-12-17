@@ -37,6 +37,8 @@ def __init__(
     linear_replayssm_cache_len: int = 16,
     envelope_layout: bool = False,
     enable_linear_replayssm_spec: bool = False,
+    replayssm_request_ring: bool = False,
+    allocate_intermediate_ssm: bool = True,
 ):
     from hcu_sglang.mem_cache import gdn_ssm_replay
 
@@ -78,6 +80,7 @@ def __init__(
         enable_linear_replayssm_spec and cache_params.is_kda
     )
     _replayssm_on = enable_linear_replayssm or enable_linear_replayssm_spec
+    self.replayssm_request_ring = False
 
     # for disagg with nvlink
     self.enable_custom_mem_pool, self.custom_mem_pool, _ = (
@@ -165,12 +168,34 @@ def __init__(
             hv, v_dim, k_dim = temporal_state_shape
             h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
             L = linear_replayssm_cache_len
-            # GDN speculative replay is request-lifetime scratch. Size it by
-            # active requests instead of every persistent radix-cache slot.
+            if enable_linear_replayssm_spec and not cache_params.is_kda:
+                # The GDN verify writes its window at ring positions
+                # [write_pos, write_pos + T) and drops stores past L; the
+                # commit folds early enough to keep the window inside the
+                # ring only if a whole window fits. The compact commit
+                # reduces over the whole ring with tl.dot, which needs at
+                # least 16 positions.
+                if L & (L - 1) != 0:
+                    raise ValueError(
+                        "spec-verify ring length --linear-replayssm-cache-len "
+                        f"must be a power of two, got {L}"
+                    )
+                min_len = max(16, speculative_num_draft_tokens or 0)
+                if L < min_len:
+                    raise ValueError(
+                        "spec-verify ring too small: --linear-replayssm-cache-len "
+                        f"{L} < {min_len} (at least 16 and the draft tokens, "
+                        f"{speculative_num_draft_tokens})"
+                    )
+            # GDN speculative replay is request-lifetime scratch, indexed by
+            # request row. KDA stays on every mamba slot unless host-only
+            # checkpoints index its ring by request row too.
+            self.replayssm_request_ring = bool(
+                enable_linear_replayssm_spec
+                and (not cache_params.is_kda or replayssm_request_ring)
+            )
             num_slots = (
-                spec_state_size + 1
-                if enable_linear_replayssm_spec and not cache_params.is_kda
-                else size + 1
+                spec_state_size + 1 if self.replayssm_request_ring else size + 1
             )
             # Decode records follow the SSM dtype. Spec-verify compact d/k
             # records follow the activation dtype; g stays fp32.
@@ -231,13 +256,13 @@ def __init__(
                         raise ValueError(
                             f"spec-verify ring length must be a power of two, got {L}"
                         )
-                    if (
-                        speculative_num_draft_tokens is not None
-                        and L < 2 * speculative_num_draft_tokens
-                    ):
+                    # Fold-every-commit restarts at offset zero, so needs one window.
+                    min_ring_len = (speculative_num_draft_tokens or 0) * (
+                        1 if self.replayssm_spec_fold else 2
+                    )
+                    if L < min_ring_len:
                         raise ValueError(
-                            f"spec-verify ring too small: {L} < "
-                            f"2 * {speculative_num_draft_tokens} (early-flush margin)"
+                            f"spec-verify ring too small: {L} < {min_ring_len}"
                         )
                 replayssm_rawv = torch.zeros(
                     size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
@@ -285,7 +310,7 @@ def __init__(
             # KDA verify kernel takes intermediate_states_buffer=None (skips the
             # per-step write, CACHE_INTERMEDIATE_STATES=False) and the commit
             # replays the ring into the checkpoint instead. This is the memory win.
-            if enable_linear_replayssm_spec or log_replay:
+            if enable_linear_replayssm_spec or log_replay or not allocate_intermediate_ssm:
                 intermediate_ssm_state_cache = None
             else:
                 intermediate_ssm_state_cache = torch.zeros(
@@ -311,9 +336,10 @@ def __init__(
             # logical shape [num_layers, size+1, draft_tokens, dim, K-1] where
             # step `t`'s window is the slice shared[..., :, t:t+K-1]. This
             # halves the conv-intermediate footprint (D*(K-1) -> D+K-2 columns)
-            # with no numerical change: both the conv kernel write (idempotent
-            # overlapping stores) and `fused_conv_window_scatter_with_mask`
-            # consume the view through its strides.
+            # with no numerical change: both the conv kernel write (one tile
+            # store per row for width-4 chains, idempotent overlapping stores
+            # otherwise) and `fused_conv_window_scatter_with_mask` consume the
+            # view through its strides.
             #
             # Dedup the sliding-window conv-intermediate only when it is safe:
             # CUDA + a linear draft chain (topk <= 1). NPU/CPU and EAGLE tree
@@ -423,7 +449,8 @@ def __init__(
         if _replayssm_on:
             logger.info(
                 f"GDN ReplaySSM ring buffers allocated "
-                f"(record_len={record_len}, fold={self.replayssm_spec_fold}): "
+                f"(record_len={record_len}, fold={self.replayssm_spec_fold}, "
+                f"slots={num_slots}, request_ring={self.replayssm_request_ring}): "
                 f"d={get_tensor_size_bytes(replayssm_d) / GB if replayssm_d is not None else 0.0:.3f}GB, "
                 f"k={get_tensor_size_bytes(replayssm_k) / GB if replayssm_k is not None else 0.0:.3f}GB, "
                 f"g={get_tensor_size_bytes(replayssm_g) / GB:.3f}GB "

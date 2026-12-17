@@ -63,7 +63,8 @@ class TestDsv41FusedStaticRemapPad(unittest.TestCase):
         ids = torch.randint(0, 384, (16, 6), device=device, dtype=torch.int32)
         weights = torch.ones((16, 6), device=device, dtype=torch.float32)
         n_valid = torch.tensor([12], device=device, dtype=torch.int32)
-        cfg = TopKConfig(top_k=6, num_fused_shared_experts=0)
+        # since SGLang 1.0 the shared-expert count is not a TopKConfig field (it comes from the model)
+        cfg = TopKConfig(top_k=6)
         from sglang.srt.layers.moe.topk import _post_process_topk_ids
 
         orig_remap = topk_source.is_expert_remapping_enabled
