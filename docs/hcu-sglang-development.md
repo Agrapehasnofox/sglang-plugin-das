@@ -74,6 +74,7 @@
 - [2026-12-17 DeepSeek-V4.1 Flash 1017 的 IFB 和 PD 分离适配](#2026-12-17-deepseek-v41-flash-1017-的-ifb-和-pd-分离适配)
 - [2026-12-18 DeepSeek-V4.1 的 CP8 分层预填充](#2026-12-18-deepseek-v41-的-cp8-分层预填充)
 - [2026-12-17 SGLang 1.0.0 的 GLM 分离与 KVStorage](#2026-12-17-sglang-100-的-glm-分离与-kvstorage)
+- [2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容](#2026-12-18-dsa-backend-q8kv8-env-100-兼容)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -7450,3 +7451,13 @@ AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时�
 4. `hook_guard.register_once()` 在空表且零写入时失败，允许在 `reset()` 或 `clear()` 后重试。部分写入和缺少 `_hooks` 的情况仍受重复注册保护。
 
 对照官方 SGLang 1.0.0 源码核查槽位、建池及注册表复位流程。本地 Torch CPU 环境通过 GLM 运行时、AROUND Hook、Hook 保护和工具契约共 50 项测试。工具契约在临时仓库中以本地对象复制和 `update-ref` 准备引用，保留原断言。另用官方 `forward_state_slots` 核对两种池、显式传槽与请求行开关的 8 种组合。L0 和离线导览检查通过。全仓测试受本地依赖限制，未执行 HCU 多卡、设备图回放和端到端精度验证。
+
+## 2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容
+
+承接 GLM-5.2-Channel-INT4-w4a8 起服。现象：DSA backend 构造阶段报 `AttributeError: 'Envs' object has no attribute 'SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH'`。
+
+- 原因：`current_dsa/backend.py` 读取 `SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH` 与 `SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION` 两个 Q8KV8 开关，但这两个 HCU 专用 env 未在 sglang 1.0.0 的 `envs` 注册（插件只在 backend 引用、未在 `environ.py` 注册）。
+- 修改：`hcu_sglang/environ.py` 的 `_ENV_SPECS` 增补 `SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH`、`SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION`（均为 `EnvBool` 默认 `False`），由 `register_envs()` 安装到 `Envs`。
+- 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_q8kv8_env_fields_are_registered`，校验两个字段注册且默认 False。
+- 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
+- 未验证：Q8KV8 prefill 实际命中及 GLM-5.2 INT4 全链路精度。

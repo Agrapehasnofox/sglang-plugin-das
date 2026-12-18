@@ -293,6 +293,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_USE_LINEAR_BF16_FP32_USE_BLASLT": (EnvBool, False),
     "SGLANG_USE_OPT_CAT": (EnvBool, False),
     "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION": (EnvBool, False),
 }
 
 _HCU_DEFAULT_OVERRIDES: dict[str, tuple[type, Any]] = {
