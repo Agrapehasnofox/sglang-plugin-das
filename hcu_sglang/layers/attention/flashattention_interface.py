@@ -82,6 +82,20 @@ def _restore_hcu_cache_layout(k_cache: torch.Tensor, v_cache: torch.Tensor):
     )
 
 
+def _needs_even_pa_rows(q, k_cache, v_cache, page_size, heads_k, batch, length):
+    if not (
+        page_size == 64 and q.ndim == 3 and k_cache.ndim == v_cache.ndim == 4
+        and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+        and q.shape[-1] == k_cache.shape[-1] == v_cache.shape[-1] == 128
+        and length is not None and 1 < length < 16 and length % 2
+        and batch > 0 and q.shape[0] == batch * length and heads_k > 0
+    ):
+        return False
+    group, remainder = divmod(q.shape[1], heads_k)
+    rows = length * group
+    return remainder == 0 and rows % 2 == 1 and 32 < rows and rows + group <= 64
+
+
 def flash_attn_with_kvcache(
     q,
     k_cache,
@@ -170,6 +184,21 @@ def flash_attn_with_kvcache(
         # default path ([4,64,2,16] read as 64 heads / page 2) and the
         # kernel then attends to wrong keys/positions.
         kv_layout = "bhsd" if _layout_enabled() else "bshd"
+        batch = cu_seqlens_q.numel() - 1
+        pad_query = (
+            causal and not return_softmax_lse and page_table is not None
+            and _needs_even_pa_rows(
+                q, k_cache, v_cache, page_size,
+                k_cache.shape[1 if kv_layout == "bhsd" else 2], batch, max_seqlen_q,
+            )
+        )
+        if pad_query:
+            packed = q.unflatten(0, (batch, max_seqlen_q))
+            q = torch.cat((torch.zeros_like(packed[:, :1]), packed), dim=1).flatten(0, 1)
+            max_seqlen_q += 1
+            cu_seqlens_q = torch.arange(
+                batch + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device
+            ) * max_seqlen_q
         _note_fa("fa_varlen_" + kv_layout)
         result = hcu_flash_attn_varlen_func(
             q=q,
@@ -191,6 +220,8 @@ def flash_attn_with_kvcache(
             v_descale=v_descale,
             layout=kv_layout,
         )
+        if pad_query:
+            result = result.unflatten(0, (batch, max_seqlen_q))[:, 1:].flatten(0, 1).contiguous()
         return _apply_out(result, out, return_softmax_lse)
 
     q_4d = q

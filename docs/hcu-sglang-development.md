@@ -6746,3 +6746,8 @@ SGLang 1.0.0 的 `expert_location.py` 用 `_compact_candidates` 和 `_nearest_ex
 `tools/build_guide.py` 重建及 `--check`、迁移计划快照检查、`ci/l0_gate.py` 和 `git diff --check` 通过。全量 `-m unittest discover -s tests -v` 从 412 项增至 416 项，前后均有 2 项失败、62 项报错和 64 项跳过，失败及报错用例名单相同。两处既有 AST 快照与 Indexer、SlimQuant 实现不符。缺少 torch、pytest、numpy 分别导致 58、2、1 项报错，另 1 项因沙箱禁止绑定本地端口而报错。
 
 本次使用标准库张量替身和源码契约检查。未验证真实 torch 张量、两个版本的完整运行时加载、设备执行、分布式服务或浏览器渲染。导览由工具生成，脱敏检查按新增内容和导览条目增量进行。
+## FA3 双 tile 分页注意力的奇数查询行（G 组）
+
+- 复现：SGLang 1.0.0、adapter 8d7ec4b、plugin 55c9f56、BW1100 TP2、flash_attn 2.8.4+dtk2610.torch2130.2612151946.gc4d69b。DeepSeek-R1-Distill-Qwen-32B 使用 BF16 Q/K/V、FA3、page 64，开启 HND 和 Triton VLLM FA 环境开关。两种图均捕获完成，启动预热在 breakable prefill 回放时报 `PA with two Q tiles requires an even number of query rows`。
+- 边界：每卡 Q/KV 头数 20/4，维度 128。实测等长 1～16 token 中 7、9、11 失败（每 KV 头 35、45、55 行）。仅对等长、因果、无 LSE 的 BF16 分页 varlen 调用，在双 tile 奇数行且补齐后仍不超过 64 行时，每条序列左补一个零查询并重建 Q 偏移，输出移除补行。右对齐的因果掩码保持原有位置，不改 KV、页表或实际 KV 长度。普通 decode 和不等长批次不变。
+- 检查：`python tests/runtime/flashattention_interface_cpu.py -v` 9/9。真卡对照 FP32 因果注意力，批量 1/2、查询长 5/7/8/9/11/12、前缀 0/1/63/64/337、BSHD/BHSD 共 120 组，最大绝对误差 0.01121 以内（阈值 0.03）。原配置预热通过，7/9/11 token 未缓存请求均走图并生成正确首都；中英文对话正常结束。未验证 BW1000、其他 wheel 版本或性能。

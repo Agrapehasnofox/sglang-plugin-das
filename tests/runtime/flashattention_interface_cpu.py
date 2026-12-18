@@ -11,6 +11,42 @@ from hcu_sglang.mem_cache import hcu_mha_pool as P
 
 
 class FlashAttentionInterfaceTests(unittest.TestCase):
+    def test_two_tile_pa_left_pads_each_sequence_without_changing_kv(self):
+        for hcu_layout in (False, True):
+            for length in (7, 9, 11):
+                q = torch.arange(2 * length, dtype=torch.bfloat16)[:, None, None].expand(-1, 20, 128)
+                kv = torch.empty(3, 64, 4, 128, dtype=q.dtype)
+                lens = torch.tensor([length, 64 + length], dtype=torch.int32)
+                table = torch.tensor([[0, 0], [1, 2]], dtype=torch.int32)
+                cu = torch.tensor([0, length, 2 * length], dtype=torch.int32)
+                out = torch.empty_like(q)
+                with (
+                    self.subTest(hcu_layout=hcu_layout, length=length),
+                    patch.object(F, "_layout_enabled", return_value=hcu_layout),
+                    patch("flash_attn.flash_attn_varlen_func", side_effect=lambda **kw: kw["q"] + 1) as wheel,
+                ):
+                    actual = F.flash_attn_with_kvcache(
+                        q, kv, kv, cache_seqlens=lens, page_table=table,
+                        cu_seqlens_q=cu, max_seqlen_q=length, causal=True, out=out,
+                    )
+                    call = wheel.call_args.kwargs
+                    self.assertEqual(call["max_seqlen_q"], length + 1)
+                    self.assertEqual(call["cu_seqlens_q"].tolist(), [0, length + 1, 2 * (length + 1)])
+                    self.assertEqual(cu.tolist(), [0, length, 2 * length])
+                    self.assertIs(call["seqused_k"], lens)
+                    self.assertIs(call["block_table"], table)
+                    self.assertEqual(call["k"].data_ptr(), kv.data_ptr())
+                    self.assertEqual(call["layout"], "bhsd" if hcu_layout else "bshd")
+                    self.assertIs(actual, out)
+                    torch.testing.assert_close(actual, q + 1)
+
+    def test_two_tile_pa_preserves_other_shapes(self):
+        kv = torch.empty(2, 64, 4, 128, dtype=torch.bfloat16)
+        for length, heads, total in ((1, 20, 2), (5, 20, 10), (8, 20, 16), (13, 20, 26),
+                                     (7, 24, 14), (9, 20, 16), (17, 20, 34)):
+            q = torch.empty(total, heads, 128, dtype=kv.dtype)
+            self.assertFalse(F._needs_even_pa_rows(q, kv, kv, 64, 4, 2, length))
+
     def test_fa3_dispatch_replaces_only_v3_for_both_layouts(self):
         from types import SimpleNamespace
         from hcu_sglang.layers.attention import flashattention_backend as backend
