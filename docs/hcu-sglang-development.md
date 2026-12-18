@@ -7057,3 +7057,10 @@ SGLang 1.0.0 的 Decode 预分配先调用 `commit_prealloc` 更新
 各自仅释放一次原有的 64 个 token。Python 3.12 下 KVStorage 25 项、
 AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时模拟了本机
 缺失的 AITER 兼容初始化。未在 DCU 上实测多机流式会话。
+
+## HCU MLA 在可分段预填充图中处理带前缀的请求
+
+- SGLang 1.0 的通用图分支选择吸收式 MLA，将位置编码与低秩 K 拼接。HCU 的 EXTEND 路径转交 FlashAttention，写 FP8 KV 时缺少单独的 RoPE 张量，首层即失败。
+- 调整 DeepSeek 后端选择和分块 MHA 核心：仅在非 CP、非推测的 HCU MLA 可分段预填充图中选择分块 MHA，按回放时实际行数和前缀执行注意力，补零其余输出。保留原有解码、普通预填充及其他后端路径。专家 GEMM 由独立 adapter 仓库处理。
+- 运行 `python tests/runtime/hcu_mla_prefill_graph.py -v`，分支和有效行测试 2/2 通过。Kimi-K2.7-Code INT4 两层 TP8、BF16、FP8 E4M3 KV、page 64，预填充图和解码图捕获通过；23、9300、9370 token 请求均生成 4 token，最后一次命中 9280 token 前缀。两层用例不验证语义。未覆盖 CP、推测解码、全量数据集及其他模型。
+- 完整模型 TP8 复测：保留 131072 上下文配置、8192 分块及预填充和解码图，8 个 TP rank 均记录 Marlin 两阶段 GEMM。默认聊天模板的问候、上下文记忆与算术、Python 函数、8728 token 跨块标记提取均正常停止。未压测最大上下文及 64 并发。

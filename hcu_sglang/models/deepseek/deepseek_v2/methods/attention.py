@@ -33,6 +33,7 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_f
 # their homes exist on every supported release.
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 
 # sglang v0.5.23 stopped re-exporting the kv-b LoRA corrections from forward_mla
 # (upstream now calls the home module) and gave the DSA paged dequant kernel its
@@ -1387,7 +1388,28 @@ def forward_normal_chunked_kv_prepare(
     )
 
 
-def forward_normal_chunked_kv_core(
+@eager_on_graph(True)
+def _bcg_chunked_mha(self, q, k, v, gate, output):
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    batch = get_forward_batch()
+    n = batch.global_num_token_non_padded_cpu
+    if n:
+        output[:n].copy_(_chunked_mha_core(
+            self, q[:n], k[:n], v[:n], batch, None if gate is None else gate[:n]
+        ))
+    output[n:].zero_()
+
+
+def forward_normal_chunked_kv_core(self, q, k, v, forward_batch, gate=None):
+    if is_in_breakable_cuda_graph() and self.current_attention_backend == "hcu_mla":
+        output = q.new_empty((q.shape[0], self.hidden_size))
+        _bcg_chunked_mha(self, q, k, v, gate, output)
+        return output
+    return _chunked_mha_core(self, q, k, v, forward_batch, gate)
+
+
+def _chunked_mha_core(
     self: N0.DeepseekV2AttentionMLA,
     q: N2.torch.Tensor,
     k: N2.torch.Tensor,
