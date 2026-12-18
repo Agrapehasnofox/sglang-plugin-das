@@ -24,10 +24,7 @@ def commit_mamba_states_after_verify(
     No-op for models without mamba-style state or backends without the
     commit hook.
     """
-    from sglang.srt.speculative.spec_utils import (
-        _verify_commit_step_indices,
-        relayed_commit_state_slots,
-    )
+    from sglang.srt.speculative.spec_utils import _verify_commit_step_indices
 
     model_runner = target_worker.model_runner
     if mambaish_config(model_runner.model_config) is None:
@@ -195,9 +192,14 @@ def commit_mamba_states_after_verify(
         )
 
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-        bs = accept_lens.shape[0]
         if state_slots is None:
-            state_slots = relayed_commit_state_slots(target_worker, batch)
+            state_slots = model_runner.attn_backend.forward_state_slots(
+                bs, batch.mamba_track_indices
+            )
+        ring_indices = None
+        if mamba_pool.replayssm_request_ring:
+            assert state_slots.ring is not None
+            ring_indices = state_slots.ring[:bs]
         state_batch_indices = state_slots.working[:bs]
         mamba_track_indices = (
             None if batch.mamba_track_indices is None else state_slots.track[:bs]
@@ -213,6 +215,7 @@ def commit_mamba_states_after_verify(
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             use_hcu_kda=mamba_pool.use_hcu_kda,
+            ring_indices=ring_indices,
             pending=getattr(mamba_pool, "replayssm_pending", None),
             state_batch_indices=state_batch_indices,
             accept_lens=accept_lens,  # incl. bonus token

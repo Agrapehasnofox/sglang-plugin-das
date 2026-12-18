@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import torch
-
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_spec
 
 
 def initialize_pool(
@@ -15,6 +15,7 @@ def initialize_pool(
         pool.use_hcu_kda_replayssm
         and envs.SGLANG_KDA_REPLAYSSM_DEFER_COMMIT.get()
         and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+        and not get_spec().speculative_adaptive
         and speculative_eagle_topk in (None, 1)
         and speculative_num_draft_tokens is not None
         and 2 <= speculative_num_draft_tokens <= 8
@@ -76,7 +77,7 @@ def after_init_mamba_pool(result, req_pool, *args, **kwargs):
         or getattr(req_pool, "enable_mamba_extra_buffer", False)
         or getattr(req_pool, "enable_mamba_extra_buffer_lazy", False)
         or kwargs.get("enable_mamba_extra_buffer")
-        or kwargs.get("replayssm_request_ring")
+        or pool.replayssm_request_ring
     ):
         return result
     initialize_pool(

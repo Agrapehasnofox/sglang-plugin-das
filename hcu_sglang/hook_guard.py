@@ -170,7 +170,7 @@ def register_once(callback, *, guard_targets=False) -> None:
                 _install_known_pair_filter(hook_registry)
             callback()
         except BaseException:
-            registry._hcu_registration = "failed"
+            registry._hcu_registration = "failed" if hooks is None or hooks else None
             raise
         finally:
             registry._hcu_registration_anchor = next(iter(hooks.items()), None) if hooks else None

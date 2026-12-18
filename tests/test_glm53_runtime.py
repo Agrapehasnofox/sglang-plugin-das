@@ -544,7 +544,10 @@ class Glm53RuntimeTests(unittest.TestCase):
             SGLANG_KDA_REPLAYSSM_DEFER_COMMIT=NS(get=lambda: True),
             SGLANG_KDA_USE_TILELANG_VERIFY=NS(get=tile),
         )
-        initialize = load_function(path, "initialize_pool", envs=flags, torch=Mock())
+        initialize = load_function(
+            path, "initialize_pool", envs=flags, torch=Mock(),
+            get_spec=lambda: NS(speculative_adaptive=False),
+        )
         after = load_function(path, "after_init_mamba_pool", initialize_pool=initialize)
         kernel = "hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify"
         with patch.dict(sys.modules, {kernel: NS(_HAS_TILELANG=True)}):
@@ -562,7 +565,7 @@ class Glm53RuntimeTests(unittest.TestCase):
                     temporal=NS(shape=(2, 32), device="cpu"),
                     replayssm_rawv=NS(shape=(2, 32, 4, width, 128)),
                 )
-                pool = NS(use_hcu_kda_replayssm=True, mamba_cache=state)
+                pool = NS(use_hcu_kda_replayssm=True, mamba_cache=state, replayssm_request_ring=False)
                 req = NS(
                     mamba_pool=pool,
                     mamba_allocator=NS(),
@@ -883,6 +886,9 @@ class Glm53RuntimeTests(unittest.TestCase):
 
         replay, backend, mode = self._kda_metadata("_replay_metadata")
         backend._fused_state_indices_ok = False
+        ring = torch.empty(2, dtype=torch.int32)
+        backend.replayssm_ring_indices_list = [None, ring]
+        backend._fill_replayssm_ring_indices = Mock(return_value=ring)
         backend.replayssm_write_pos_list = None
         backend.state_indices_list = [None, torch.empty(2, dtype=torch.int32)]
         offsets = torch.empty(3, dtype=torch.int32)
@@ -904,6 +910,8 @@ class Glm53RuntimeTests(unittest.TestCase):
                 ragged_verify_layout=layout,
             )
             self.assertIs(meta.query_start_loc, offsets)
+            self.assertIs(meta.replayssm_ring_indices, ring)
+            self.assertEqual(backend._fill_replayssm_ring_indices.call_args.args[2], padding)
             return offsets.tolist()
 
         self.assertEqual(run(None, capture=True), [0, 4, 8])
@@ -934,8 +942,13 @@ class Glm53RuntimeTests(unittest.TestCase):
             spec_info=NS(draft_token_num=4),
             ragged_verify_layout=NS(qo_indptr_device=torch.tensor([0, 1, 4])),
         )
+        backend._replayssm_request_ring = lambda: True
+        backend._ring_ids = NS(ids=lambda rows: rows - 2)
         current = batch.ragged_verify_layout.qo_indptr_device
-        self.assertIs(forward(backend, batch).query_start_loc, current)
+        meta = forward(backend, batch)
+        self.assertEqual(meta.replayssm_ring_indices.tolist(), [3, 5])
+        self.assertEqual(meta.mamba_cache_indices.tolist(), [15, 17])
+        self.assertIs(meta.query_start_loc, current)
         legacy = NS(qo_indptr_device=torch.tensor([0, 3, 6]))
         batch.spec_info.ragged_verify_layout = legacy
         self.assertIs(forward(backend, batch).query_start_loc, current)
@@ -962,6 +975,201 @@ class Glm53RuntimeTests(unittest.TestCase):
                 self.assertEqual(meta.mamba_cache_indices.dtype, torch.int32)
                 self.assertEqual(meta.logical_num_tokens, 0)
                 self.assertEqual([row.tolist() for row in rows], [[7]] if warm else [])
+
+    def test_kda_commit_uses_forward_or_explicit_slots(self):
+        import torch
+
+        saved = NS(working=torch.tensor([7]), track=torch.tensor([6]), ring=torch.tensor([2]))
+        reused = NS(working=torch.tensor([4]), track=torch.tensor([5]), ring=torch.tensor([1]))
+        resolve, relay, fold = Mock(return_value=saved), Mock(return_value=reused), Mock()
+        pool = NS(
+            replayssm_spec_fold=True,
+            replayssm_is_kda=True,
+            use_hcu_kda=True,
+            replayssm_request_ring=True,
+            get_speculative_mamba2_params_all_layers=Mock(),
+        )
+        worker = NS(
+            model_runner=NS(
+                model_config=None,
+                req_to_token_pool=NS(mamba_pool=pool),
+                attn_backend=NS(forward_state_slots=resolve),
+            )
+        )
+        batch = NS(forward_mode=NS(is_idle=lambda: False), mamba_track_indices=torch.tensor([1]))
+        commit = load_function(
+            "speculative_kda.py",
+            "commit_mamba_states_after_verify",
+            mambaish_config=Mock(),
+            pp_spec_stable_rows_enabled=lambda: False,
+        )
+        modules = {
+            "sglang.srt.speculative.spec_utils": NS(
+                _verify_commit_step_indices=Mock(),
+                relayed_commit_state_slots=relay,
+            ),
+            "hcu_sglang.layers.attention.linear.kda_replayssm": NS(
+                commit_kda_replayssm_after_verify=fold
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            for slots, expected in ((None, saved), (reused, reused)):
+                commit(worker, batch, torch.tensor([2]), torch.tensor([0]), 2, (1, 0), slots)
+                kw = fold.call_args.kwargs
+                self.assertEqual(kw["state_batch_indices"].item(), expected.working.item())
+                self.assertEqual(kw["mamba_track_indices"].item(), expected.track.item())
+                self.assertEqual(kw["ring_indices"].item(), expected.ring.item())
+        resolve.assert_called_once_with(1, batch.mamba_track_indices)
+        relay.assert_not_called()
+
+    def test_kda_request_ring_uses_separate_rows(self):
+        import torch
+
+        path = "layers/attention/linear/"
+        stage, launch = Mock(), Mock()
+        triton = NS(next_power_of_2=lambda n: n, cdiv=lambda a, b: 1)
+        recurrent = load_function(
+            path + "kda_kernels/fused_sigmoid_gating_recurrent.py",
+            "fused_sigmoid_gating_delta_rule_update",
+            torch=torch,
+            triton=triton,
+            fused_sigmoid_gating_delta_rule_update_kernel_hcu={(1, 1, 1): stage},
+        )
+        slots, rows = torch.tensor([7]), torch.tensor([2])
+        window = torch.zeros(1, 3, 1, 4, 8)
+        state = NS(
+            conv=[torch.empty(1, 1)],
+            intermediate_conv_window=[torch.empty(1, 1)],
+            temporal=torch.zeros(8, 1, 8, 8),
+            replayssm_rawv=window[0],
+            replayssm_rawk=window[0],
+            replayssm_g=window[0],
+            replayssm_beta=window[0, ..., 0],
+        )
+        verify = load_function(
+            path + "kda_backend.py",
+            "_hcu_forward_extend",
+            _kda_layer_cache=lambda *args: state,
+            causal_conv1d_update=lambda x, *a, **kw: x,
+        )
+        pool = NS(use_hcu_kda_replayssm=True, replayssm_request_ring=True)
+        backend = NS(
+            req_to_token_pool=NS(mamba_pool=pool),
+            verify_intermediate_state_indices=torch.tensor([0]),
+            forward_metadata=NS(
+                query_start_loc=torch.tensor([0, 2]),
+                mamba_cache_indices=slots,
+                replayssm_ring_indices=rows,
+                retrieve_next_token=None,
+                retrieve_next_sibling=None,
+                retrieve_parent_token=None,
+            ),
+        )
+        layer = NS(
+            layer_id=0,
+            q_dim=8,
+            k_dim=8,
+            v_dim=8,
+            head_q_dim=8,
+            head_k_dim=8,
+            head_v_dim=8,
+            conv_weights=None,
+            bias=None,
+            A_log=None,
+            dt_bias=None,
+            lower_bound=-5.0,
+        )
+        batch = NS(forward_mode=NS(is_target_verify=lambda: True), spec_info=NS(draft_token_num=2))
+        kernel = "hcu_sglang.layers.attention.linear.kda_kernels.fused_sigmoid_gating_recurrent"
+        with patch.dict(
+            sys.modules, {kernel: NS(fused_sigmoid_gating_delta_rule_update=recurrent)}
+        ):
+            verify(backend, layer, batch, torch.zeros(2, 24), torch.zeros(2, 8), torch.zeros(2, 1))
+        self.assertIs(stage.call_args.kwargs["h0_indices"], slots)
+        self.assertIs(stage.call_args.kwargs["ring_indices"], rows)
+        self.assertTrue(stage.call_args.kwargs["DISABLE_STATE_UPDATE"])
+        commit = load_function(
+            path + "kda_kernels/kda_replayssm_spec_decode.py",
+            "commit_kda_replayssm_spec_all_layers",
+            torch=torch,
+            triton=triton,
+            kda_replayssm_exact_fold_kernel={(1, 1, 1): launch},
+        )
+        commit(
+            checkpoint_state=torch.zeros(1, 8, 1, 8, 8),
+            rawv_cache=window,
+            rawk_cache=window,
+            g_cache=window,
+            beta_cache=torch.zeros(1, 3, 1, 4),
+            ssm_state_indices=slots,
+            ring_indices=rows,
+            accept_lens=torch.tensor([2]),
+        )
+        self.assertIs(launch.call_args.args[5], slots)
+        self.assertIs(launch.call_args.kwargs["ring_indices"], rows)
+
+    def test_kda_adaptive_width_commits_immediately(self):
+        import torch
+
+        path = "layers/attention/linear/"
+        flags = NS(
+            SGLANG_KDA_REPLAYSSM_DEFER_COMMIT=NS(get=lambda: True),
+            SGLANG_KDA_USE_TILELANG_VERIFY=NS(get=lambda: True),
+            SGLANG_GLM5_NEXT_FUSE_QKVBFG=NS(get=lambda: False),
+        )
+        initialize = load_function(
+            path + "kda_deferred.py",
+            "initialize_pool",
+            envs=flags,
+            torch=torch,
+            get_spec=lambda: NS(speculative_adaptive=True),
+        )
+        precompile = load_function(path + "kda_backend.py", "_precompile_tilelang_verify")
+        commit = load_function(
+            path + "kda_replayssm.py",
+            "commit_kda_replayssm_after_verify",
+            set_kda_replayssm_pending=Mock(),
+        )
+        window = torch.zeros(1, 8, 1, 4, 128)
+        state = NS(
+            temporal=torch.zeros(1, 8, 1, 128, 128),
+            replayssm_rawv=window,
+            replayssm_rawk=window,
+            replayssm_g=window,
+            replayssm_beta=window[..., 0],
+            conv=[],
+            intermediate_conv_window=[],
+        )
+        pool = NS(use_hcu_kda_replayssm=True, mamba_cache=state)
+        backend = NS(req_to_token_pool=NS(mamba_pool=pool), _model_runner=None)
+        compile_fn, fold = Mock(), Mock()
+        kernels = "hcu_sglang.layers.attention.linear.kda_kernels."
+        modules = {
+            "sglang.srt.environ": NS(envs=flags),
+            "sglang.srt.model_executor.runner.base_cuda_graph_runner": NS(
+                get_batch_sizes_to_capture=lambda *a, **kw: ([1], [])
+            ),
+            "sglang.kernels.ops.mamba.mamba_state_scatter_triton": NS(
+                fused_conv_window_scatter_with_mask=Mock()
+            ),
+            kernels + "kda_tilelang_verify": NS(_HAS_TILELANG=True, precompile=compile_fn),
+            kernels + "kda_replayssm_spec_decode": NS(commit_kda_replayssm_spec_all_layers=fold),
+        }
+        with patch.dict(sys.modules, modules):
+            initialize(pool, speculative_num_draft_tokens=4, speculative_eagle_topk=1)
+            for width in (2, 4, 2):
+                precompile(backend, 1, width)
+                kw = compile_fn.call_args.kwargs
+                self.assertEqual((kw["S"], kw["W"], kw["defer"]), (width, 4, False))
+                commit(
+                    spec_state=state,
+                    state_batch_indices=torch.tensor([1]),
+                    accept_lens=torch.tensor([width]),
+                    last_correct_step_indices=width - 1,
+                    use_hcu_kda=True,
+                    pending=getattr(pool, "replayssm_pending", None),
+                )
+        self.assertEqual([c.kwargs["accept_lens"].item() for c in fold.call_args_list], [2, 4, 2])
 
     def test_kda_speculative_commit_requires_state_routing(self):
         import types

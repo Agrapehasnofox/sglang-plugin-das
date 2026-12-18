@@ -59,6 +59,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel_hcu(
     replayssm_rawk=None,
     replayssm_g=None,
     replayssm_beta=None,
+    ring_indices=None,
     stride_rawv_slot: tl.constexpr = 0,
     stride_rawk_slot: tl.constexpr = 0,
     stride_g_slot: tl.constexpr = 0,
@@ -183,7 +184,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel_hcu(
         # sampling, ReplaySSM folds only the accepted prefix into the fp32
         # checkpoint; the next verify step overwrites rejected suffix rows.
         if CACHE_REPLAYSSM_INPUTS:
-            state_slot = tl.load(h0_indices + i_n).to(tl.int64)
+            state_slot = tl.load(ring_indices + i_n).to(tl.int64)
             if state_slot >= 0 and step_idx < REPLAYSSM_WINDOW_LEN:
                 tl.store(
                     replayssm_rawv
@@ -314,6 +315,7 @@ def fused_sigmoid_gating_delta_rule_update(
     replayssm_rawk: Optional[torch.Tensor] = None,
     replayssm_g: Optional[torch.Tensor] = None,
     replayssm_beta: Optional[torch.Tensor] = None,
+    ring_indices: torch.Tensor | None = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -455,6 +457,7 @@ def fused_sigmoid_gating_delta_rule_update(
         replayssm_rawk=replayssm_rawk,
         replayssm_g=replayssm_g,
         replayssm_beta=replayssm_beta,
+        ring_indices=initial_state_indices if ring_indices is None else ring_indices,
         stride_rawv_slot=stride_rawv_slot,
         stride_rawk_slot=stride_rawk_slot,
         stride_g_slot=stride_g_slot,

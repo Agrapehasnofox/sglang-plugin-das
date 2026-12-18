@@ -49,6 +49,8 @@ def kda_replayssm_exact_fold_kernel(
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
+    ring_indices,
+    stride_ring: tl.constexpr,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -66,6 +68,11 @@ def kda_replayssm_exact_fold_kernel(
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
     if state_idx <= NULL_BLOCK_ID:
         return
+    ring_idx = state_idx
+    if ring_indices is not None:
+        ring_idx = tl.load(ring_indices + i_n * stride_ring).to(tl.int64)
+        if ring_idx < 0:
+            return
     n_commit = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
     if n_commit <= 0:
         return
@@ -99,7 +106,7 @@ def kda_replayssm_exact_fold_kernel(
         step = t.to(tl.int64)
         rawk = tl.load(
             rawk_cache
-            + state_idx * stride_rawk_slot
+            + ring_idx * stride_rawk_slot
             + (i_h * WINDOW_LEN + step) * K
             + o_k,
             mask=mask_k,
@@ -107,19 +114,19 @@ def kda_replayssm_exact_fold_kernel(
         ).to(tl.float32)
         rawv = tl.load(
             rawv_cache
-            + state_idx * stride_rawv_slot
+            + ring_idx * stride_rawv_slot
             + (i_hv * WINDOW_LEN + step) * V
             + o_v,
             mask=mask_v,
             other=0.0,
         ).to(tl.float32)
         gk = tl.load(
-            g_cache + state_idx * stride_g_slot + (i_hv * WINDOW_LEN + step) * K + o_k,
+            g_cache + ring_idx * stride_g_slot + (i_hv * WINDOW_LEN + step) * K + o_k,
             mask=mask_k,
             other=0.0,
         ).to(tl.float32)
         beta = tl.load(
-            beta_cache + state_idx * stride_beta_slot + i_hv * WINDOW_LEN + step
+            beta_cache + ring_idx * stride_beta_slot + i_hv * WINDOW_LEN + step
         ).to(tl.float32)
 
         if USE_QK_L2NORM_IN_KERNEL:
@@ -157,6 +164,7 @@ def commit_kda_replayssm_spec_all_layers(
     mamba_steps_to_track: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = -1,
+    ring_indices: torch.Tensor | None = None,
 ) -> None:
     """Replay every layer's accepted window into its persistent checkpoint."""
     if checkpoint_state.ndim != 5:
@@ -186,14 +194,20 @@ def commit_kda_replayssm_spec_all_layers(
         raise ValueError("KDA ReplaySSM tracking tensors must align with requests")
     if value_heads % key_heads:
         raise ValueError("KDA ReplaySSM value heads must be divisible by key heads")
+    if ring_indices is not None and ring_indices.shape != ssm_state_indices.shape:
+        raise ValueError("KDA ReplaySSM ring indices must align with requests")
+    ring_shape = (
+        (num_layers, rawv_cache.shape[1])
+        if ring_indices is not None
+        else checkpoint_state.shape[:2]
+    )
     if (
-        rawv_cache.shape[:2] != checkpoint_state.shape[:2]
+        rawv_cache.shape[:2] != ring_shape
         or rawv_cache.shape[2:] != (value_heads, window_len, value_dim)
-        or rawk_cache.shape[:2] != checkpoint_state.shape[:2]
+        or rawk_cache.shape[:2] != ring_shape
         or rawk_cache.shape[3:] != (window_len, key_dim)
-        or g_cache.shape
-        != (*checkpoint_state.shape[:2], value_heads, window_len, key_dim)
-        or beta_cache.shape != (*checkpoint_state.shape[:2], value_heads, window_len)
+        or g_cache.shape != (*ring_shape, value_heads, window_len, key_dim)
+        or beta_cache.shape != (*ring_shape, value_heads, window_len)
     ):
         raise ValueError("KDA ReplaySSM received incompatible input-window shapes")
 
@@ -247,6 +261,8 @@ def commit_kda_replayssm_spec_all_layers(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        ring_indices=ring_indices,
+        stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         num_warps=1,
         num_stages=3,
     )

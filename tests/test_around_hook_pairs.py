@@ -320,6 +320,44 @@ class AroundHookTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_failed_registration_recovers_after_reset_or_clear(self):
+        from hcu_sglang import hook_guard
+
+        for partial in (False, True):
+            for method in ("reset", "clear"):
+                with self.subTest(partial=partial, method=method):
+                    class Registry:
+                        _hooks = {}
+
+                        @classmethod
+                        def reset(cls):
+                            cls._hooks = {}
+
+                    def fail():
+                        if partial:
+                            Registry._hooks["target"] = [fail]
+                        raise ValueError("registration failed")
+
+                    def retry():
+                        Registry._hooks.setdefault("target", []).append(retry)
+
+                    module = Mock(HookRegistry=Registry)
+                    with (
+                        patch.object(hook_guard, "import_module", return_value=module),
+                        patch.dict(os.environ, HCU_HOOK_GUARD="0"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            hook_guard.register_once(fail)
+                        if partial:
+                            with self.assertRaisesRegex(RuntimeError, "failed HCU"):
+                                hook_guard.register_once(retry)
+                        if method == "reset":
+                            Registry.reset()
+                        else:
+                            Registry._hooks.clear()
+                        hook_guard.register_once(retry)
+                        self.assertEqual(Registry._hooks, {"target": [retry]})
+
     def test_reentrant_and_failed_registration_cannot_append_twice(self):
         from hcu_sglang import hook_guard
 

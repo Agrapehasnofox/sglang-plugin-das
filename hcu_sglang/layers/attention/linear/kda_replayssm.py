@@ -345,6 +345,7 @@ def commit_kda_replayssm_after_verify(
     null_block_id: int = -1,
     use_hcu_kda: bool = False,
     pending: torch.Tensor | None = None,
+    ring_indices: torch.Tensor | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
@@ -388,6 +389,7 @@ def commit_kda_replayssm_after_verify(
             rawv_cache=spec_state.replayssm_rawv,
             rawk_cache=spec_state.replayssm_rawk,
             g_cache=spec_state.replayssm_g,
+            ring_indices=ring_indices,
             beta_cache=spec_state.replayssm_beta,
             ssm_state_indices=state_batch_indices,
             accept_lens=accept_lens,
@@ -396,7 +398,16 @@ def commit_kda_replayssm_after_verify(
             null_block_id=null_block_id,
         )
     else:
-        commit_kda_replayssm_spec_all_layers(
+        if ring_indices is None:
+            fold = commit_kda_replayssm_spec_all_layers
+            ring_kwargs = {}
+        else:
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                commit_kda_replayssm_spec_all_layers as fold,
+            )
+
+            ring_kwargs = {"ring_indices": ring_indices}
+        fold(
             checkpoint_state=spec_state.temporal,
             rawv_cache=spec_state.replayssm_rawv,
             rawk_cache=spec_state.replayssm_rawk,
@@ -409,6 +420,7 @@ def commit_kda_replayssm_after_verify(
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             null_block_id=null_block_id,
+            **ring_kwargs,
         )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track

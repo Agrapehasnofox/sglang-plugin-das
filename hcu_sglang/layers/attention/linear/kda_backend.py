@@ -460,6 +460,7 @@ class _KdaMethods:
         if not (
             getattr(mamba_pool, "use_hcu_kda_replayssm", False)
             and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+            and not getattr(mamba_pool, "replayssm_request_ring", False)
             and 2 <= draft_token_num <= 8
         ):
             return
@@ -1199,17 +1200,7 @@ class _KdaMethods:
             replayssm_on = mamba_pool.use_hcu_kda_replayssm
             if not replayssm_on:
                 assert mamba_cache_params.intermediate_ssm is not None
-            replayssm_kwargs = {}
-            if replayssm_on:
-                replayssm_kwargs = dict(
-                    cache_replayssm_inputs=True,
-                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
-                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
-                    replayssm_g=mamba_cache_params.replayssm_g,
-                    replayssm_beta=mamba_cache_params.replayssm_beta,
-                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
-                )
-            core_attn_out = self.hcu_kernel.target_verify(
+            verify_kwargs = dict(
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 q=q,
@@ -1217,11 +1208,6 @@ class _KdaMethods:
                 v=v,
                 a=a,
                 b=b,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc,
-                intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
-                intermediate_state_indices=intermediate_state_indices,
                 cache_steps=draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
                 beta_scale=getattr(layer, "beta_scale", 1.0),
@@ -1230,8 +1216,43 @@ class _KdaMethods:
                     if getattr(layer, "safe_gate", True)
                     else None
                 ),
-                **replayssm_kwargs,
             )
+            if replayssm_on:
+                verify_kwargs.update(
+                    cache_replayssm_inputs=True,
+                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
+                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
+                    replayssm_g=mamba_cache_params.replayssm_g,
+                    replayssm_beta=mamba_cache_params.replayssm_beta,
+                )
+            if replayssm_on and getattr(mamba_pool, "replayssm_request_ring", False):
+                from hcu_sglang.layers.attention.linear.kda_kernels.fused_sigmoid_gating_recurrent import (
+                    fused_sigmoid_gating_delta_rule_update,
+                )
+
+                assert forward_metadata.replayssm_ring_indices is not None
+                core_attn_out = fused_sigmoid_gating_delta_rule_update(
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices,
+                    ring_indices=forward_metadata.replayssm_ring_indices,
+                    cu_seqlens=query_start_loc,
+                    use_qk_l2norm_in_kernel=True,
+                    softplus_beta=1.0,
+                    softplus_threshold=20.0,
+                    is_kda=True,
+                    disable_state_update=True,
+                    **verify_kwargs,
+                )
+            else:
+                core_attn_out = self.hcu_kernel.target_verify(
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
+                    intermediate_state_indices=intermediate_state_indices,
+                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
+                    **verify_kwargs,
+                )
         else:
             # Main models may supply raw flattened gate/beta; GLM already supplies
             # [1, T, H, K] gates and activated beta on extend.
@@ -1565,7 +1586,7 @@ class _BaseMethods:
         else:
             raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode=}")
 
-        return ForwardMetadata(
+        metadata = ForwardMetadata(
             query_start_loc=query_start_loc,
             logical_num_tokens=logical_num_tokens,
             mamba_track_mask_indices=track_mask_indices,
@@ -1590,6 +1611,11 @@ class _BaseMethods:
             replayssm_write_pos=replayssm_write_pos,
             replayssm_force_flush=replayssm_force_flush,
         )
+        if hasattr(self, "_replayssm_request_ring") and self._replayssm_request_ring():
+            metadata.replayssm_ring_indices = self._ring_ids.ids(
+                forward_batch.req_pool_indices[:bs]
+            ).to(dtype=torch.int32)
+        return metadata
 
     def init_forward_metadata_capture_cpu_graph(
         self,
@@ -1796,7 +1822,7 @@ class _BaseMethods:
                 self.retrieve_next_sibling_list[bs - 1][:bs_without_pad].copy_(
                     spec_info.retrieve_next_sibling
                 )
-            return ForwardMetadata(
+            metadata = ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_track_indices=track_buf,
@@ -1807,13 +1833,18 @@ class _BaseMethods:
                 replayssm_force_flush=replayssm_force_flush,
             )
         else:
-            return ForwardMetadata(
+            metadata = ForwardMetadata(
                 query_start_loc=qsl_buf,
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
+        if getattr(self, "replayssm_ring_indices_list", None):
+            metadata.replayssm_ring_indices = self._fill_replayssm_ring_indices(
+                bs, req_pool_indices, num_padding
+            )
+        return metadata
 
 
 def _scatter_conv_windows(mamba_caches, state_indices, last_correct):
@@ -1967,12 +1998,16 @@ class _HybridMethods:
             src_indices_raw = req_pool_indices[:request_number]
 
         linear = self.linear_attn_backend
-        if hasattr(linear, "state_pool"):
-            mamba_pool = linear.state_pool
-            if state_slots is None:
-                state_slots = self.forward_state_slots(request_number, mamba_track_indices)
-        else:
-            mamba_pool = linear.req_to_token_pool.mamba_pool
+        routed = hasattr(linear, "state_pool")
+        mamba_pool = linear.state_pool if routed else linear.req_to_token_pool.mamba_pool
+        if state_slots is None and (
+            routed
+            or (
+                getattr(mamba_pool, "replayssm_is_kda", False)
+                and hasattr(self, "forward_state_slots")
+            )
+        ):
+            state_slots = self.forward_state_slots(request_number, mamba_track_indices)
         if state_slots is not None:
             state_indices_tensor = state_slots.working[:request_number]
             if mamba_track_indices is not None:
@@ -2021,8 +2056,13 @@ class _HybridMethods:
                 commit_kda_replayssm_after_verify,
             )
 
+            ring_indices = None
+            if getattr(mamba_pool, "replayssm_request_ring", False):
+                assert state_slots.ring is not None
+                ring_indices = state_slots.ring[:request_number]
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
+                ring_indices=ring_indices,
                 use_hcu_kda=mamba_pool.use_hcu_kda,
                 pending=getattr(mamba_pool, "replayssm_pending", None),
                 state_batch_indices=state_indices_tensor,
