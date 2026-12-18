@@ -49,13 +49,11 @@ def test_cpu_keeps_effective_original(registered, monkeypatch):
 
 
 GPU = os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1" and torch.cuda.is_available()
-# the fast path is gfx936-gated in the product (S.around_state_scatter)
-GPU_FAST_PATH = GPU and S.get_gcn_arch().split(":", 1)[0] == "gfx936"
+GPU_FAST_PATH = GPU and S.get_gcn_arch().split(":", 1)[0] in ("gfx936", "gfx938")
 
 
 @pytest.mark.skipif(not GPU_FAST_PATH,
-                    reason="flat state scatter fast path is gfx936-only; "
-                           "needs the HCU GPU lane on a gfx936 card")
+                    reason="requires gfx936 or gfx938")
 @pytest.mark.parametrize("requests", [1, 4, 16])
 def test_public_backend_remapped_rows_changing_graph(registered, monkeypatch, requests):
     monkeypatch.setenv("SGLANG_QWEN4_FLAT_STATE_SCATTER", "1")
@@ -106,7 +104,7 @@ def test_unsupported_delegates(registered, monkeypatch, variant):
     src = torch.ones(1, 2, 4, 8, device="cuda", dtype=dtype)
     ids = torch.zeros(0 if variant == "empty" else 1, device="cuda", dtype=torch.int32)
     if variant == "architecture":
-        monkeypatch.setattr(S, "get_gcn_arch", lambda: "gfx938")
+        monkeypatch.setattr(S, "get_gcn_arch", lambda device=0: "gfx928")
     seen = []
     def effective(*args):
         seen.append(args)

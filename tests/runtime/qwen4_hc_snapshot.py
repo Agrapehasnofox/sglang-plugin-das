@@ -15,6 +15,7 @@ N = ple.N
 @pytest.fixture
 def registered(monkeypatch):
     records = []
+    monkeypatch.setattr(N, "get_parallel", lambda: SimpleNamespace(enable_cp_tp_group_sharing=False))
     monkeypatch.setattr(Q, "is_hcu", lambda: True)
     monkeypatch.setattr(HookRegistry, "register", lambda *args: records.append(args))
     Q.register_hooks()

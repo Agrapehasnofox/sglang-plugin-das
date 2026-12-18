@@ -177,6 +177,9 @@ def around_init(original, self, *args, **kwargs):
 
 
 def register_hooks():
+    from hcu_sglang.utils.detection import use_qwen4_kv_storage
+    if use_qwen4_kv_storage():
+        return
     from hcu_sglang.mem_cache import cache_retention
     cache_retention.register_hooks()
     if not is_hcu():

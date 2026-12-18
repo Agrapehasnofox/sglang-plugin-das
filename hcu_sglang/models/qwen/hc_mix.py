@@ -1,9 +1,14 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
 from hcu_sglang.utils.detection import get_gcn_arch
+
+
+_logged = False
 
 
 @triton.jit
@@ -82,11 +87,16 @@ def around_fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs):
     if not (
         x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2
         and 0 < x.shape[0] <= 16 and x.shape[1] == 10240
-        and hc == 4 and hs == 2560 and get_gcn_arch().startswith("gfx936")
+        and hc == 4 and hs == 2560 and get_gcn_arch(x.device.index or 0).split(":", 1)[0] in ("gfx936", "gfx938")
         and w_down.shape == (320, 10240) and w_up.shape == (10240, 320)
         and w_down.dtype == w_up.dtype == x.dtype
         and w_down.device == w_up.device == x.device
         and x.is_contiguous() and w_down.is_contiguous() and w_up.is_contiguous()
     ):
         return original(hyper_input_normed, w_down, w_up, hc, hs)
-    return split_mix(x, w_down, w_up, hc, hs)
+    global _logged
+    output = split_mix(x, w_down, w_up, hc, hs)
+    if not _logged:
+        logging.getLogger(__name__).info("Qwen4 split HC mix active")
+        _logged = True
+    return output

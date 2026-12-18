@@ -10,6 +10,8 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 from sglang.srt.layers.attention.qsa import sparse_attn as S
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.environ import envs
+from hcu_sglang.models.qwen.qsa_kv import read_kv, resolve_paged_attention, supports_paged_gqa_heads
+from hcu_sglang.models.qwen.qsa_select import _supports_paged_qsa
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +49,7 @@ def prepare_metadata(result, backend, batch):
     pool = backend.token_to_kv_pool
     storage = getattr(pool, 'full_kv_pool', pool)
     page = getattr(storage, 'page_size', 1)
-    if (impl == 'native-paged' and page > 1
+    if (impl == 'native-paged' and page > 1 and _supports_paged_qsa(batch.positions)
         and not getattr(storage, 'is_quantized_kv_cache', True)
         and not getattr(storage, 'use_hnd', True)):
         page_table = (result.token_slot_table[:, ::page] // page).to(torch.int32).contiguous()
@@ -66,12 +68,13 @@ def native_paged_prefill(backend, layer, q, indices, meta, plan):
     if (plan.page_table is None or indices.ndim != 2
         or any(length - extend < indices.shape[-1]
                for length, extend in zip(plan.lengths, plan.extend_lengths))
-        or layer.scaling != layer.head_dim ** -.5):
+        or layer.scaling != layer.head_dim ** -.5
+        or getattr(layer, "k_scale_float", None) not in (None, 1.0)
+        or getattr(layer, "v_scale_float", None) not in (None, 1.0)):
         return None
     pool = backend.token_to_kv_pool
     storage = getattr(pool, 'full_kv_pool', pool)
-    k = pool.get_key_buffer(layer.layer_id)
-    v = pool.get_value_buffer(layer.layer_id)
+    k, v = read_kv(pool, layer.layer_id)
     page = storage.page_size
     if (v.shape != k.shape or k.shape[-1] != 256
         or k.dtype not in (torch.float8_e5m2, torch.float8_e4m3fn)
@@ -82,14 +85,17 @@ def native_paged_prefill(backend, layer, q, indices, meta, plan):
         if not isinstance(storage, HCUMHATokenToKVPool) or k.shape[2] != page:
             return None
         paged_k, paged_v = k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3)
-    elif k.ndim == 3 and k.shape[0] % page == 0:
+    elif (k.ndim == 3 and getattr(storage, "kv_cache_layout", None) == "nhd"
+          and k.shape[0] % page == 0 and k.is_contiguous() and v.is_contiguous()):
         paged_k, paged_v = k.view(-1, page, *k.shape[1:]), v.view(-1, page, *v.shape[1:])
     else:
         return None
-    if q.shape[1] != paged_k.shape[2] * 12:
+    if not supports_paged_gqa_heads(q.shape[1], paged_k.shape[2]):
         return None
-    from flash_attn.flash_attn_interface import sparse_gqa_paged_attn_fp8_func
-    output = sparse_gqa_paged_attn_fp8_func(
+    attention = resolve_paged_attention(k.dtype)
+    if attention is None:
+        return None
+    output = attention(
         q, paged_k, paged_v,
         indices, plan.page_table, meta.token_to_batch_idx.to(torch.int32).contiguous(),
         k_scale=plan.unit_scale, v_scale=plan.unit_scale,
@@ -118,7 +124,7 @@ def sparse_chunk_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q):
         indices.stride(2) if indices.ndim == 3 else indices.stride(1),
         NUM_KV_HEADS=num_kv_heads, GROUP_SIZE=group_size,
         BLOCK_M=max(16, triton.next_power_of_2(group_size)), BLOCK_N=block_n,
-        HEAD_DIM=head_dim, num_warps=warps, num_stages=stages,
+        HEAD_DIM=head_dim, SLOT_INDICES=False, num_warps=warps, num_stages=stages,
     )
     return out
 
@@ -135,7 +141,10 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
         fused = backend._try_fused_kv_attention(q, k, v, layer, forward_batch, topk_indices)
         if fused is not None:
             return fused
-        backend.token_to_kv_pool.set_kv_buffer(layer, forward_batch.out_cache_loc, k, v)
+        if hasattr(backend, "kv_layers"):
+            backend.kv_layers.layer(layer.layer_id).store(layer, forward_batch.out_cache_loc, k, v)
+        else:
+            backend.token_to_kv_pool.set_kv_buffer(layer, forward_batch.out_cache_loc, k, v)
     q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
     num_rows, valid_rows = q.shape[0], topk_indices.shape[0]
     if valid_rows > num_rows:
@@ -144,21 +153,28 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
     indices = topk_indices.to(torch.int32).contiguous()
     native = (plan.impl != 'triton' and q.dtype == torch.bfloat16
               and layer.head_dim == 256 and k is not None and k.dtype == q.dtype
-              and 1 <= layer.tp_q_head_num // k.shape[1] <= 16)
-    if native and valid_rows == 0:
+              and supports_paged_gqa_heads(layer.tp_q_head_num, k.shape[1])
+              and layer.tp_q_head_num // k.shape[1] <= 16)
+    if valid_rows == 0:
         return backend._pad_extend_output(torch.empty_like(q), num_rows)
     if native and plan.impl == 'native-paged':
         output = native_paged_prefill(backend, layer, q, indices, meta, plan)
         if output is not None:
             return backend._pad_extend_output(output, num_rows)
-    if native:
+    if getattr(meta.indexer_metadata, 'hcu_paged_selection', None) is not None:
+        from hcu_sglang.models.qwen.qsa_kv import compact_indices
+
+        indices = compact_indices(indices, meta.sequence_lengths.index_select(
+            0, meta.token_to_batch_idx.long()))
+    if native and plan.impl == 'native-packed':
         from flash_attn.flash_attn_interface import sparse_gqa_attn_func
         if all(length == extend for length, extend in zip(plan.lengths, plan.extend_lengths)):
             packed_k, packed_v = k[:valid_rows], v[:valid_rows]
         else:
             pool = backend.token_to_kv_pool
+            cache_k, cache_v = read_kv(pool, layer.layer_id)
             packed_k, packed_v = N.pack_qsa_prefill_kv(
-                k=pool.get_key_buffer(layer.layer_id), v=pool.get_value_buffer(layer.layer_id),
+                k=cache_k, v=cache_v,
                 req_to_token=backend.req_to_token_pool.req_to_token,
                 req_indices=forward_batch.req_pool_indices, cu_k=plan.cu_k,
                 total_k=sum(plan.lengths), max_k=max(plan.lengths, default=1), output_dtype=q.dtype,
@@ -187,8 +203,9 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
         )
     else:
         pool = backend.token_to_kv_pool
+        cache_k, cache_v = read_kv(pool, layer.layer_id)
         packed_k, packed_v = N.pack_qsa_prefill_kv(
-            k=pool.get_key_buffer(layer.layer_id), v=pool.get_value_buffer(layer.layer_id),
+            k=cache_k, v=cache_v,
             req_to_token=backend.req_to_token_pool.req_to_token,
             req_indices=forward_batch.req_pool_indices, cu_k=plan.cu_k,
             total_k=sum(plan.lengths), max_k=max(plan.lengths, default=1), output_dtype=q.dtype,

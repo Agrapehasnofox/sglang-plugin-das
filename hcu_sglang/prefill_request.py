@@ -675,5 +675,9 @@ class Req(N.Req):
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt.mem_cache import prefill_budget
+
+    if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.schedule_batch.Req", Req, HookType.REPLACE)

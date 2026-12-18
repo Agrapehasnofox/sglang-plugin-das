@@ -289,7 +289,8 @@ def test_prefill_address_plan_reads_current_layer_data():
     original = S.M.QSAIndexerMetadata.get_prefill_mqa_inputs
     while hasattr(original,"__wrapped__"):
         original = original.__wrapped__
-    reference = original(meta,0,fb.positions)
+    with patch.object(S.M, "gather_qsa_compressed_keys", return_value=buffer[[0, 1, 2]]):
+        reference = original(meta,0,fb.positions)
     actual = S.around_prefill_inputs(original,cached,0,fb.positions)
     for a,b in zip(actual,reference):
         torch.testing.assert_close(a,b)

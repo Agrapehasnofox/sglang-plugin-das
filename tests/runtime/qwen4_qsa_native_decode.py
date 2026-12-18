@@ -128,8 +128,8 @@ class NativePagedDecodeTests(unittest.TestCase):
 
     def test_eager_dtypes_scales_and_empty_rows(self):
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-        if arch != "gfx936":
-            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
+        if arch not in ("gfx936", "gfx938"):
+            self.skipTest("HCU QSA native paged decode requires gfx936 or gfx938; this card is " + arch)
         for dtype in (torch.bfloat16, torch.float8_e5m2, torch.float8_e4m3fn):
             for speculative in (False, True):
                 for hcu_layout in (False, True):
@@ -138,8 +138,8 @@ class NativePagedDecodeTests(unittest.TestCase):
 
     def test_graph_request_page_query_and_index_changes(self):
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-        if arch != "gfx936":
-            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
+        if arch not in ("gfx936", "gfx938"):
+            self.skipTest("HCU QSA native paged decode requires gfx936 or gfx938; this card is " + arch)
         for speculative in (False, True):
             for hcu_layout in (False, True):
                 with self.subTest(speculative=speculative, hcu_layout=hcu_layout):
@@ -157,15 +157,15 @@ class NativePagedDecodeTests(unittest.TestCase):
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-        if arch != "gfx936":
-            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
+        if arch not in ("gfx936", "gfx938"):
+            self.skipTest("HCU QSA native paged decode requires gfx936 or gfx938; this card is " + arch)
         backend, layer = self.make_backend(torch.float8_e5m2)
         batch = self.batch()
         backend.init_forward_metadata(batch)
         indices = torch.arange(128, device="cuda", dtype=torch.int32).repeat(2, 1)
         q = torch.randn(2, 24, 256, device="cuda", dtype=torch.bfloat16)
         original = N.QwenSparseAttnBackend._forward_paged_attention
-        for mode, query in (("triton", q), ("native-paged", q[:, :12])):
+        for mode, query in (("triton", q), ("native-paged", q[:, :11])):
             with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": mode}), patch.object(
                 N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(query)
             ) as packed:
@@ -178,7 +178,7 @@ class NativePagedDecodeTests(unittest.TestCase):
         ), patch.object(N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(q)) as packed:
             K.around_paged_attention(original, backend, q, layer, batch, indices)
             packed.assert_called_once()
-        with patch("hcu_sglang.utils.detection.get_gcn_arch", return_value="gfx938"), patch.dict(
+        with patch("hcu_sglang.utils.detection.get_gcn_arch", return_value="gfx928"), patch.dict(
             os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": "native-paged"}
         ), patch.object(N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(q)) as packed:
             K.around_paged_attention(original, backend, q, layer, batch, indices)
@@ -194,8 +194,8 @@ class NativePagedDecodeTests(unittest.TestCase):
         from hcu_sglang.models.qwen import qsa_kv as K
 
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-        if arch != "gfx936":
-            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
+        if arch not in ("gfx936", "gfx938"):
+            self.skipTest("HCU QSA native paged decode requires gfx936 or gfx938; this card is " + arch)
         backend, layer = self.make_backend(torch.bfloat16)
         batch = self.batch()
         backend.init_forward_metadata(batch)

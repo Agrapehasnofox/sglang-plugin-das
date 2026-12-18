@@ -718,6 +718,12 @@ def _replay_rows(st, rows, n, D, m, h0_idx, store_step, snap32) -> None:
             _warn_layer(lid, exc, st)
 
 
+def layer_cache_for(backend, layer_id):
+    if hasattr(backend, "state_layer_cache"):
+        return backend.state_layer_cache(layer_id)
+    return backend.req_to_token_pool.mamba2_layer_cache(layer_id)
+
+
 def _layer_replay_src(backend, st, lid, ent):
     """One stashed layer's replay buffers, or None when it has no state.
 
@@ -726,7 +732,7 @@ def _layer_replay_src(backend, st, lid, ent):
     """
     layer_cache = ent.layer_cache
     if layer_cache is None:
-        layer_cache = backend.req_to_token_pool.mamba2_layer_cache(lid)
+        layer_cache = layer_cache_for(backend, lid)
         ent.layer_cache = layer_cache
     inter = layer_cache.intermediate_ssm
     if inter is None:

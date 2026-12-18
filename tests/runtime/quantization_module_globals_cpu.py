@@ -80,6 +80,7 @@ class QuantizationModuleTests(unittest.TestCase):
             self.assertTrue(registry.install_quantization_method())
             self.assertTrue(registry.install_quantization_method(requested=None))
             self.assertTrue(registry.install_quantization_method(requested="fp8"))
+            self.assertTrue(registry.install_quantization_method(requested="slimquant_w4a8_marlin"))
             with self.assertRaisesRegex(RuntimeError, "HCU_SLIMQUANT=0"):
                 registry.install_quantization_method(requested="slimquant_w4a8")
             self.assertEqual(

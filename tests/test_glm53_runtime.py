@@ -998,6 +998,7 @@ class Glm53RuntimeTests(unittest.TestCase):
                     "register_hooks",
                     types=types,
                     N=utils,
+                    use_qwen4_kv_storage=lambda: False,
                     is_hcu=lambda: True,
                     _HOOK=None,
                     commit_mamba_states_after_verify=commit,

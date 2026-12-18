@@ -281,6 +281,13 @@ def init_disaggregation(self):
 
 
 
+def _process_deferred_reqs_default(self):
+    deferred = getattr(self, "_forward_deferred_reqs", None)
+    if deferred:
+        self._forward_deferred_reqs = []
+        self.process_input_requests(deferred)
+
+
 def register_hooks():
     from hcu_sglang.utils.detection import is_hcu
     if not is_hcu():
@@ -314,6 +321,9 @@ def register_hooks():
         native.Scheduler._begin_scheduler_iteration = (
             _begin_scheduler_iteration_default
         )
+
+    if not hasattr(native.Scheduler, "_process_deferred_reqs"):
+        native.Scheduler._process_deferred_reqs = _process_deferred_reqs_default
 
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",

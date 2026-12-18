@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import types
 from sglang.srt.speculative import spec_utils as N
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
@@ -255,7 +255,9 @@ _HOOK = None
 
 def register_hooks():
     global _HOOK
-    if not is_hcu() or not hasattr(N, "relayed_commit_state_slots"):
+    if not is_hcu() or use_qwen4_kv_storage():
+        return
+    if not hasattr(N, "relayed_commit_state_slots"):
         return
     from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 

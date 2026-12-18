@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 globals().update({name: value for name, value in vars(K).items() if not name.startswith("__")})
 globals().update({name: value for name, value in vars(H).items() if not name.startswith("__")})
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.layers.attention.linear.kda_state_indices import prepare_fused_replay_state_indices
 from hcu_sglang.layers.attention.linear import gdn_commit
@@ -1967,10 +1967,16 @@ class _HybridMethods:
             src_indices_raw = req_pool_indices[:request_number]
 
         linear = self.linear_attn_backend
-        mamba_pool = linear.req_to_token_pool.mamba_pool
+        if hasattr(linear, "state_pool"):
+            mamba_pool = linear.state_pool
+            if state_slots is None:
+                state_slots = self.forward_state_slots(request_number, mamba_track_indices)
+        else:
+            mamba_pool = linear.req_to_token_pool.mamba_pool
         if state_slots is not None:
             state_indices_tensor = state_slots.working[:request_number]
             if mamba_track_indices is not None:
+                assert state_slots.track is not None
                 mamba_track_indices = state_slots.track[:request_number]
         else:
             if mamba_track_indices is not None:
@@ -2289,6 +2295,60 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+def _install_state_slot_hooks(base, hybrid):
+    from functools import wraps
+
+    forward = base._forward_metadata
+    capture = base._capture_metadata
+    replay = base._replay_metadata
+    commit = hybrid.update_mamba_state_after_mtp_verify
+    hcu_commit = _bind(_HybridMethods.update_mamba_state_after_mtp_verify, H, hybrid,
+                       "update_mamba_state_after_mtp_verify", [])
+
+    def refresh(self, bs, indices, padding=0):
+        if bs and gdn_commit.enabled():
+            if not hasattr(self, "handoff_rows_list"):
+                self.handoff_rows_list = []
+            _refresh_handoff_rows(self, bs, indices, padding)
+
+    @wraps(forward)
+    def forward_metadata(self, forward_batch):
+        refresh(self, forward_batch.batch_size, forward_batch.req_pool_indices)
+        return forward(self, forward_batch)
+
+    @wraps(capture)
+    def capture_metadata(self, bs, req_pool_indices, *args, **kwargs):
+        refresh(self, bs, req_pool_indices)
+        return capture(self, bs, req_pool_indices, *args, **kwargs)
+
+    @wraps(replay)
+    def replay_metadata(self, bs, req_pool_indices, forward_mode, spec_info,
+                        seq_lens_cpu, num_padding=None, *args, **kwargs):
+        if gdn_commit.enabled():
+            if num_padding is None:
+                num_padding = 0 if seq_lens_cpu is None else int(torch.count_nonzero(
+                    seq_lens_cpu == self._graph_seq_len_fill_value
+                ))
+            refresh(self, bs, req_pool_indices, num_padding)
+        return replay(self, bs, req_pool_indices, forward_mode, spec_info,
+                      seq_lens_cpu, num_padding, *args, **kwargs)
+
+    @wraps(commit)
+    def update(self, *args, **kwargs):
+        pool = self.linear_attn_backend.state_pool
+        if getattr(pool, "gdn_ssm_replay", False) or (
+            gdn_commit.enabled() and not pool.replayssm_is_kda
+            and getattr(pool, "replayssm_cache_base", None) is None
+        ):
+            return hcu_commit(self, *args, **kwargs)
+        return commit(self, *args, **kwargs)
+
+    base._forward_metadata = forward_metadata
+    base._capture_metadata = capture_metadata
+    base._replay_metadata = replay_metadata
+    hybrid.update_mamba_state_after_mtp_verify = update
+
+
 def register_hooks():
     global _REGISTERED
     if not is_hcu():
@@ -2325,10 +2385,19 @@ def register_hooks():
         if not routed and name in ("init_cuda_graph_state", "_precompile_tilelang_verify"):
             continue
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))
-    for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
-        setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
-    for name, decorators in [('get_indexer_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
-        setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
+    if routed and use_qwen4_kv_storage():
+        H.MambaAttnBackendBase.__init__ = _bind(
+            _BaseMethods.__init__, H, H.MambaAttnBackendBase, "__init__", []
+        )
+        _install_state_slot_hooks(H.MambaAttnBackendBase, H.HybridLinearAttnBackend)
+        H.HybridLinearAttnBackend.commit_handoff = _bind(
+            _HybridMethods.commit_handoff, H, H.HybridLinearAttnBackend, "commit_handoff", []
+        )
+    else:
+        for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
+            setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
+        for name, decorators in [('get_indexer_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
+            setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
     for name, decorators in [('prepare_mixed', ['classmethod'])]:
         setattr(MD.Mamba2Metadata, name, _bind(vars(_MetadataMethods)[name], MD, MD.Mamba2Metadata, name, decorators))
     from hcu_sglang import speculative_kda

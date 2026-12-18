@@ -24,6 +24,7 @@ class DeepEPCurrentTests(unittest.TestCase):
         Buffer.low_latency_dispatch._hcu_quant_type_dispatch = native
         buffer = Buffer()
         worker = SimpleNamespace(
+            runner_backend=object(),
             quant_config={"hcu_w8a8_int8_dispatch": True}, use_fp8=True,
             use_nvfp4=False, return_recv_hook=False,
             num_max_dispatch_tokens_per_rank=128, num_experts=192,
@@ -35,8 +36,9 @@ class DeepEPCurrentTests(unittest.TestCase):
             D, "_deepep_precompile_tp_barrier"
         ), patch.object(D, "_is_hcu", True), patch.object(D, "use_groupgemm", True), patch.object(
             D, "_hcu_deepgemm_is_selected", return_value=True
-        ):
+        ) as selected:
             D._DeepEPDispatcherImplLowLatency._dispatch_core(worker, x, ids, weights)
+        selected.assert_called_once_with(worker.runner_backend)
         self.assertIs(calls[0][0], buffer)
         self.assertIs(calls[0][1][0], x)
         self.assertIs(calls[0][1][2], weights)
@@ -58,6 +60,7 @@ class DeepEPCurrentTests(unittest.TestCase):
         packet = (object(), object(), object(), object(), object())
         buffer = SimpleNamespace(low_latency_dispatch=lambda *args, **kwargs: calls.append(kwargs) or packet)
         worker = SimpleNamespace(
+            runner_backend=object(),
             quant_config={"hcu_legacy_groupgemm": True}, use_fp8=True,
             use_nvfp4=False, return_recv_hook=False,
             num_max_dispatch_tokens_per_rank=128, num_experts=192,

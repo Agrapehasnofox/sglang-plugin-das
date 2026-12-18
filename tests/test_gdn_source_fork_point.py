@@ -24,12 +24,10 @@ import unittest
 SOURCE = (Path(__file__).resolve().parents[1]
           / "hcu_sglang/layers/attention/linear/gdn_source.py")
 
-# Digests of the definitions as merged in #72 (b8ea993). The digests first
-# committed with this test did not match that file on any main commit, so the
-# test was red from the day it landed; re-pinned to the reviewed merge state.
+# The forward_extend state lookup follows SGLang v1.0.0 (168f85b3).
 PINNED = {
     "_convolve_prefill": "685e9a08dbf278b2765f528dbeec6eeb3ce66d92fb4a1cf40d939692353039b0",
-    "forward_extend": "ece02c94499c87efb13b614e74d2615cc5e89fbe312952d6473f9bfb23282b67",
+    "forward_extend": "b630abb6675f4898440fbc74e93f4962a2f7ce6ff7353c3077f172b08afc7478",
     "_verify_attempt": "7699ece34c2620ff555fa8f606577e5ff51aa1f3fbbfc307fb28867f856c4185",
 }
 

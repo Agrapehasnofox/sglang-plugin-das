@@ -17,7 +17,7 @@ from sglang.srt.managers import schedule_batch as SB
 from hcu_sglang.encoder_swa_replay import resets_swa_window
 from sglang.srt.runtime_context import get_platform
 from hcu_sglang.cp_token_counts import folded_replay_rows
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 _NATIVE_INFO = [N.MLPSyncBatchInfo]
 
@@ -1278,7 +1278,7 @@ def around_prepare_mlp_sync_batch_raw(original, *args, **kwargs):
 
 
 def register_hooks():
-    if not is_hcu() or hasattr(N, "DPShutdownVote"):
+    if not is_hcu() or hasattr(N, "DPShutdownVote") or use_qwen4_kv_storage():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._resolve_elastic_world_num_dp_ranks", around__resolve_elastic_world_num_dp_ranks, HookType.AROUND)

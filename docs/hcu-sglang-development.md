@@ -66,6 +66,8 @@
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
+- [2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0](#2026-12-17-qwen38-flash-next-mixed-w4a8-适配-sglang-100)
+- [2026-12-17 Qwen3.8 W4A8 在 gfx938 上的 QSA 和 PD](#2026-12-17-qwen38-w4a8-在-gfx938-上的-qsa-和-pd)
 
 - [2026-12-17 Qwen3-8B 单卡适配](#2026-12-17-qwen3-8b-单卡适配)
 - [2026-12-17 Qwen3 MoE、双卡与图文回归](#2026-12-17-qwen3-moe双卡与图文回归)
@@ -6735,6 +6737,247 @@ SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路
 - 在 HCU 容器执行 `python tests/runtime/fix_prefix_protocol.py -v`。用 TreeSlot 创建真实 Python 树，按新版 evict_until 检验提前停止，并按 KVDemand 检验基础缓存共享池回收；旧接口分支保留。
 - 修复测试构造后，SWA 已回收但 FULL 仍在的 8 token 前缀只匹配 FULL 时命中 0。tree_protocol.py 在新版仅适配 _create_match_validators，普通请求仍调用原生方法；普通、仅 FULL、再普通的命中长度分别为 0、8、0。
 - 修复后 fix_prefix_protocol 6/6、fix_kv_demand 2/2 通过，取代前述四项报错记录。未覆盖 Rust 树、旧版运行时、HiCache 和模型端到端回归。
+
+## 2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0
+
+### 适用范围与改动
+
+在 plugin `56d5f06` 和 adapter `5055932` 上，对照 0.5.22 的 `4b68cc8` 和
+`f5c72b2` 迁移混合 W4A8 权重。目标是 BF16、TP4、attention DP4、EP4、E5M2 KV、
+page 64、INT8 ngram PLE offload 和 EAGLE 3/1/4。1.0.0 使用 `--attn-dp-size 4`。
+通过 `python -m hcu_sglang.launch_server` 启动，包内 YAML 按本地 checkpoint 和参数匹配。
+环境变量优先于 adapter 配置、命令行派生值和配方默认值。两仓分别安装，保留匹配镜像的
+原生 sgl_kernel 动态库。配方默认关闭 adapter 的 SlimQuant 注册。显式请求 Marlin 时，
+即使基础名称已经注册，仍保留它的原有提供方。
+
+- 混合注意力使用官方 state pool、layer router、物理状态槽及图回放。额外交接行只在
+  GDN HIP 开启时刷新。adapter 增加可选 `aiter_hip` VERIFY 和 HIP JIT、PDL 处理。
+- 使用 1.0.0 的请求、预算、调度同步、批次初始化和前缀树校验。纯 prefill 满足布局要求时
+  保留 compact、local routing 和 INT8 交接。DeepEP 的 dispatcher 接收每个 runner 的 backend。
+- QSA 传递 `max_row_keys`，通过 KV 层访问器读写，打包分块读取显式使用
+  `SLOT_INDICES=False`。fast top-k 保留平分时的逻辑索引顺序，支持省略起点。
+  gfx936 上根据布局、数据类型、头数和 FA 符号选择分页路径。回退时压实含空洞的索引，
+  保持图内 scratch 的生命周期。确定性开关为 `SGLANG_HCU_QSA_DETERMINISTIC`。
+- PD 在该配方命中时复用官方 KVStorage、队列和状态传输，通过注册钩子处理提前消费、
+  请求配对、负载分配、异步 rank 查询、超时及注册重试。保留其他模型的版本限制。
+  `allow_send=False` 允许记录前缀边界，禁止提前传输。
+- 核对 PLE 临时卷积输出和 AITER 0.1.9 激活分支。SiLU 原地计算与激活量化融合仍需显式开启。
+  新版 AITER 自带融合路径，私有替换在每个 chunk 初始化量化结果，避免不同分支复用旧值。
+
+### 验证范围
+
+在 DTK 26.10、SGLang 1.0.0、gfx938 上运行 adapter 目标测试、plugin 单元测试、
+Qwen4 运行时和 PD 队列测试。单独开启 GPU 测试验证 GDN、PLE、缓存、图回放与
+fast top-k 的 512/2048 宽度、空行、显式及省略行起点、同分和长行边界。
+分别解析 Mooncake P/D 参数，确认默认分配为 `round_robin` 和 `total_requests`。
+实际 gfx938 按已有保护使用 Triton。gfx936 的 FA 原生分页路径、跨机 PD 传输、
+完整数据集精度和吞吐对比仍待验证。
+
+整模预热时还需要跳过旧版 CPU cache 对 MambaComponent 和回读上下文的覆盖。
+在该配方下，checkpoint 和回读由 1.0.0 管理物理状态槽，避免依赖已移除的
+`int8_ckpt_pool`。保留其他 CPU cache 注册项。回归测试覆盖该选择、关闭配方后的
+原始行为、D 端活跃 rank 和显式路由的优先级。
+
+四卡实测加载 131 个分片和 MTP 草稿模型，目标验证、草稿解码和扩展捕图完成。
+日志确认 compact、局部路由和 INT8 交接均命中。单实例四条 4236 到 4371 token 的输入
+固定到不同 rank，第二轮缓存命中 4224、4224、4288、4352 token。温度为零时，原始长文本
+自由续写仍有差异，未验证与 0.5.22 逐 token 对齐。使用聊天模板关闭思考后，
+约 5600 token 的首句城市提取两轮均为 4/4。
+可选 SiLU 和 INT8 融合核以 BF16 宽度 1280 的 gate/up 输入对比 PyTorch，
+测 0、1、127、128、129、1024、1027 行，最大码差 1，scale 最大绝对差小于 4e-9。
+
+### DP 和 EP 分角色验证
+
+对照 plugin #68、#105、#175 和 #179，P 使用 attention DP2/EP2，D 使用
+attention DP4/EP4。对应的 `--tp-size` 分别为 2 和 4。两个服务内的 attention TP
+及 MoE TP 均为 1。P 开启 prefill delayer，不开投机。D 关闭 TP LM head all-to-all，
+开启 EAGLE 3/1/4 和 `--enable-linear-replayssm-spec`。D 预热发现旧的 speculative_kda
+提交会访问已移除的请求池方法。该配方改用 1.0.0 的 speculative commit，
+通过 layer_router 获取状态池，并原样传递 verify 保存的物理 state_slots。
+保留 speculative_compat 刷新当前草稿宽度的逻辑。
+
+PD 分块请求在下一次准入时可能离开 chunked 槽，而新步的 inflight 计数在
+run_batch 内才增加。在这两者之间提前处理结果，会触发错误的 optimistic requeue
+并清空 extend_end。改在 process_prefill_chunk 保存边界之后、get_new_batch_prefill
+准入之前处理，避开 forward_launched 到 forward_recorded 之间禁止释放 KV 的区间。
+测试直接走 1.0.0 的分离式调度入口检查执行顺序和单次消费。
+
+同机 Mooncake TCP 的 1P1D 验证中，P 端保持 DP2/EP2。PLE offload 时两个 rank
+加载耗时约 630 和 644 秒，预热期间有 rank 长时间等待 HIP 加载 GDN 内核，
+该配置未完成传输验证。另以 `--no-ple-offload-embedding` 将 P 的 PLE 放到显存，
+静态内存比例调到 0.91，D 保留 PLE offload。两端上下文 16384、总 token 上限
+65536。单请求和 4 路并发生成共 5 次通过，覆盖全部 D rank。四路并发的
+4614 到 4650 token 聊天请求跨越 4096 分块，首句城市提取两轮共 8/8 正确，
+第二轮有两条命中 4608 token。未验证双机 6P1D、长上下文容量或性能等价。
+
+### PLE offload 启动复查
+
+与 0.5.22 对照，PLE 量化探测和 adapter 的主机映射实现逐字节相同。
+PLE 表分配、权重加载、映射视图、gather、W4A8 重排和 AITER 专家加载后处理的
+函数语法树一致。主机注册的变化集中在 adapter 模块解析和 HIP runtime 调用写法。
+慢启动日志显示自动探测缺少 pynvml，跳过了 NUMA 绑定。补充
+[DPEP 启动示例](../examples/README.md#qwen38-flash-next-mixed-w4a8)，
+按可见卡顺序显式传递节点，保留默认锁页策略。两仓运行时保持原有行为。
+
+同机同卡复查 P 端 DP2/EP2，保持 PLE offload 和静态比例 0.75。
+继续使用 `SGLANG_PLE_PIN_MEMORY=off` 时，补齐绑定后两个 rank 的权重加载耗时
+40.07、46.85 秒，PD 预热约 4 秒。使用默认锁页策略时分别为 40.43、43.90 秒，
+预热约 3 秒。计时仅覆盖日志标记的加载和预热阶段，机器负载与文件缓存未固定。
+D 端 DP4/EP4 开启 PLE offload、EAGLE 3/1/4、ReplaySSM 和解码图。
+六个 rank 均映射 INT8 表。同机 Mooncake TCP 下 5 条生成请求完成，
+跨分块首句城市提取两轮共 8/8 正确，第二轮 4 条各命中 4608 token。
+两端健康检查返回 200。无绑定的旧测试仅用于诊断，生产节点需按实际拓扑配置。
+
+### PD 的 SIGTERM 退出与其他精度适配复查
+
+对照官方 0.5.22 和 1.0.0，P 端的 CommonKVBootstrapServer 在独立守护线程上运行
+uvloop。两个版本都提供 close，但常规 SIGTERM 收尾没有回收这个线程。整模原日志在
+HTTP 关闭后两次出现 uvloop 回调进入 PyGILState_Ensure 时的段错误，退出码 139。
+使用真实 Mooncake bootstrap 和模拟的 watchdog 返回，原路径仍有一个运行中的循环
+和一个清理任务。单独调用 close 又会留下未取消的任务。
+
+在 Qwen4 PD 的 TokenizerManager.sigterm_watchdog 返回时，插件在所属循环上
+取消 bootstrap 后台任务，再调用原生 close 并检查线程是否已退出。请求排空和
+scheduler 退出仍沿用宿主逻辑。无 bootstrap 的 D 端跳过清理。最小复现中线程退出、
+循环关闭、任务数归零。旧版替换的非 overlap prefill 循环也补回 deferred 请求回放，
+优先使用宿主方法。1.0.0 原生队列保留 ingest_requests。
+
+补齐 Flash Next BF16、Channel FP8、Channel INT8 配方，区分 35B BF16 与
+Flash Next 的并行约束，识别正式 qwen4_moe 的 slimquant_w8a8 配置。
+W16A16 EP 按本地专家数选型，传全局专家数与映射。使用模拟算子检查 MoE-C
+权重重排和映射。在 gfx938 上没有对应 MoE-C 表，实测 AITER Triton 回退。
+BF16 输入与权重，K=2048、中间维度 512、全局 256 个专家、top-k 8，
+本地 128 或 64 个专家、1 或 32 个 token，对照同输入的 FP32 SiLU 逐专家
+加权结果，四组相对 L2 误差均低于 0.43%。该测试构造单 rank 的专家映射，
+没有测试跨卡通信或 gfx936 MoE-C 实际执行。
+
+单元测试覆盖配方选择、参数覆盖、EP 布局、deferred 回放和后台线程回收。
+在 gfx938 上以 P DP2/EP2、D DP4/EP4 验证同机 Mooncake TCP，双方均开启
+PLE offload，D 启用 EAGLE 3/1/4 和 ReplaySSM。每轮完成 5 条生成请求和
+两批共 8 条跨分块城市提取，健康检查均为 200。整模覆盖 Mixed W4A8，
+其余精度仅覆盖配方或算子。未验证多机、强制退出、启动中断和长时间负载。
+
+两次独立启动分别先停 P 和先停 D。P 从收到 SIGTERM 到确认 bootstrap 线程退出
+分别约 8 秒和 6 秒，均早于 HTTP 关闭完成。两次 P 和 D 退出码均为 0，
+未再出现段错误或未回收任务提示。仍有 nanobind 引用泄漏警告，来源未定位。
+插件 unittest 共 625 项，跳过 26 项，其余通过。专项 pytest 通过 242 项，
+跳过 63 项。两仓 L0 通过。
+
+## 2026-12-17 Qwen3.8 W4A8 在 gfx938 上的 QSA 和 PD
+
+本轮在 1.0.0 插件中修改 QSA、HC mix、状态写回和 Mooncake P 端调度。
+Adapter、上游调度循环、Router 和 FA 二进制保持不变。两端使用同一镜像
+`e0e9236a66d7`，核对了两机的 FA、sgl_kernel、模型配置和 tokenizer 文件哈希。
+
+- 以输入张量所在卡的架构判断 gfx936 或 gfx938。仍检查张量布局、数据类型、
+  头数、缩放和 FA 接口。分页选点以 4 个 128 维 BF16 查询头对 1 个压缩键头，
+  选 512 个组，展开到 2048 个位置并补齐最多 3 个尾部位置。保留负数掩码。
+  选点与注意力分开调度。在 gfx938 上压缩键数至少 8192、启用 key 分段且
+  未指定确定性选点时，长 prefill 使用分段 MQA 和原有 top-k。
+  设置 `SGLANG_HCU_QSA_PREFILL_KEY_SPAN=0` 可以恢复融合分页选点。
+  解码保持融合选点。分页注意力使用 24 个查询头、2 个 KV 头、头维 256 和 64 token 页。
+- P 端 wait 模式在等待上一批结果时按宿主能力轮询 transfer queue。
+  Mixed W4A8 配方对 Mooncake prefill 打开
+  `SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING`。下一次 forward 前，
+  仅在分片组大小、attention CP 和 PP 均为 1 时，给新提交且已握手的末块一次
+  补轮询机会。宿主负责确认完成、释放请求和响应客户端。
+  `SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS` 的配方值为 500，显式设为 0 可取消补轮询。
+- 用 `HCU_PLUGIN_RUN_GPU_TESTS=1` 运行 `tests/runtime` 下的
+  `qwen4_qsa_paged_long.py`、`qwen4_qsa_native_decode.py`、
+  `qwen4_qsa_split_key.py`、`qwen4_qsa_kv.py`、`qwen4_split_hc_mix.py`、
+  `qwen4_flat_state_scatter.py` 和 `qwen4_v1_launch.py`。
+  长度 250000 和 8455 的乱序页表上，prefill、decode 和换页后图重放共 30 行
+  的有效位置集合均与 FP32 参考一致。以相同 E5M2 KV 反量化后计算 FP32 参考，
+  prefill 最大绝对误差 0.0000891 以内。HC mix 使用 BF16 输入和权重，
+  覆盖 1、4、16 行，绝对和相对容差分别为 0.004 和 0.015。
+  FP32 状态按层、源行和步号写回，逐元素一致。ReplaySSM 服务不经过该写回路径。
+- 在 250000 上下文、35600 个新增 token 上，4 次热测中位数为融合选点 380.17 ms、
+  分段选点 133.32 ms、分页 FP8 注意力 40.11 ms、打包后 Triton 注意力 111.83 ms。
+  另一次同输入比较有 3 行各差一个组，交换组的 FP32 分数差最大约 0.00000763。
+  不能据此保证不同选点路径逐 token 一致。未在 gfx936 复测，其他模型的端到端精度待验。
+
+双机 6P1D 使用 6 个两卡 attention DP2/EP2 的 P 和 1 个四卡 attention DP4/EP4
+的 D，PLE offload、Mooncake RDMA、EAGLE 3/1/4 和 ReplaySSM。默认 500 ms
+补轮询下仍观察到同机末块跨越下一次 forward。仅在与 D 同机的两个 P 上显式设置
+`SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=2500`，其余四个 P 保留 500 ms。
+同机 P 两个 rank 分别在 706 和 711 ms 内完成一次补轮询。
+
+250000 输入、实际复用 214400，14 并发各 42 条，固定输出 1000。
+清缓存重新预热后重复一次。两轮 P90 TTFT 为 10.795 和 12.325 秒，
+P90 TPOT 为 20.16 和 19.30 ms，吞吐 486.75 和 492.34 输出 token/s。
+D 发出后到客户端可见的最大间隔分别为 166.3 和 0.3 ms。
+两轮超 10 秒的请求在 D 端均已超标。12 并发、36 条、输出 1250 的一轮
+P90 TTFT 为 8.582 秒，P90 TPOT 为 20.97 ms，吞吐 459.19 输出 token/s。
+闭环补发受生成内容和投机接受长度影响。当前不满足 14 并发的 10 秒目标。
+
+同一算子组合、500 ms 配方下，250000 token 城市检索首次 10 条正确、2 条
+在共用卡期间触发 KV 等待超时。清缓存重新测量 12 条全部正确。
+GSM8K 前 128 题，生成上限 512 时 119 题正确，仅放宽截断题至 2048 后
+合计 123 题正确。没有验证完整数据集、长稳或其他拓扑的超时设置。
+
+## 2026-12-18 Qwen3.8 与 Kimi KDA 状态初始化兼容
+
+同步 SGLang 1.0.0 分支的 Kimi 修复后，先运行
+`tests/runtime/fix_kda_state_router.py` 复现 KDA 初始化缺少 `handoff_rows_list`。
+在有 `state_layer_cache` 的版本，注册 Qwen4 状态槽钩子前绑定上游的初始化方法。
+该方法先调用原生构造函数建立状态路由，再初始化 HCU 交接缓冲区。
+旧版池和 Qwen4 的图捕获、重放及 ReplaySSM 提交路径保持不变。
+核对上游 Indexer 的独立投影与 Kimi SlimQuant 的混合 QKVG 变化后，
+更新两份 AST 校验记录，保留原始来源摘要。
+
+与 adapter 的 GLM 默认配置合并结果组合验证。gfx938、DTK 26.10、SGLang 1.0.0
+环境下，KDA 状态路由、Kimi 混合精度、KV 回收及前缀匹配共 12 项通过。
+Qwen4 等专项 251 项通过、64 项跳过，实卡算子测试 60 项和 16 个子用例通过。
+unittest 共 625 项，26 项跳过，其余通过。未重跑整模精度和 6P1D 性能。
+
+## 2026-12-18 Qwen3.8 DPEP 与 DeepSeek-V4.1 分离部署兼容
+
+SGLang 1.0.0 使用 KVStorage 时，DeepSeek-V4.1 的传输注册会提前返回。
+合入该分支后，`tests/runtime/qwen4_v1_launch.py` 从
+`disaggregation.register_hooks` 复现了 Qwen4 预填充排空、末块轮询、解码端
+rank 查询和退出清理钩子未注册的问题。现在先识别 Qwen4 的存储配置，
+交给原有 PD 开关选择钩子。DeepSeek-V4.1 保留 Mooncake 校验和 CP 分层传输。
+其他模型继续执行原有 KVStorage 限制。
+
+Qwen4 保留原生批次初始化和紧凑预填充路径。其他模型沿用上游的初始化保护
+和 MLP 同步。存在 DPShutdownVote 时使用原生调度批和退出投票。
+在插件环境字段注册之前，按默认关闭处理 Qwen4 开关。
+
+在 gfx938、DTK 26.10、SGLang 1.0.0 环境执行定向回归。
+新增的五项注册和参数检查通过，覆盖 Qwen4 PD 开关、非 Qwen4 存储注册、
+预填充和解码参数校验。独立运行 release_shapes_cpu 的 27 项及 4 个子用例通过，
+FA3 接口的 9 项和 DeepSeek-V4.1 的 CP、Engram 测试 18 项通过。
+Qwen4 实卡测试组 65 项及 16 个子用例通过，包含上述五项新检查。
+未重跑整模 DPEP、6P1D 性能或完整精度评测。
+
+## 2026-12-18 Qwen3.8 与 GLM-5.3 的启动和状态提交兼容
+
+合入 GLM-5.3 和 Flash 的启动默认值后，Qwen4 仍从模型配方读取配置。
+在 SGLang 1.0.0 的状态路由接口上，Qwen4 KVStorage 保留原生元数据和
+验证后提交入口。GDN 使用验证阶段传入的物理工作槽和跟踪槽，直接调用
+未传槽时从当前前向批次获取。其他模型保留上游 KDA 元数据和延迟提交，
+替换推测解码提交函数前检查状态路由和槽转交接口。
+
+使用 gfx938 和 SGLang 1.0.0 运行回归。GLM-5.3 相关单测 41 项、Kimi
+状态路由和缓存等 12 项、Qwen4 实卡测试组 65 项及 16 个子用例通过。
+DeepEP 低延迟分发测试最初缺少新增的 runner_backend 字段，按调度器
+初始化接口补齐并检查传参后，相关接口测试组 43 项通过。
+未重跑整模 DPEP、长输入性能及完整精度集。
+
+## 2026-12-18 Qwen3.8 DPEP 与 KVStorage 分离注册
+
+合入 SGLang 1.0.0 的通用 P/D 和 EPD 支持时，直接使用通用入口会漏掉
+Qwen4 预填充排空钩子，还会在关闭 Qwen4 PD 时安装其他模型的传输包装。
+在 disaggregation.register_hooks 中先识别 Qwen4 KVStorage，按配方开关
+注册专用调度、rank 查询和退出清理。其他模型使用通用队列、跨 rank
+预分配回滚、GLM 布局检查和 DeepSeek-V4.1 状态描述。KVStorage 的
+Prefill 和 Decode 均由原生参数校验处理，保留原生异常。
+
+在 gfx938、SGLang 1.0.0 环境用 qwen4_v1_launch.py 验证四种开关组合和
+两种参数校验路径，六项通过。分别从插件入口连续注册两次再应用钩子，
+确认两种配置的钩子各自生效且没有重复。使用 1.0.0 参考源码运行
+test_pd_kv_storage.py 的 25 项测试通过，跨 rank 故障采用模拟输入。
+未重跑整模 DPEP、跨机传输、长输入性能或完整精度评测。
 
 ## 2026-12-18 SGLang 1.0.0 EPLB 静态专家放置兼容
 

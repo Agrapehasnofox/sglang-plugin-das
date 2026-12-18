@@ -33,13 +33,19 @@ def make_case(monkeypatch, device, lengths=(7, 3), channels=16, dtype=torch.floa
     offsets = torch.cat([torch.arange(n, device=device) for n in lengths])
     indices = torch.arange(len(lengths), device=device) + 1
     x = torch.randn(sum(lengths), channels, device=device, dtype=dtype)
-    pool = SimpleNamespace(short_conv_layer_cache=lambda _: state)
-    monkeypatch.setitem(N.Qwen4ExpPLELayer._short_conv.__globals__, "get_req_to_token_pool", lambda: pool)
+    view = SimpleNamespace(layer_cache=lambda _: state)
+    handle = SimpleNamespace(view=view, view_layer_id=0)
+    pool = SimpleNamespace(layer_router=SimpleNamespace(read=lambda *_: handle))
+    scope = N.Qwen4ExpPLELayer._short_conv.__globals__
+    monkeypatch.setitem(scope, "get_token_to_kv_pool", lambda: pool)
+    monkeypatch.setitem(scope, "SHORT_CONV_PART", "short_conv")
+    monkeypatch.setitem(scope, "_use_qwen4_varlen_prefill", lambda *_: False)
+    monkeypatch.setitem(scope, "_is_npu", False)
     monkeypatch.setitem(N.Qwen4ExpPLELayer._short_conv.__globals__, "_ple_track_targets", lambda *args: None)
     layer = SimpleNamespace(layer_id=0, short_conv_state_len=4,
                             conv_channels=channels, short_conv_dilation=2,
                             conv1d=SimpleNamespace(weight=weight))
-    batch = SimpleNamespace(mode=ForwardMode.EXTEND, use_decode_fast_path=False,
+    batch = SimpleNamespace(mode=ForwardMode.EXTEND, query_start_loc=None, use_decode_fast_path=False,
                             lengths=length, row_width=max(lengths), req_indices=req,
                             token_offsets=offsets, state_indices=indices)
     forward = SimpleNamespace(forward_mode=ForwardMode.EXTEND)

@@ -26,15 +26,68 @@ struct FastTopKParams {
 };
 
 SGL_DEVICE auto convert_to_uint8(float x) -> uint8_t {
-  const __half h = __float2half_rn(x);
+  const __half h = __float2half_rn(x == 0.0f ? 0.0f : x);
   const uint16_t bits = __half_as_ushort(h);
   const uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
   return static_cast<uint8_t>(key >> 8);
 }
 
 SGL_DEVICE auto convert_to_uint32(float x) -> uint32_t {
-  const uint32_t bits = __float_as_uint(x);
+  const uint32_t bits = __float_as_uint(x == 0.0f ? 0.0f : x);
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+SGL_DEVICE auto selection_key(float x, uint32_t index) -> uint64_t {
+  return (static_cast<uint64_t>(convert_to_uint32(x)) << 32) | index;
+}
+
+template <int kTopK>
+SGL_DEVICE void streaming_topk(const float* input, int* index, int row_start, int length) {
+  alignas(128) __shared__ int histogram[2][256 + 128];
+  __shared__ int threshold;
+  __shared__ int counter;
+  const int tx = threadIdx.x;
+  int remaining = kTopK;
+  uint64_t prefix = 0;
+  uint64_t mask = 0;
+  for (int round = 0; round < 8; ++round) {
+    if (tx <= 256) histogram[0][tx] = 0;
+    __syncthreads();
+    const int shift = 56 - 8 * round;
+    for (int idx = tx; idx < length; idx += kThreadsPerBlock) {
+      const auto key = selection_key(input[row_start + idx], idx);
+      if ((key & mask) == prefix) {
+        ::atomicAdd(&histogram[0][(key >> shift) & 0xff], 1);
+      }
+    }
+    __syncthreads();
+    for (int step = 0; step < 8; ++step) {
+      if (tx < 256) {
+        int value = histogram[step & 1][tx];
+        if (tx + (1 << step) < 256) value += histogram[step & 1][tx + (1 << step)];
+        histogram[(step & 1) ^ 1][tx] = value;
+      }
+      __syncthreads();
+    }
+    if (tx < 256 && histogram[0][tx] > remaining && histogram[0][tx + 1] <= remaining) {
+      threshold = tx;
+    }
+    __syncthreads();
+    remaining -= histogram[0][threshold + 1];
+    prefix |= static_cast<uint64_t>(threshold) << shift;
+    mask |= uint64_t{0xff} << shift;
+    __syncthreads();
+    if (remaining == 0) break;
+  }
+  const uint64_t cutoff = prefix | ~mask;
+  if (tx == 0) counter = 0;
+  __syncthreads();
+  for (int idx = tx; idx < length; idx += kThreadsPerBlock) {
+    if (selection_key(input[row_start + idx], idx) > cutoff) {
+      index[::atomicAdd(&counter, 1)] = idx;
+    }
+  }
+  __syncthreads();
 }
 
 // When length <= kTopK, write the indices directly.
@@ -131,8 +184,8 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
         // fuse the histogram computation here
         if (pos < int(SMEM_INPUT_SIZE)) {
           s_input_idx[0][pos] = idx;
-          const auto bin = convert_to_uint32(raw_input);
-          const auto sub_bin = (bin >> 24) & 0xFF;
+          const auto bin = selection_key(raw_input, idx);
+          const auto sub_bin = (bin >> 56) & 0xFF;
           ::atomicAdd(&s_histogram[sub_bin], 1);
         }
       }
@@ -140,9 +193,14 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
     __syncthreads();
   }
 
+  if (s_num_input[0] > int(SMEM_INPUT_SIZE)) {
+    streaming_topk<kTopK>(input, index, row_start, length);
+    return;
+  }
+
   // stage 2: refine with 8bit radix passes
-#pragma unroll 4
-  for (int round = 0; round < 4; ++round) {
+#pragma unroll 8
+  for (int round = 0; round < 8; ++round) {
     __shared__ int s_last_remain;
     const auto r_idx = round % 2;
 
@@ -164,8 +222,8 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
     if (topk == 0) {
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
         const auto idx = s_input_idx[r_idx][i];
-        const auto offset = 24 - round * 8;
-        const auto bin = (convert_to_uint32(input[idx + row_start]) >> offset) & 0xFF;
+        const auto offset = 56 - round * 8;
+        const auto bin = (selection_key(input[idx + row_start], idx) >> offset) & 0xFF;
         if (bin > threshold_bin) {
           const auto pos = ::atomicAdd(&s_counter, 1);
           index[pos] = idx;
@@ -182,13 +240,13 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
         const auto idx = s_input_idx[r_idx][i];
         const auto raw_input = input[idx + row_start];
-        const auto offset = 24 - round * 8;
-        const auto bin = (convert_to_uint32(raw_input) >> offset) & 0xFF;
+        const auto offset = 56 - round * 8;
+        const auto bin = (selection_key(raw_input, idx) >> offset) & 0xFF;
         if (bin > threshold_bin) {
           const auto pos = ::atomicAdd(&s_counter, 1);
           index[pos] = idx;
         } else if (bin == threshold_bin) {
-          if (round == 3) {
+          if (round == 7) {
             const auto pos = ::atomicAdd(&s_last_remain, -1);
             if (pos > 0) {
               index[kTopK - pos] = idx;
@@ -198,7 +256,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
             if (pos < int(SMEM_INPUT_SIZE)) {
               // fuse the histogram computation here
               s_input_idx[r_idx ^ 1][pos] = idx;
-              const auto bin = convert_to_uint32(raw_input);
+              const auto bin = selection_key(raw_input, idx);
               const auto sub_bin = (bin >> (offset - 8)) & 0xFF;
               ::atomicAdd(&s_histogram[sub_bin], 1);
             }
@@ -217,7 +275,7 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
   device::PDLWaitPrimary<kUsePDL>();
 
   const auto bid = static_cast<uint64_t>(blockIdx.x);
-  const auto row_start = params.row_starts[bid];
+  const auto row_start = params.row_starts != nullptr ? params.row_starts[bid] : 0;
   const auto length = params.lengths[bid];
   const auto indice = params.indices + bid * kTopK;
   const auto score = params.input + bid * params.input_stride;
@@ -238,7 +296,7 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
  * Row b selects the kTopK largest values in
  * score[b, row_starts[b] : row_starts[b] + lengths[b]) and writes their
  * indices (relative to row_starts[b]) into indices[b]. Unfilled slots are
- * -1 when lengths[b] < kTopK.
+ * -1 when lengths[b] < kTopK. Without row_starts, every row starts at 0.
  */
 template <int kTopK, bool kUsePDL>
 struct FastTopKKernel {
@@ -246,7 +304,7 @@ struct FastTopKKernel {
 
   static void
   run(const tvm::ffi::TensorView score,
-      const tvm::ffi::TensorView row_starts,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView lengths) {
     using namespace host;
@@ -254,17 +312,21 @@ struct FastTopKKernel {
     auto L = SymbolicSize{"length"};
     auto S = SymbolicSize{"input_stride"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
         .with_dtype<fp32_t>()
         .with_device(device)
         .verify(score);
-    TensorMatcher({B})  // row_starts
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(row_starts);
+    const int32_t* row_starts_ptr = nullptr;
+    if (row_starts.has_value()) {
+      TensorMatcher({B})  // row_starts
+          .with_dtype<int32_t>()
+          .with_device(device)
+          .verify(row_starts.value());
+      row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
+    }
     TensorMatcher({B, kTopK})  // indices
         .with_dtype<int32_t>()
         .with_device(device)
@@ -276,7 +338,7 @@ struct FastTopKKernel {
 
     const auto params = fast_topk_detail::FastTopKParams{
         .input = static_cast<const float*>(score.data_ptr()),
-        .row_starts = static_cast<const int32_t*>(row_starts.data_ptr()),
+        .row_starts = row_starts_ptr,
         .indices = static_cast<int32_t*>(indices.data_ptr()),
         .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
         .input_stride = S.unwrap(),

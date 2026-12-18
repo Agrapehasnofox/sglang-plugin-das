@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, List, Tuple
 
-from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
 from hcu_sglang.disagg import state_layout as _state_layout
 
 logger = logging.getLogger(__name__)
@@ -329,6 +329,15 @@ def around_skip_replicated_state(original, manager):
 
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if use_qwen4_kv_storage():
+        from sglang.srt.environ import envs
+
+        if is_hcu() and envs.SGLANG_HCU_QWEN4_PD.get():
+            from hcu_sglang.disagg import qwen4
+
+            qwen4.register_hooks()
+        return
 
     from hcu_sglang.disagg.integration import register_hooks as register_pd
     register_pd()

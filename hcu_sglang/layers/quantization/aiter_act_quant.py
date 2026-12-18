@@ -18,12 +18,21 @@ _SOURCE_HASHES = {
 }
 
 
+_AITER_019_HASHES = {
+    "aiter_moe": "940dbe0d04129b6b13a3c76a9b3451f16a79d90b2e14752e6171de4a0b7feed3",
+    "inplace_fused_experts": "f5f4e7db429783d24c87ad14b084330df697684c73cd3459c844579f0df7b690",
+    "outplace_fused_experts": "9631725fc865c0cbab3744f7b4cd9c7955bc1836f38decfaffd3dbda7936107b",
+    "moe_c_fused_experts": "a329131ecce42f57dce43b61d50a1e0a371ec83431b15a3a5ca7e64fc5078596",
+    "fused_experts_impl_marlin": "ae901429d2d1604a6158953a4c4515fe3a0c132a55ffc6bfe6564ed6e2da26cf",
+}
+
+
 def _syntax(original):
     if not isinstance(original, types.FunctionType) or original.__closure__:
         raise RuntimeError("AITER activation fusion requires verified Python functions")
     tree = ast.parse(textwrap.dedent(inspect.getsource(original)).strip())
     digest = hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
-    if digest != _SOURCE_HASHES[original.__name__]:
+    if digest not in (_SOURCE_HASHES[original.__name__], _AITER_019_HASHES[original.__name__]):
         raise RuntimeError("AITER activation fusion source changed; review compatibility or disable fusion")
     return tree
 
@@ -72,8 +81,15 @@ class _FuseActivation(ast.NodeTransformer):
             ).body[0]
             replacement.orelse = node.body
             node.body = [replacement]
-            return [*ast.parse("_hcu_q = None\n_hcu_scale = None").body, node]
+            return node
         return self.generic_visit(node)
+
+    def visit_For(self, node):
+        before = self.activations
+        self.generic_visit(node)
+        if self.activations > before:
+            node.body[:0] = ast.parse("_hcu_q = None\n_hcu_scale = None").body
+        return node
 
     def visit_Call(self, node):
         if (isinstance(node.func, ast.Name)

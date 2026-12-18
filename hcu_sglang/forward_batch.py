@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.model_executor import forward_batch_info as N
 from sglang.srt.distributed.utils import all_gather_single
-from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
 from hcu_sglang.disagg.hidden_state import get_pd_hidden_capture_layer_ids
 from hcu_sglang.disagg.hidden_capture_consensus import agree_pd_hidden_capture_layers
 
@@ -994,11 +994,37 @@ class ForwardBatchMethods:
 
 
 
+def _install_qwen4_batch_hooks(batch_class):
+    from functools import wraps
+    from hcu_sglang.models.qwen.qwen4_exp import compact_layout
+
+    init = batch_class.init_new.__func__
+    prepare = batch_class.prepare_mlp_sync_batch
+
+    @wraps(init)
+    def init_new(cls, batch, model_runner, **kwargs):
+        result = init(cls, batch, model_runner, **kwargs)
+        result.dp_pure_prefill = getattr(batch, "dp_pure_prefill", False)
+        return result
+
+    @wraps(prepare)
+    def prepare_sync(self, model_runner):
+        if self.dp_pure_prefill and compact_layout(self, model_runner, self.global_num_tokens_cpu) is not None:
+            return ForwardBatchMethods.prepare_mlp_sync_batch(self, model_runner)
+        return prepare(self, model_runner)
+
+    batch_class.init_new = classmethod(init_new)
+    batch_class.prepare_mlp_sync_batch = prepare_sync
+
+
 def register_hooks():
     if not is_hcu():
         return
     from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
+    if use_qwen4_kv_storage():
+        _install_qwen4_batch_hooks(ForwardBatch)
+        return
     keep_native_init = sglang_has_kv_storage() or "iteration_ids" in signature(
         ForwardBatch.init_new
     ).parameters

@@ -131,6 +131,10 @@ def around_SharedSWAPrefillBudget(original, self, *args, **kwargs):
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt.mem_cache import prefill_budget
+
+    if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.mem_cache.prefill_budget.PrefillBudget.check_prefill", around_PrefillBudget, HookType.AROUND)
     HookRegistry.register("sglang.srt.mem_cache.prefill_budget.SWAPrefillBudget.check_prefill", around_SWAPrefillBudget, HookType.AROUND)

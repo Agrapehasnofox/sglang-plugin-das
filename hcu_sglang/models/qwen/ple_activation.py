@@ -10,7 +10,10 @@ import types
 
 
 logger = logging.getLogger(__name__)
-_SOURCE_SHA256 = "9340ba26cbb2b12ec431bb85a456ca3ff33885e86eab200534a724d7512c38ab"
+_SOURCE_HASHES = {
+    "9340ba26cbb2b12ec431bb85a456ca3ff33885e86eab200534a724d7512c38ab",
+    "80afc75a183a766c03b3d3fa89ca9af1283f8c9f5dc6cdc552f6693aa281126c",
+}
 
 
 class _PrivateFunctional:
@@ -32,7 +35,7 @@ def _build(original):
         raise RuntimeError("PLE activation requires the verified community method")
     source = textwrap.dedent(inspect.getsource(original)).strip()
     syntax = ast.dump(ast.parse(source), include_attributes=False)
-    if hashlib.sha256(syntax.encode()).hexdigest() != _SOURCE_SHA256:
+    if hashlib.sha256(syntax.encode()).hexdigest() not in _SOURCE_HASHES:
         raise RuntimeError("PLE activation community method changed; review temporary ownership")
     namespace = dict(original.__globals__)
     namespace["F"] = _PrivateFunctional(namespace["F"])

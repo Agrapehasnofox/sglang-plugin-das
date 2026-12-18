@@ -134,7 +134,7 @@ def install_quantization_method(requested: str | None = None) -> bool:
             if existing is not None and existing is not config
         ]
         if foreign:
-            if on_our_names:
+            if on_our_names and not (requested == SLIMQUANT_MARLIN_NAME and name == SLIMQUANT_NAME):
                 raise RuntimeError(
                     f"Quantization {name!r} is already registered by {foreign[0]!r}; "
                     "disable the other provider. With hcu-adapter, set "

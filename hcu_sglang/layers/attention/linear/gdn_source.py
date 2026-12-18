@@ -81,7 +81,7 @@ def forward_decode(
     if _is_hip and isinstance(mixed_qkv, torch.Tensor) and mixed_qkv.shape[0] == 0:
         return mixed_qkv.new_zeros((1, 0, layer.num_v_heads, layer.head_v_dim))
 
-    layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+    layer_cache = gdn_commit.layer_cache_for(self, layer.layer_id)
     conv_states = layer_cache.conv[0]
     ssm_states = layer_cache.temporal
     query_start_loc = self.forward_metadata.query_start_loc
@@ -354,7 +354,7 @@ def forward_extend(
     )
     # Real prefill only: seeding on the MTP draft extend would copy the whole
     # state (6 GiB per step) for slots that already have a live handoff row.
-    mamba_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+    mamba_cache = gdn_commit.layer_cache_for(self, layer.layer_id)
     inter = getattr(mamba_cache, "intermediate_ssm", None)
     if inter is not None and forward_batch.forward_mode.is_extend_without_speculative():
         gdn_commit.seed_prev(
@@ -394,7 +394,7 @@ def _verify_plan(self, layer, forward_batch, mixed_qkv):
         return None
     if mixed_qkv.shape[0] == 0:
         return None
-    mamba_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+    mamba_cache = gdn_commit.layer_cache_for(self, layer.layer_id)
     if (mamba_cache.replayssm_d is not None
             or mamba_cache.replayssm_rawv is not None):
         return None

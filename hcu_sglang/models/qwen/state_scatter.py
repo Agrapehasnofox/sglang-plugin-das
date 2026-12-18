@@ -1,9 +1,14 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
 from hcu_sglang.utils.detection import get_gcn_arch
+
+
+_logged = False
 
 
 @triton.jit
@@ -47,7 +52,7 @@ def around_state_scatter(original, dst, src, dst_indices_raw, step_indices_raw,
         return original(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
     if not (
         dst.is_cuda and dst.dtype == src.dtype == torch.float32
-        and dst.device == src.device and get_gcn_arch().startswith("gfx936")
+        and dst.device == src.device and get_gcn_arch(dst.device.index or 0).split(":", 1)[0] in ("gfx936", "gfx938")
         and dst.ndim == 5 and src.ndim == 6
         and dst.shape[0] == src.shape[0] == 36
         and dst.shape[2:] == src.shape[3:] == (48, 128, 128)
@@ -66,4 +71,9 @@ def around_state_scatter(original, dst, src, dst_indices_raw, step_indices_raw,
         ))
     ):
         return original(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
-    return flat_scatter(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
+    global _logged
+    output = flat_scatter(dst, src, dst_indices_raw, step_indices_raw, src_indices_raw)
+    if not _logged:
+        logging.getLogger(__name__).info("Qwen4 flat state scatter active")
+        _logged = True
+    return output

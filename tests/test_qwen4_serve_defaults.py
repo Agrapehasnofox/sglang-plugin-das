@@ -65,6 +65,7 @@ class Qwen4ServeDefaultsTests(unittest.TestCase):
         self.config['compression_config'] = {'quant_method': 'fp8'}
         self.assertEqual(self.apply(), {})
         self.config.pop('compression_config')
+        self.config['quantization_config'] = {'quant_method': 'fp8'}
         self.assertEqual(self.apply(), {})
 
     def test_non_hcu_remains_untouched(self):

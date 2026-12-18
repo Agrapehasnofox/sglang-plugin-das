@@ -64,7 +64,7 @@ class Dependency(MagicMock):
 class CpuImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     packages = set(
         "aiohttp aiter causal_conv1d compressed_tensors deep_ep deepgemm flash_mla "
-        "lightop mate msgspec numpy requests scipy sgl_kernel sglang torch transformers triton zmq".split()
+        "lightop mate msgspec numpy requests scipy sgl_kernel sglang torch torchaudio transformers triton zmq".split()
     )
 
     def find_spec(self, fullname, path=None, target=None):
