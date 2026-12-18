@@ -35,10 +35,19 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
 def after_video_request_extra_fields(
     fields: frozenset[str], _cls: type
 ) -> frozenset[str]:
-    return fields | {"enable_spectrum", "spectrum_params"}
+    return fields | {"enable_spectrum", "spectrum_params", "teacache_params"}
 
 
 def around_denoising_full_loop(original, stage, batch, server_args):
+    if getattr(batch, "enable_teacache", False):
+        from hcu_sglang.multimodal_gen.minimax_h3_teacache import request_scope
+
+        with request_scope(batch, server_args):
+            return _run_denoising_full_loop(original, stage, batch, server_args)
+    return _run_denoising_full_loop(original, stage, batch, server_args)
+
+
+def _run_denoising_full_loop(original, stage, batch, server_args):
     if not is_hcu():
         return original(stage, batch, server_args)
 
@@ -59,8 +68,6 @@ def around_denoising_full_loop(original, stage, batch, server_args):
                         _A2A_STAGING_BUFFERS.pop(key, None)
 
 
-
-
 def register_hooks(registry=None) -> None:
     from hcu_sglang.multimodal_gen import minimax_h3_quant_loader, minimax_h3_modulation
 
@@ -68,8 +75,13 @@ def register_hooks(registry=None) -> None:
     minimax_h3_modulation.register_hooks(registry)
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     if registry is not None:
+        from hcu_sglang.multimodal_gen import minimax_h3_teacache
+
         HookRegistry = registry
+        minimax_h3_teacache.register_hooks(registry, HookType)
+
     from hcu_sglang.multimodal_gen import minimax_h3_vae
 
     HookRegistry.register(
@@ -96,7 +108,6 @@ def register_hooks(registry=None) -> None:
         minimax_h3_vae.around_setup_forward,
         HookType.AROUND,
     )
-
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm",
         around_apply_qk_norm,

@@ -6926,3 +6926,21 @@ Prefill 运行分层写入修正后的代码，Decode 在修改前已启动，�
 - 用官方 1.0.0 注册器和离线替身分别运行五组 CPU 注册回归。默认 HCU 和可选组合分别有 10 和 15 个多层目标，MiniMax 可选组合有 2 个，Kimi 精简入口与 MiniMax 默认入口均无多层目标。
 - `tests/test_around_hook_pairs.py` 比对重复注册、`reset()` 和直接清空注册表后的完整目标、个数与顺序。两个 Mamba 外部链接器仍各由 CPU 缓存注册一次。缓存索引、DSpark、MiniMax 诊断与 GEMM 按注册表补回钩子，避免重复修改宿主类。
 - 本地检查覆盖 L0、导览构建和契约测试。契约检查使用官方源码片段和 CPU 依赖替身。保留此前核对的 Indexer 和 SlimQuant 实现指纹与来源指纹。本次修复的文件未被 JSON 中的 AST 指纹覆盖。未验证设备推理、浏览器截图或远端 CI。
+## 2026-12-17 MiniMax H3 TeaCache 迁移到 SGLang 1.0.0
+
+基于 `release/sglang_v1.0.0` 的 `e356301`，迁移 0.5.22 的 #267（`92ca9a1`）。
+上游 H3 默认拒绝 TeaCache，插件仅对基础采样器显式开启的请求接管校验与跳步，
+复用 DiT 的 Spectrum 分支入口而不启用 Spectrum。保留 1.0.0 独立扩散注册表，
+新增 7 个 Hook 并同步目标清单和注册测试。未开启时沿用原路径。
+
+请求使用 `quality="lossless"`、`enable_teacache=true`，可选
+`teacache_params={"teacache_thresh":0.1}`。关闭 Spectrum、Cache-DiT、rollout、
+编译、breakable CUDA Graph 和 FSDP，保持 AdaLN 常驻。缓存按请求隔离；
+SP/TP 使用跨卡判定，逐层卸载时先预取第 0 层，再计算探针。Sol-Attn 切换步强制计算。
+
+验证使用 0.5.22 Cookbook 依赖镜像、上游 `v1.0.0` 的 `python/`、本插件及
+adapter-das `5055932` 源码优先。运行 `python -m pytest -q tests/test_minimax_h3*.py tests/test_diffusion_plugin_registration.py`：
+30 项通过、11 个子测试通过，25 项独占 GPU 融合测试跳过。独立进程调用
+`minimax_h3.register_hooks(HookRegistry)` 和扩散注册表 `apply_hooks()`，确认新增
+7 个目标均已应用，实际构造采样参数验证默认关闭、显式开启及视频字段透传。
+环境有 DTK 解包告警，未验证完整 1.0.0 镜像、真实多卡推理、视频精度和性能。
