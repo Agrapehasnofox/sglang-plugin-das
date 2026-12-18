@@ -283,6 +283,12 @@ class _DispatcherMethods:
             f"packed_decode={self.supports_packed_decode}"
         )
 
+def _kda_layer_cache(backend, layer_id):
+    if hasattr(backend, "state_layer_cache"):
+        return backend.state_layer_cache(layer_id)
+    return backend.req_to_token_pool.mamba2_layer_cache(layer_id)
+
+
 class _KdaMethods:
     def __init__(self, model_runner: ModelRunner):
         super(KDAAttnBackend, self).__init__(model_runner)
@@ -297,6 +303,8 @@ class _KdaMethods:
             .shape
         )
         self.use_hcu_kda = self.req_to_token_pool.mamba_pool.use_hcu_kda
+        hf = getattr(getattr(model_runner, "model_config", None), "hf_config", None)
+        self._kimi_raw_beta = getattr(hf, "model_type", None) in ("kimi_k3", "kimi_k31") and hasattr(self, "state_layer_cache")
         self.hcu_kernel = None
         if self.use_hcu_kda:
             from hcu_sglang.layers.attention.linear.kda_hcu import HcuKDAKernel
@@ -432,7 +440,7 @@ class _KdaMethods:
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
             )
 
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = _kda_layer_cache(self, layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
@@ -695,7 +703,7 @@ class _KdaMethods:
         if self.prefill_graph_metadata is not None:
             # Breakable prefill CUDA graph bucket: host-free chain on static
             # tables refreshed before each replay.
-            layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+            layer_cache = _kda_layer_cache(self, layer.layer_id)
             return kda_extend_in_graph(
                 layer=layer,
                 meta=self.prefill_graph_metadata,
@@ -710,7 +718,7 @@ class _KdaMethods:
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = _kda_layer_cache(self, layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -909,7 +917,7 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = _kda_layer_cache(self, layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
@@ -1007,7 +1015,7 @@ class _KdaMethods:
         retrieve_next_sibling = forward_metadata.retrieve_next_sibling
         retrieve_parent_token = forward_metadata.retrieve_parent_token
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = _kda_layer_cache(self, layer.layer_id)
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -1141,8 +1149,10 @@ class _KdaMethods:
         else:
             # Main models may supply raw flattened gate/beta; GLM already supplies
             # [1, T, H, K] gates and activated beta on extend.
-            if a.ndim != 4:
+            flat_gate = a.ndim != 4
+            if flat_gate:
                 a = a.reshape(1, q.shape[1], -1, layer.head_k_dim)
+            if flat_gate or self._kimi_raw_beta:
                 b = b.reshape(1, q.shape[1], -1).float().sigmoid() * getattr(
                     layer, "beta_scale", 1.0
                 )
@@ -1210,6 +1220,11 @@ def _refresh_handoff_rows(owner, bs: int, req_pool_indices,
 
 class _BaseMethods:
     def __init__(self, model_runner: ModelRunner):
+        if hasattr(self, "state_layer_cache"):
+            _hcu_native_state_init(self, model_runner)
+            self.handoff_rows_list = []
+            self._fused_replay_state_indices = fused_replay_state_indices
+            return
         self.validate_mis_support(model_runner.server_args)
         super(MambaAttnBackendBase, self).__init__()
         self.pad_slot_id = PAD_SLOT_ID
@@ -1515,7 +1530,7 @@ class _BaseMethods:
                 out_state_indices=self.state_indices_list[bs - 1],
                 valid_bs=bs - int(num_padding),
                 total_bs=bs,
-                v2p=self.req_to_token_pool.mamba_v2p_table,
+                v2p=self._state_ids.read_v2p if hasattr(self, "_state_ids") else self.req_to_token_pool.mamba_v2p_table,
             )
         else:
             # Make sure forward metadata is correctly handled for padding reqs
@@ -2169,6 +2184,8 @@ def register_hooks():
         from hcu_sglang import speculative_kda
         speculative_kda.register_hooks()
         return
+    if hasattr(H.MambaAttnBackendBase, "state_layer_cache"):
+        H._hcu_native_state_init = H.MambaAttnBackendBase.__init__
     K._hcu_causal_conv1d_fn = _hcu_causal_conv1d_fn
     K._hcu_causal_conv1d_update = _hcu_causal_conv1d_update
     K._run_causal_conv1d_fn = _run_causal_conv1d_fn

@@ -160,6 +160,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
+    def prepare_merged_k_gate(self) -> None:
+        return None
+
     @staticmethod
     def _mqa_logits_free_mem_fraction() -> float:
         return mqa_logits_free_mem_fraction()

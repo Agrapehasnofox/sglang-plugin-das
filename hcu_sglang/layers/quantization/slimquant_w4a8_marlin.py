@@ -828,6 +828,31 @@ def _layer_in_w8a8_include(
     return any(_w8a8_glob_match(layer_name, pat) for pat in include_list)
 
 
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod as _DenseLinear
+
+
+class _KimiMixedQKVG(_DenseLinear):
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                       input_size, output_size, params_dtype, **attrs):
+        from sglang.srt.layers.parameter import ChannelQuantScaleParameter
+
+        if len(output_partition_sizes) != 4:
+            raise ValueError("Kimi mixed projection requires Q, K, V and gate partitions")
+        super().create_weights(layer, input_size_per_partition, output_partition_sizes,
+                               input_size, output_size, params_dtype, **attrs)
+        self.qkv_rows = sum(output_partition_sizes[:3])
+        layer.register_parameter("weight_scale", ChannelQuantScaleParameter(
+            data=torch.ones((sum(output_partition_sizes), 1), dtype=torch.float32),
+            output_dim=0, weight_loader=attrs.get("weight_loader"),
+        ))
+
+    def process_weights_after_loading(self, layer):
+        rows = self.qkv_rows
+        qkv = layer.weight.data[:rows]
+        qkv.copy_(qkv.float() * layer.weight_scale.data[:rows])
+        super().process_weights_after_loading(layer)
+
+
 class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
     supports_kimi_k3_quantized_latent_projections = True
 
@@ -852,6 +877,7 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         # default; DeepSeek / Kimi still quantize dense Linear unless listed
         # in ignore. Mixed W4+W8 checkpoints also list dense W8 modules in
         # mixed_precision.w8a8_include.
+        self.kimi_mixed_qkvg = False
         self.experts_only_linear = experts_only_linear
         self.w8a8_include = list(w8a8_include or [])
         self.packed_modules_mapping = packed_modules_mapping or {}
@@ -879,6 +905,20 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
     def from_config(cls, config: Dict[str, any]) -> "SlimQuantW4A8Int8MarlinConfig":
         archs = _hf_architectures(config.get("hf_config"))
         experts_only_linear = any(arch in _QWEN4_EXP_ARCHS for arch in archs)
+        mixed_qkvg = False
+        ignore = config.get("ignore")
+        if any(a in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration") for a in archs):
+            excluded = config.get("modules_to_not_convert") or []
+            if excluded:
+                mixed_qkvg = "self_attn.g_proj" in excluded and not any(
+                    f"self_attn.{p}_proj" in excluded for p in "qkv"
+                )
+                ignore = list(ignore or []) + [
+                    rf"re:(?:.*\.)?{re.escape(name)}(?:\..*)?$" for name in excluded
+                ]
+            elif ignore and "re:.*self_attn.*" in ignore and "re:.*shared_experts.*" in ignore:
+                experts_only_linear = True
+            logger.info("Kimi SlimQuant experts_only_linear=%s exclusions=%d", experts_only_linear, len(ignore or []))
         mixed = config.get("mixed_precision") or {}
         w8a8 = mixed.get("w8a8_include") or {}
         checkpoint_format = config.get("checkpoint_format")
@@ -905,8 +945,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
                 if group["weights"]["num_bits"] == 8
                 for target in group["targets"]
             ]
-        return cls(
-            ignore=config.get("ignore"),
+        result = cls(
+            ignore=ignore,
             experts_only_linear=experts_only_linear,
             w8a8_include=list(w8a8.get("modules") or []),
             packed_modules_mapping=config.get("packed_modules_mapping") or {},
@@ -914,6 +954,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
             checkpoint_format=checkpoint_format,
             linear_targets=linear_targets,
         )
+        result.kimi_mixed_qkvg = mixed_qkvg
+        return result
 
     @staticmethod
     def _supports_compressed_config(config) -> bool:
@@ -973,6 +1015,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         if isinstance(layer, LinearBase):
+            if self.kimi_mixed_qkvg and prefix.endswith(".self_attn.fused_qkvg_proj"):
+                return _KimiMixedQKVG()
             fused_mapping = getattr(self, "packed_modules_mapping", {}) or {}
             # Kimi-K3 INT4 (from mxfp4_to_int4.py) only quantizes the routed
             # experts; dense layers stay in BF16 and are listed in the

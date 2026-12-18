@@ -455,6 +455,10 @@ def register_hooks():
         for name, raw in vars(source).items():
             if not isinstance(raw, types.FunctionType):
                 continue
+            if hasattr(U.UnifiedRadixCache, "evict_pool_shortfalls") and name in (
+                "evict_for_alloc", "_evict", "_evict_components"
+            ):
+                continue
             fn = _bind(raw, module, owner, name)
             if module is U and name == "evict_for_alloc":
                 fn = U.rank_consensus(

@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 CT=T.ComponentType
+USE_DEMAND = hasattr(UnifiedRadixCache, "evict_pool_shortfalls")
 
 
 def fixture(with_swa=True):
@@ -31,6 +32,18 @@ def fixture(with_swa=True):
     allocator.free_segment=lambda indices,**kw:freed.extend(indices.tolist())
     allocator.free_full_segment=lambda indices,**kw:freed.extend(indices.tolist())
     params=CacheInitParams(disable=False,req_to_token_pool=None,token_to_kv_pool_allocator=allocator,page_size=2,sliding_window_size=8 if with_swa else None)
+    if "tree_slots" in CacheInitParams.__dataclass_fields__:
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TREE_WINDOW, TreeSlot
+
+        allocator.page_size = params.page_size
+        slots = (TreeSlot(component="FULL", family=TREE_TOKEN),)
+        if with_swa:
+            slots += (TreeSlot(component="SWA", family=TREE_WINDOW, window=8),)
+        allocator.full_attn_allocator = NS(free_segment=allocator.free_segment)
+        params.tree_core_backend = "python"
+        params.tree_slots = slots
+        cache = UnifiedRadixCache(params)
+        return cache, cache.tree_core, freed
     component_cache=NS(token_to_kv_pool_allocator=allocator,page_size=2,enable_session_radix_cache=False,is_mamba_enabled=False,is_swa_enabled=with_swa)
     components={CT.FULL:FullComponent(component_cache,params)}
     if with_swa:components[CT.SWA]=SWAComponent(component_cache,params)
@@ -67,6 +80,7 @@ class PrefixProtocolTests(unittest.TestCase):
         self.assertEqual(ordinary.device_prefix_len,0)
         self.assertEqual(full.device_prefix_len,8)
         self.assertEqual(full.last_device_node,node.id)
+        self.assertEqual(tree.match_prefix(B.MatchPrefixParams(key)).device_prefix_len, 0)
         self.assertTrue(torch.equal(node.component_data[CT.FULL].value,before))
         self.assertIsNone(node.component_data[CT.SWA].value)
         self.assertEqual(freed,[])
@@ -92,14 +106,39 @@ class PrefixProtocolTests(unittest.TestCase):
         for start in (0,4):
             cache.insert(B.InsertParams(key=T.RadixKey(array('q',range(start,start+4)),None),value=torch.arange(start,start+4)))
         self.assertEqual(tree.full_evictable_size(),8)
-        result=cache.evict_for_alloc(B.EvictParams(num_tokens=8),allocation_reclaim_satisfied=lambda:len(freed)>=4)
+        params = B.EvictParams(num_tokens=8)
+
+        def satisfied():
+            return len(freed) >= 4
+
+        if USE_DEMAND:
+            result = cache.evict_until(params, satisfied=satisfied)
+        else:
+            result = cache.evict_for_alloc(params, allocation_reclaim_satisfied=satisfied)
         self.assertEqual(result.num_tokens_evicted,4)
         self.assertEqual(len(freed),4);self.assertEqual(tree.full_evictable_size(),4)
         survivor=next(iter(tree.root_node.children.values()))
         self.assertEqual(len(survivor.component_data[CT.FULL].value),4)
         self.assertTrue(set(survivor.component_data[CT.FULL].value.tolist()).isdisjoint(freed))
 
-    def test_base_cache_joint_reclaim_is_explicitly_unsupported(self):
+    def test_base_cache_joint_reclaim_contract(self):
+        if USE_DEMAND:
+            from unittest.mock import Mock, patch
+            from sglang.srt.mem_cache import capacity
+
+            allocator = NS(
+                pools_share_memory=True, page_size=2, window_pool_names=lambda: (),
+                page_demands=lambda demand: {"full": demand.full_tokens // 2},
+            )
+            cache = NS(token_to_kv_pool_allocator=allocator)
+            cache.reclaim_jointly = B.BasePrefixCache.reclaim_jointly.__get__(cache)
+            cache.evict = Mock(return_value=B.EvictResult(num_tokens_evicted=2))
+            allocator.fits_after_frees = lambda pages: 1 + cache.evict.call_count >= pages["full"]
+            with patch.object(capacity, "windows_reclaimed_first", return_value=False):
+                result = B.BasePrefixCache.evict_for_alloc(cache, P.U.KVDemand(full_tokens=4))
+            cache.evict.assert_called_once_with(B.EvictParams(num_tokens=2))
+            self.assertEqual(result.num_tokens_evicted, 2)
+            return
         self.assertEqual(B.BasePrefixCache.evict_for_alloc(NS(evict=lambda params:'native'),B.EvictParams()),'native')
         with self.assertRaisesRegex(NotImplementedError,'joint reclaim'):
             B.BasePrefixCache.evict_for_alloc(NS(),B.EvictParams(),allocation_reclaim_satisfied=lambda:True)

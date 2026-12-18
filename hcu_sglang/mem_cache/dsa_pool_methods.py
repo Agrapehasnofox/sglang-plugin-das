@@ -54,7 +54,12 @@ def __init__(
     skip_topk_layers: N.Optional[N.List[bool]] = None,
     indexer_layer_ids: N.Optional[typing.Sequence[int]] = None,
     dcp_replicated: bool = False,
+    kv_scale_ue8m0: bool = False,
+    fp8_cast_on_write: bool = False,
+    use_fp4_indexer: bool = False,
 ):
+    if use_fp4_indexer:
+        raise NotImplementedError("HCU DSA index storage does not support FP4 keys")
     dcp_size = N.get_parallel().attn_dcp_size
     hcu_sharded_draft = _is_hcu and dcp_size > 1 and dcp_replicated
     if hcu_sharded_draft:
@@ -62,6 +67,17 @@ def __init__(
     override_dim = (
         kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
     )
+
+    if _is_hcu and dtype == N.torch.float8_e4m3fn and override_dim is not None:
+        from sglang.srt.runtime_context import get_exec
+
+        args = get_exec().kernel
+        raw_mla = all(
+            (getattr(args, field, None) or args.attention_backend) == "hcu_mla"
+            for field in ("prefill_attention_backend", "decode_attention_backend")
+        )
+        if raw_mla:
+            override_dim = None
 
     super(N.DSATokenToKVPool, self).__init__(
         size,
@@ -80,6 +96,14 @@ def __init__(
     )
     # self.index_k_dtype = torch.float8_e4m3fn
     # self.index_k_scale_dtype = torch.float32
+    self.kv_scale_ue8m0 = kv_scale_ue8m0
+    self.fp8_cast_on_write = (
+        fp8_cast_on_write and getattr(N, "_is_cuda", False)
+        and dtype == N.torch.float8_e4m3fn and not self.dsa_kv_cache_store_fp8
+    )
+    self.use_fp4_indexer = use_fp4_indexer
+    if hasattr(self, "index_bytes_per_token_for"):
+        self.index_bytes_per_token = self.index_bytes_per_token_for(index_head_dim, use_fp4_indexer)
     self.index_head_dim = index_head_dim
     self.index_kpool = index_kpool
     self.index_kpool_compress = index_kpool_compress
