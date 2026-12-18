@@ -67,6 +67,14 @@ class DeepEPGraphCpuTests(unittest.TestCase):
             run_once();B.layout=(128,7168,264);events.append('backend-captured')
         runner=S(captured_req_width=1,ragged_verify_mode=False,capture_prepare=lambda *a,**k:(fb,attn,None),tbo_plugin=S(capture_one_batch_size=lambda *a,**k:None),_record_in_graph_metadata_prep_done=lambda:None,pp_size=1,dllm_uses_input_embeds=False,model_runner=S(spec_algorithm=S(is_dflash_family=lambda:False),is_draft_worker=False,capture_tail_hooks=[],canary_manager=None),_make_graph_key=lambda *a:'key',_capture_graph_size=lambda **kw:1,backend=S(capture_one=backend_capture))
         with patch.object(O,'DeepEPBuffer',B),patch.object(O,'get_moe_a2a_backend',return_value=MoeA2ABackend.DEEPEP),patch.object(O,'get_deepep_mode',return_value=DeepEPMode.AUTO),patch.object(O.N,'get_exec',return_value=S(graph=S(debug_cuda_graph=False))),patch.object(O.N,'forward_context',return_value=nullcontext()),patch.object(O.N,'ForwardContext',return_value=object()),patch.object(O.N,'set_dp_buffer_len'),patch.object(O.N,'set_is_extend_in_batch'),patch.object(O.N,'maybe_flashinfer_autotune_speculative_draft'):
+            if hasattr(N.DecodeCudaGraphRunner,'_with_logits_variant'):
+                runner._with_logits_variant=N.DecodeCudaGraphRunner._with_logits_variant.__get__(runner)
+            runner.uocr_graph_io=None
+            runner.model_runner.capture_head_hooks=[]
+            if hasattr(N.DecodeCudaGraphRunner,'_run_in_graph_metadata_prep'):
+                runner._metadata_prep_fork_resolved=True
+                runner._metadata_prep_fork=None
+                runner._run_in_graph_metadata_prep=N.DecodeCudaGraphRunner._run_in_graph_metadata_prep.__get__(runner)
             runner.deepep_adapter=A.DeepEPCudaGraphRunnerAdapter()
             N.DecodeCudaGraphRunner.capture_one_shape(runner,1,lambda *a,**k:events.append('forward'))
         self.assertEqual(runner.deepep_adapter._captured_low_latency_layout,(128,7168,264))

@@ -15,6 +15,10 @@ import sglang.srt.layers.attention.deepseek_v4_trtllm_backend as F
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 
 class Dsv4RegistryTests(unittest.TestCase):
+    def setUp(self):
+        if hasattr(F,'is_dsv4_mega_attn_enabled'):
+            self.enterContext(patch.object(F,'is_dsv4_mega_attn_enabled',return_value=False))
+
     @classmethod
     def setUpClass(cls):HookRegistry.reset();R.register();HookRegistry.apply_hooks()
 

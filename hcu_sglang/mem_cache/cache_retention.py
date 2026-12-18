@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams as NativeCacheInitParams
 
 _SCHEDULER = ContextVar('hcu_cache_scheduler', default=None)
@@ -58,7 +58,9 @@ def around_unified_init(original, cache, params):
     return original(cache, replace(params, sliding_window_size=params.swa_retain_window))
 
 
-def around_swa_init(original, component, cache, params):
+def around_swa_init(original, component, cache, params, slot=None):
+    if slot is not None:
+        return original(component, cache, params, slot)
     if not is_hcu():
         return original(component, cache, params)
     result = original(component, cache, replace(params, sliding_window_size=params.swa_retain_window))
@@ -78,8 +80,9 @@ _SOURCE_MATCH_VALIDATOR = []
 def register_hooks():
     if not is_hcu():
         return
-    from hcu_sglang.mem_cache import prefix_protocol
-    prefix_protocol.register_hooks()
+    if not sglang_has_kv_storage():
+        from hcu_sglang.mem_cache import prefix_protocol
+        prefix_protocol.register_hooks()
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.unified_cache.components import swa

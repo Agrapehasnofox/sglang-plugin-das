@@ -63,7 +63,7 @@ except ImportError:
         spec_info = getattr(forward_batch, "spec_info", None)
         return None if spec_info is None else getattr(spec_info, "ragged_verify_layout", None)
 from sglang.srt.utils import ceil_align, get_bool_env_var, is_cuda, is_xpu
-from hcu_sglang.utils.detection import is_hcu as is_hcu
+from hcu_sglang.utils.detection import is_hcu as is_hcu, sglang_has_kv_storage
 from sglang.srt.utils import is_sm120_supported
 _is_hcu = is_hcu()
 _is_sm120 = is_sm120_supported()
@@ -864,7 +864,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             .startswith(("gfx936", "gfx938"))
         )
         (self.prefill_candidates, self.decode_candidates) = make_candidate_indexer(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token, page_size=self.page_size, candidate_topk_blocks=getattr(cfg, 'candidate_topk_blocks', 0), candidate_block_size=getattr(cfg, 'candidate_block_size', 0))
-        self.full_topk_indexer = make_full_topk_indexer(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token)
+        self.index_topk = getattr(cfg, 'index_topk', DEFAULT_INDEX_TOPK)
+        indexer_kwargs = {}
+        if sglang_has_kv_storage():
+            indexer_kwargs = dict(index_heads=int(cfg.index_n_heads), index_topk=self.index_topk)
+        self.full_topk_indexer = make_full_topk_indexer(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token, **indexer_kwargs)
         candidate_topk_blocks = getattr(cfg, 'candidate_topk_blocks', 0)
         if _is_hcu and candidate_topk_blocks > 0:
             init_candidate_stream()
@@ -872,7 +876,6 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self.use_lightop_paged_indexer: bool = _is_hcu and lightop_paged_indexer_available() and (candidate_topk_blocks <= 0 or self.candidate_indexer is not None)
         self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
-        self.index_topk = getattr(model_runner.model_config.hf_text_config, 'index_topk', DEFAULT_INDEX_TOPK)
         kernel = get_exec().kernel
         self.enable_deepseek_v4_fp4_indexer = kernel.enable_deepseek_v4_fp4_indexer
         self.enable_decoder_swa_bounded_replay: bool = get_exec().features.enable_decoder_swa_bounded_replay
@@ -1963,7 +1966,12 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             self._low_ratio_compress_decode(layer, x, req, pos)
         elif forward_batch.forward_mode.is_target_verify() and (not self.is_dspark_draft) and (layer.compress_ratio in (1, 2)) and layer.compressor.use_fused_compress and (read_ragged_verify_mode() is not RaggedVerifyMode.COMPACT) and (self.speculative_num_draft_tokens is not None) and (self.speculative_num_draft_tokens > 1) and (x.shape[0] == forward_batch.batch_size * self.speculative_num_draft_tokens):
             self._low_ratio_compress_fused(layer, x, req, pos, draft_len=self.speculative_num_draft_tokens)
-        elif layer.compressor.use_fused_compress and forward_batch.forward_mode.is_extend_without_speculative() and (forward_batch.extend_start_loc is not None):
+        elif (
+            layer.compressor.use_fused_compress
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and forward_batch.extend_start_loc is not None
+            and not is_cp_cache_layer_split_deepseek_v4_pool(self.token_to_kv_pool)
+        ):
             start_loc = forward_batch.extend_start_loc
             seq_lens = forward_batch.extend_seq_lens[:start_loc.shape[0]]
             self._low_ratio_compress_fused(layer, x, req, pos, extend_offsets=(start_loc.to(torch.int32), seq_lens.to(torch.int32)))

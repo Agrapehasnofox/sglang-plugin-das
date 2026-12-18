@@ -31,7 +31,7 @@ from sglang.srt.layers.quantization.fp8_utils import inverse_transform_scale_ue8
 from hcu_sglang.models.deepseek.current_v4.execution.core import DeepseekV4PlatformDecoderLayer
 from hcu_sglang.models.deepseek.current_v4.execution.platform_stage import NonCudaDSparkMixin
 from hcu_sglang.models.deepseek.current_v4.dspark import DSparkAttention
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 _is_hcu = is_hcu()
 
 def build_verify_generation_result(target_verify, **fields):
@@ -645,10 +645,7 @@ class _ModelMethods:
             if self.hc_pre_from_prev_sublayer:
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
-            try:
-                from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-            except ImportError:
-                from sglang.kernels.ops.layernorm.mhc import hc_combine
+            from hcu_sglang.models.deepseek.current_v4.execution.mhc import hc_combine
 
             x = hc_combine(x.flatten(1).float(), pre, self.hc_mult, x.dtype)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
@@ -1192,6 +1189,7 @@ class _WorkerMethods:
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
         self._draft_worker = None
+        self._deferred_draft_kv = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
@@ -1398,6 +1396,8 @@ class _WorkerMethods:
             greedy_draft=self._greedy_draft,
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
         )
+        self._sharded_accept = getattr(self._proposer, "_sharded_accept", False)
+        self._acceptance_estimator = getattr(self._proposer, "_acceptance_estimator", None)
         self._verify_epilogue = None
         target_is_dsv41 = (
             getattr(
@@ -2564,9 +2564,13 @@ def register_hooks():
         raw = vars(_ModelMethods)[name]
         setattr(M.DeepseekV4ForCausalLMDSpark, name, _bind(raw, M, M.DeepseekV4ForCausalLMDSpark, name, decorators))
     for name, decorators in [('swa_ring_size', ['property']), ('inject_target_hidden', []), ('_record_cuda_event', ['staticmethod']), ('inject_projected_context', []), ('_inject_mla', []), ('_ring_inject_loc', []), ('inject_ragged', [])]:
+        if sglang_has_kv_storage() and name not in ('_record_cuda_event', 'inject_projected_context'):
+            continue
         raw = vars(_InjectorMethods)[name]
         setattr(I.TargetHiddenKvInjector, name, _bind(raw, I, I.TargetHiddenKvInjector, name, decorators))
     for name, decorators in [('weight_update_runners', []), ('__init__', []), ('_init_lifecycle_only_prefill', []), ('_attach_shared_modules', []), ('_init_pp_context_feature_indices', []), ('carries_confidence', ['property']), ('is_lifecycle_only_pp_prefill_rank', ['property']), ('_draft_model_runners', []), ('spec_v2_attn_backends', ['property']), ('_draft_context', ['contextmanager']), ('alloc_memory_pool', []), ('init_attention_backends', []), ('init_cuda_graphs', []), ('_refresh_partial_projection', []), ('update_weights_from_disk', []), ('update_weights_from_ipc', []), ('set_dspark_forced_budget_frac', []), ('dump_info_records', []), ('clear_info_records', []), ('block_accept_estimate_log_suffix', []), ('note_request_finished', []), ('set_pp_proxy_tensors_for_next_forward', []), ('forward_batch_generation', []), ('_forward_lifecycle_only_prefill', []), ('_forward_prefill', []), ('_forward_idle_prefill', []), ('inject_pd_hidden_chunk', []), ('_decode_idle_result', []), ('_forward_decode', []), ('get_confidence_budget_prepare', [])]:
+        if name == '_forward_prefill' and sglang_has_kv_storage():
+            continue
         raw = vars(_WorkerMethods)[name]
         setattr(W.DSparkWorkerV2, name, _bind(raw, W, W.DSparkWorkerV2, name, decorators))
     _REGISTERED = True

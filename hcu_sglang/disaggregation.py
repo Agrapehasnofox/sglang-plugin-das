@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, List, Tuple
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 from hcu_sglang.disagg import state_layout as _state_layout
 
 logger = logging.getLogger(__name__)
@@ -295,12 +295,60 @@ def around_get_mha_kv_ptrs_with_pp(
     return hcu_get_mha_kv_ptrs_with_pp(self, src_kv_ptrs, dst_kv_ptrs)
 
 
+def after_storage_setup(result, kv_args, storage, draft_token_to_kv_pool=None, *args, **kwargs):
+    from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import configure_v4_transfer
+    from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+
+    pool = storage.view(storage.owner)
+    if not isinstance(pool, DeepSeekV4TokenToKVPool) or pool._unified_kv or 2 not in pool.compression_ratios:
+        return result
+    configure_v4_transfer(kv_args, pool, draft_token_to_kv_pool)
+    metadata = kv_args.v4_transfer_metadata
+    families = ("c1_kv", "c1_indexer", "c1_indexer_scale", "c2_kv", "c2_indexer", "c2_indexer_scale")
+    kv_args.kv_layer_ids = [
+        layer * len(families) + families.index(family)
+        for family, layer in metadata["kv"]
+    ]
+    for i, layout in enumerate(metadata["states"]):
+        if layout:
+            kv_args.state_layer_ids[i] = [layer for _, layer in layout]
+    return result
+
+
+def around_cp_filter(original, kv_mgr, kv_indices, index_slice, total_pages=None):
+    if getattr(kv_mgr.kv_args, "cp_cache_layer_split", False):
+        return kv_indices, index_slice
+    return original(kv_mgr, kv_indices, index_slice, total_pages=total_pages)
+
+
+def around_skip_replicated_state(original, manager):
+    if getattr(manager.kv_args, "cp_cache_layer_split", False):
+        return False
+    return original(manager)
+
+
 def register_hooks() -> None:
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if sglang_has_kv_storage():
+        HookRegistry.register(
+            "sglang.srt.disaggregation.utils.setup_state_kv_args",
+            after_storage_setup, HookType.AFTER,
+        )
+        HookRegistry.register(
+            "sglang.srt.disaggregation.utils.filter_kv_indices_for_cp_rank",
+            around_cp_filter, HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.disaggregation.common.conn.CommonKVManager._should_skip_cp_replicated_state_transfer",
+            around_skip_replicated_state, HookType.AROUND,
+        )
+        return
+
     from hcu_sglang.disagg.integration import register_hooks as register_pd
     register_pd()
     from hcu_sglang.disaggregation_glm5 import register_hooks as register_glm5_pd
     register_glm5_pd()
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
         "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue.__init__",

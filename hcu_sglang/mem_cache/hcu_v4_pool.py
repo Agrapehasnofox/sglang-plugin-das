@@ -1056,6 +1056,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    request_window_memory = None
     supports_fp8_rope_fq_store = _is_hcu
 
     def __init__(

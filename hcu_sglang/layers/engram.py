@@ -44,11 +44,18 @@ def register_hooks():
 
     if is_hcu():
         from .engram_hash import around_gate, around_hash_ids, around_torch_hash_ids
-        from .engram_host import HcuEngramEmbedding
+        from sglang.srt.layers import engram
 
-        HookRegistry.register(
-            "sglang.srt.layers.engram.EngramEmbedding", HcuEngramEmbedding, HookType.REPLACE
-        )
+        if hasattr(engram, "resolve_engram_config"):
+            HookRegistry.register(
+                "sglang.srt.layers.engram._sorted_host_reads", lambda device: False, HookType.REPLACE
+            )
+        else:
+            from .engram_host import HcuEngramEmbedding
+
+            HookRegistry.register(
+                "sglang.srt.layers.engram.EngramEmbedding", HcuEngramEmbedding, HookType.REPLACE
+            )
         HookRegistry.register(
             "sglang.srt.layers.engram.engram_hash_ids",
             around_hash_ids,

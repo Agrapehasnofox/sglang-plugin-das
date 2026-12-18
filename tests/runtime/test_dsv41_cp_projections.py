@@ -58,7 +58,9 @@ def test_mhc_bf16x3_threshold():
     from sglang.srt.environ import envs
 
     torch.manual_seed(727)
-    x = torch.randn(128, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    rows = 4096 if arch in ("gfx928", "gfx936") else 128
+    x = torch.randn(rows, 4, 5120, device="cuda", dtype=torch.bfloat16)
     fn = torch.randn(24, 20480, device="cuda") * 0.003
     hc = SimpleNamespace(
         fn=fn, scale=torch.ones(3, device="cuda"), base=torch.zeros(24, device="cuda"),
@@ -67,12 +69,12 @@ def test_mhc_bf16x3_threshold():
     )
     platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_blackwell=False)
     with patch.object(mhc, "get_platform", return_value=platform), patch.object(mhc, "_use_hcu_hc_mix_stats", True):
-        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(128), patch.object(
+        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows), patch.object(
             lightop, "hc_mix_stats_sinkhorn_bf16x3", wraps=lightop.hc_mix_stats_sinkhorn_bf16x3
         ) as bf16x3:
             fast = mhc.mix_stats(hc, x)
             bf16x3.assert_called_once()
-        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(129), patch.object(
+        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows + 1), patch.object(
             lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm
         ) as tf32:
             baseline = mhc.mix_stats(hc, x)

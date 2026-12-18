@@ -1278,7 +1278,7 @@ def around_prepare_mlp_sync_batch_raw(original, *args, **kwargs):
 
 
 def register_hooks():
-    if not is_hcu():
+    if not is_hcu() or hasattr(N, "DPShutdownVote"):
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn._resolve_elastic_world_num_dp_ranks", around__resolve_elastic_world_num_dp_ranks, HookType.AROUND)

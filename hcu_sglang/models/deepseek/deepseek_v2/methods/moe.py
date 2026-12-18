@@ -160,15 +160,15 @@ def __init__(
 
     if self.is_hash and not (is_nextn and is_deepseek_v4):
         self.topk = N0.HashTopK(
-            topk=config.num_experts_per_tok + self.num_fused_shared_experts,
+            topk=config.num_experts_per_tok,
             num_experts=config.n_routed_experts,
-            num_fused_shared_experts=self.num_fused_shared_experts,
             vocab_size=config.vocab_size,
             scoring_func=config.scoring_func,
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
             layer_id=self.layer_id,
         )
+        self.routed_scaling_factor_fused_in_topk = self.topk.apply_routed_scaling_factor_on_output
     else:
         # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
         topk_kwargs = dict(
@@ -212,13 +212,14 @@ def __init__(
                 ),
             )
         self.topk = N0.TopK(**topk_kwargs)
-        self.topk.bind_runner_backend(
-            self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
-        )
-        self.routed_scaling_factor_fused_in_topk = (
-            N0.is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
-        )
+        if hasattr(self.topk, "bind_runner_backend"):
+            self.topk.bind_runner_backend(
+                self.experts.runner_backend,
+                routing_method_type=self.experts.routing_method_type,
+            )
+            self.routed_scaling_factor_fused_in_topk = N0.is_routed_scaling_factor_fused_in_topk(
+                self.topk.topk_config
+            )
 
     self.shared_experts_is_int8 = False
     self.shared_experts_is_fp8 = False

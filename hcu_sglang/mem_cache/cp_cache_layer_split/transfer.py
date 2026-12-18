@@ -55,7 +55,7 @@ def configure_v4_transfer(kv_args, pool, draft_pool):
             ]
         elif state_type == StateType.DSV4_REQUEST_STATE:
             layout = pool.get_request_state_transfer_layout()
-        elif state_type in (StateType.PD_HIDDEN, StateType.REQUEST_ROW):
+        elif state_type.value in ("pd_hidden", "request_row"):
             layout = [(state_type.value, index) for index in range(len(ptrs))]
         else:
             layout = []

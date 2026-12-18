@@ -110,7 +110,11 @@ class V4ExecutionTests(unittest.TestCase):
         pp=SimpleNamespace(is_first_rank=True,is_last_rank=True);calls=[]
         def model(*args,**kwargs):calls.append((args,kwargs));raise ConstructionStopped()
         obj=object.__new__(C.NativeDeepseekV4ForCausalLM)
-        with patch.object(C.NativeDeepseekV4ForCausalLM,'__init__',side_effect=AssertionError('old parent constructor was invoked')),patch.object(C,'get_parallel',return_value=SimpleNamespace(pp_group=pp,tp_size=4)),patch.object(C.NativeDeepseekV4ForCausalLM,'determine_num_fused_shared_experts',lambda owner:setattr(owner,'num_fused_shared_experts',0)),patch.object(C,'DeepseekV4Model',side_effect=model):
+        if hasattr(obj,'determine_num_fused_shared_experts'):
+            shared=patch.object(C.NativeDeepseekV4ForCausalLM,'determine_num_fused_shared_experts',lambda owner:setattr(owner,'num_fused_shared_experts',0))
+        else:
+            shared=patch('sglang.srt.layers.moe.utils.get_num_fused_shared_experts',return_value=0)
+        with patch.object(C.NativeDeepseekV4ForCausalLM,'__init__',side_effect=AssertionError('old parent constructor was invoked')),patch.object(C,'get_parallel',return_value=SimpleNamespace(pp_group=pp,tp_size=4)),shared,patch.object(C,'DeepseekV4Model',side_effect=model):
             with self.assertRaises(ConstructionStopped):self.public_causal_init(obj,config)
         self.assertEqual(len(calls),1)
 

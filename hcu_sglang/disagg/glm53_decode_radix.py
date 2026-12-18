@@ -77,6 +77,13 @@ def resolve_pd_disaggregation(server_args, previous):
         from sglang.srt.arg_groups.overrides import resolving_view
 
         view = resolving_view(server_args)
+        if (
+            view.disaggregation_mode in ("prefill", "decode")
+            and sglang_has_kv_storage()
+            and view.disaggregation_transfer_backend == "mooncake"
+            and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+        ):
+            return previous(server_args)
         _refuse_pd_on_kv_storage_release(view)
         if supports_decode_radix_mtp(view) and model_matches(model_config_of(server_args).hf_config):
             return _allow_glm53_mtp(previous)(server_args)

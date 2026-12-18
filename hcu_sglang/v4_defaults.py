@@ -52,6 +52,8 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     # its legacy slot.
 
     N.run_post_process_pass(server_args, N._deepseek_v4_kv_cache_dtype)
+    if hasattr(N, "_resolve_engram_config"):
+        N._resolve_engram_config(server_args)
 
     if cfg.dsv4_attn_backend == "auto":
         N.declare_resolution(
@@ -173,13 +175,17 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
                     f"DeepSeekV4 prefill CP on HIP does not support {feature} yet."
                 )
 
-    attn_dp_size = N.context_parallel_attn_dp_size(cfg, "DeepSeek-V4 context parallelism")
-    N.declare_resolution(
-        server_args,
-        "validate_deepseek_v4_cp",
-        attn_dp_size=attn_dp_size,
-        dp_size=1,
-    )
+    if hasattr(N, "reject_dp_size_under_context_parallel"):
+        N.reject_dp_size_under_context_parallel(cfg, "DeepSeek-V4 context parallelism")
+        attn_dp_size = cfg.attn_dp_size
+    else:
+        attn_dp_size = N.context_parallel_attn_dp_size(cfg, "DeepSeek-V4 context parallelism")
+        N.declare_resolution(
+            server_args,
+            "validate_deepseek_v4_cp",
+            attn_dp_size=attn_dp_size,
+            dp_size=1,
+        )
     N.declare_resolution(
         server_args,
         "validate_deepseek_v4_cp",

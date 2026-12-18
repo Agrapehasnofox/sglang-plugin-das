@@ -51,6 +51,7 @@ def test_hash_and_history_match_torch(runtime, monkeypatch, native_dispatch, cas
         forward_mode=mode.TARGET_VERIFY if case == "verify" else mode.EXTEND,
         req_pool_indices=torch.tensor([3, 1], **device),
         spec_info=SimpleNamespace(draft_token_num=4),
+        ragged_verify_layout=None,
         extend_seq_lens=torch.tensor([2, 3], **device),
         extend_start_loc=torch.tensor([0, 2], **device),
         extend_seq_lens_cpu=[2, 3],
@@ -84,6 +85,37 @@ def test_hash_and_history_match_torch(runtime, monkeypatch, native_dispatch, cas
     op.assert_called_once()
     torch.testing.assert_close(result, expected, atol=0, rtol=0)
     torch.testing.assert_close(h.history, baseline.history, atol=0, rtol=0)
+
+
+def test_packed_verify_matches_torch(runtime, monkeypatch):
+    from inspect import signature
+
+    engram, hooks, mode = runtime
+    if "extend_bs" not in signature(engram.engram_hash_ids).parameters:
+        pytest.skip("requires packed verify")
+    h = _hasher(engram)
+    history = h.history.clone()
+    ids = torch.tensor([5, 3, 9, 8, 10], device="cuda", dtype=torch.int32)
+    batch = SimpleNamespace(
+        forward_mode=mode.TARGET_VERIFY,
+        req_pool_indices=torch.tensor([3, 1], device="cuda", dtype=torch.int32),
+        positions=torch.tensor([3, 4, 0, 1, 2], device="cuda"),
+        ragged_verify_layout=SimpleNamespace(
+            qo_indptr_device=torch.tensor([0, 2, 5], device="cuda", dtype=torch.int32), bs=2,
+        ),
+    )
+    monkeypatch.setattr(engram, "_cuda_kernels", lambda _: False)
+    monkeypatch.setenv("SGLANG_HCU_OPT_ENGRAM_HASH_IDS", "0")
+    expected = h(ids, batch)
+    original = Mock(wraps=engram.engram_hash_ids)
+    monkeypatch.setattr(engram, "_cuda_kernels", lambda _: True)
+    monkeypatch.setenv("SGLANG_HCU_OPT_ENGRAM_HASH_IDS", "1")
+    monkeypatch.setattr(engram, "engram_hash_ids", lambda *a, **kw: hooks.around_hash_ids(original, *a, **kw))
+    result = h(ids, batch)
+    original.assert_called_once()
+    assert original.call_args.kwargs["extend_bs"] == 2
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    torch.testing.assert_close(h.history, history, atol=0, rtol=0)
 
 
 def test_old_verify_export_and_disabled_fallback(runtime, monkeypatch):

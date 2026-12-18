@@ -31,6 +31,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+try:
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine as hc_combine
+except ImportError:
+    from hcu_sglang.kernels.mhc import hc_combine
+
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.environ import envs
@@ -447,11 +452,6 @@ def _combine(
     quantized: Optional[list],
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
-    try:
-        from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-    except ImportError:
-        from sglang.kernels.ops.layernorm.mhc import hc_combine
-
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
     quantize = quantized is not None

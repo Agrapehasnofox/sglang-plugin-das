@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.model_executor import forward_batch_info as N
 from sglang.srt.distributed.utils import all_gather_single
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 from hcu_sglang.disagg.hidden_state import get_pd_hidden_capture_layer_ids
 from hcu_sglang.disagg.hidden_capture_consensus import agree_pd_hidden_capture_layers
 
@@ -95,7 +95,7 @@ class ForwardBatchMethods:
         from sglang.srt.layers.cp.utils import cp_v2_dp_token_counts_for_strategy
 
         self.global_cp_num_tokens_cpu = cp_v2_dp_token_counts_for_strategy(
-            batch.global_cp_num_tokens
+            getattr(batch, "global_cp_num_tokens", None)
         )
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
@@ -999,7 +999,10 @@ def register_hooks():
         return
     from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
-    if "iteration_ids" in signature(ForwardBatch.init_new).parameters:
-        return
+    keep_native_init = sglang_has_kv_storage() or "iteration_ids" in signature(
+        ForwardBatch.init_new
+    ).parameters
     for name in ('init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
+        if name == 'init_new' and keep_native_init:
+            continue
         setattr(ForwardBatch, name, ForwardBatchMethods.__dict__[name])

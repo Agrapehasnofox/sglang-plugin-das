@@ -30,8 +30,10 @@ def _provider():
 def _hash(
     input_ids, positions, *, mode, history, token_map, multipliers, primes,
     offsets, pad_id, num_real=None, req_slots=None, block=1, row=None,
-    starts=None, image_token_id=None, mm_pad_shift=0, block_t=32,
+    starts=None, image_token_id=None, mm_pad_shift=0, block_t=32, extend_bs=0,
 ):
+    if extend_bs:
+        return None
     if not (
         envs.SGLANG_HCU_OPT_ENGRAM_HASH_IDS.get()
         and input_ids.is_cuda

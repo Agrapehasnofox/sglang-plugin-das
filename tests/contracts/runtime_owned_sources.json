@@ -1261,14 +1261,14 @@
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/transfer.py",
       "source_sha256": "5eb6b333d33fc6c629c25c68aad1513d96cf83ed172b0cd234744f5bdfa98216",
-      "target_sha256": "738b0586a066bc77444ac65e0587369f68ed2a100eb490d8e0781e27d380fd7e",
+      "target_sha256": "3c90e6d8bc0aa9b47a36847420ce62576b1f3f6b9e009dc6d576225ebbd42224",
       "reverse_replacements": [
         [
           "from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool",
           "from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool"
         ],
         [
-          "        elif state_type in (StateType.PD_HIDDEN, StateType.REQUEST_ROW):\n            layout = [(state_type.value, index) for index in range(len(ptrs))]\n",
+          "        elif state_type.value in (\"pd_hidden\", \"request_row\"):\n            layout = [(state_type.value, index) for index in range(len(ptrs))]\n",
           "",
           "once"
         ]

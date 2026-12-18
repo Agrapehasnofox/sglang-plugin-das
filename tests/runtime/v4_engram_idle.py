@@ -71,6 +71,8 @@ class EngramIdleTests(unittest.TestCase):
         self.assertIs(captured["x"], hidden)
         self.assertIs(captured["batch"], batch)
         self.assertEqual(captured["kwargs"]["cp_all_tokens"], cp and mode.is_extend())
+        if C._engram_takes_input_ids:
+            self.assertIs(captured["kwargs"]["input_ids"], ids)
         return captured["hashes"], hasher, graph_hash, expected[:, 1]
 
     def test_idle_with_and_without_dp_padding_reaches_embedding_without_hashing(self):
