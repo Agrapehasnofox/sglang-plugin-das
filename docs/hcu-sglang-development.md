@@ -6714,6 +6714,89 @@ SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路
 
 验证：BW1100 TP2 使用真实前两层权重，显式 Triton 和 auto 均完成加载；运行 compressed_w4a8_int8 的分组路由、未命中回退及 W4A8 选择测试，3 项通过。另在 8×96 GiB BW1100 完成 61 层 TP8 加载、预热和两条对话冒烟验证（FP8 KV、关闭图模式）。未覆盖全模型精度、性能及分布式专家并行。
 
+## 2026-12-18 默认请求路径与线性注意力一族对齐 SGLang 1.0.0
+
+基于 `release/sglang_v1.0.0` 的 `f81ea10`，上游 v1.0.0 为 `168f85b3`，回归镜像
+`sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261215-1815`。上一章留下两处断点：`hcu_sglang/prefill_admission.py:433`
+（调度器第一轮即停）与 `hcu_sglang/layers/attention/linear/kda_backend.py:1231`（读上游 v1.0.0 已删的
+`pool.mamba_translate_is_fusable`）。根因相同：插件在这些地方持有上游 v0.5.22 的方法级整套拷贝加 HCU 行，上游在
+两个 tag 之间把其中一部分收编进了主线，另一部分改了签名和读的属性。十笔提交逐族处理，两种做法：
+
+- 宿主能力门：上游 v1.0.0 已经带着 HCU 当初加的那组行为时，插件不再安装自己的拷贝，用宿主的。门按宿主类上的
+  一组方法名判断（缺一个都不算），v0.5.22 宿主照旧。
+- 三路合并重建：拷贝、v0.5.22 宿主、v1.0.0 宿主逐函数比对，以 v1.0.0 的函数文本为底，把 HCU 相对 v0.5.22 的
+  增量搬过去；三方相同的覆盖不再声明和绑定。每族配一份对账测试：拷贝是宿主方法加声明的 HCU 行、仍收下宿主的
+  每个参数、登记的恰是声明的、拷贝读的全局名都有绑定。
+
+| 族 | 文件 | v1.0.0 上的断点（带卡实测） | 做法 | 留下的 |
+|---|---|---|---|---|
+| PrefillAdder / check_prefill | `prefill_admission.py`、`prefill_memory_budget.py` | 第一个请求 `add_one_req`：`AttributeError: _mamba_gap_budget_for_req` | 能力门，三个方法名 | 两份拷贝都不装 |
+| ScheduleBatch 回放 | `prefill_graph_sync.py` | — | 六个方法重建 | mamba 轨迹位置经 `_gather_mamba_track_indices` 在设备上取；`convert_decode_to_extend` 与宿主相同，不装 |
+| ForwardBatch | `forward_batch.py` | `init_new` 不收 `input_ids_from_graph` | 八个方法重建 | 迭代计划经 `model_runner.runner_ids` 绑定；CP token counts、PD hidden capture、encoder SWA replay rows、Qwen4 compact prefill 保留；`logical_forward_mode` 宿主已有同款，不装 |
+| Prefill 图运行器 | `prefill_graph_runner.py` | 回放读 `ForwardBatch.kv_loc_plan` | 13 个覆盖三路合并 | 9 个与宿主相同不装，文件 1311 → 614 行；留 `__init__`、`_configure_cp_bcg_capture`、`_execute_body_capture`、`_trim_logits_output`，不覆盖 `_prefill_forward_context` |
+| 线性注意力后端（KDA / GDN / 混合） | `linear/kda_backend.py`、`gdn_source.py`、`gdn_commit.py`、`kda_replayssm.py`、`speculative_kda.py` | 注意力后端初始化 `kda_backend.py:1231` | 17 个拷贝重建 | 4 个与宿主相同不装；层状态经 `state_layer_cache(layer_id)`；MTP 提交收 `state_slots`；HCU 的 KDA fold 内核只在宿主不传请求级 ring 时跑 |
+| Radix 树 / 前缀缓存 | `tree_protocol.py`、`prefix_protocol.py` | 首个非空树查找：`_match_post_processor() missing 2 required positional arguments` | 树核 helper 三路合并 | 逐出拷贝 256 行不装，宿主自带 `evict_until(satisfied=...)` 与 `evict_for_alloc(demand)` |
+| Qwen3 注意力 | `models/qwen/qwen3.py`、`qwen3_source.py` | decoder layer 传 `enable_prefill_qk_norm_rope`，v0.5.22 的拷贝构造器不收 | 以 v1.0.0 构造为底重建 | 只留 `__init__` 与 `forward_prepare_native`（HCU 融合 QK-norm + RoPE + 写 KV 分支） |
+| FlashAttention 后端 | `flashattention_backend.py` | 线头配镜像自带的 adapter：`--attention-backend fa3` 的调度器 `No module named 'sgl_fa3'`；VL 模型默认路径即构造 FA 后端 | 三个导入名的构造期替身，由插件自己的钩子应答 | 相对 #297 增量：`sgl_fa3` 与 `flash_attention_v3` 两个名字、逐名复原 `sys.modules`、两个包装器显式收 `ver` |
+| MambaComponent | `mem_cache/cpu_cache.py` | GDN 模型第一个请求的缓存检查点：`AttributeError: 'MambaComponent' object has no attribute 'int8_ckpt_pool'` | 能力门，三个方法名 | 五个拷贝不装；拷贝文本、登记表、钉源码字节的清单不动 |
+| 缓存测试 | `tests/runtime/cpu_cache_cpu.py` | 线头 3 failed / 19 passed（CPU-only 与带卡同） | 三个期望跟随 v1.0.0 的宿主 | 不改产品代码 |
+
+对账测试（新增，不用卡）：`test_prefill_admission_host_gate`、`test_prefill_graph_sync_source_parity`、
+`test_req_auxiliary_swa_host_hit`、`test_forward_batch_source_parity`、`test_linear_attention_source_parity`、
+`test_mamba_component_host_gate`；`tests/runtime/` 里驱动这些拷贝的脚本按 v1.0.0 读的东西改了替身。
+
+FlashAttention 一处的边界量清楚了（kdl1，线头插件、工作目录与导入路径已核对）：线头的 `around_init` 只替身
+`sgl_kernel.flash_attn` 一个名字，v1.0.0 的构造器从 `sgl_fa3` 与 `flash_attention_v3` 两处导入（宿主
+`flashattention_backend.py:427-432`）；镜像里没有 `sgl_fa3`，adapter 线头 `2def0b26` 在加载时给它建别名（#367），
+镜像自带的 adapter 构建（12-15）没有。所以线头在 fa3 下配 adapter 线头起得来（就绪 161 s，冒烟六项全过），配镜像
+自带的 adapter 起不来。本分支让插件自己的钩子应答这三个导入名，两种 adapter 下都起得来。
+
+与 #297、#301、#304 的关系。#297 在 ForwardBatch、树核、`Req` 三处放的是 `hasattr` 探针，命中即在 1.0.0 上不登拷贝；
+本分支只对 PrefillAdder / check_prefill 与 MambaComponent 用门（宿主确已收编），这三处改为在 v1.0.0 文本上重建保留——
+宿主没有 HCU 的 CP / PD hidden / encoder SWA / Qwen4 compact prefill 行，也没有 `Req` 的 12 个 `external_kv_*` 字段。
+发版线上在途的两个 ready PR 也改同一批文件：#304（Qwen3.8 Flash Next W4A8 DPEP 移植，基于同一线头）对 prefill
+admission / 内存预算 / `needs_host_load_back` / MambaComponent 拷贝 / `speculative_kda` 提交放的是同类探针（命中即跳过
+HCU 行），对 KDA 后端在 `MambaAttnBackendBase` 有 `state_layer_cache` 时只装状态槽钩子；#301（GLM-5.3 运行时）改了
+ReplaySSM 提交的签名（`pending`、延迟提交）。本地试合并（不落地）：本分支对 #304 冲突 7 个文件 11 处，对 #301 冲突
+3 个文件 15 处，对 #302 无重叠。合入先后与冲突的解法由 owner 定；先合入的一方不动，后合入的一方解决。
+
+真卡（nmz46，BW1100 两张卡，gfx938，1.0.0 回归镜像，树优先于镜像内的插件）：
+
+| 轮 | 树 | 结果 |
+|---|---|---|
+| kdg1（00:59–01:31） | 前八笔 | 11 个单测文件全 rc=0，合计 177 passed + 6 subtests，7 skipped 设计内；Qwen2.5-0.5B 发版线模型套件四门全 PASS（216 s）；fa3 冒烟 passed（就绪 126 s）；adapter 线头 `2def0b26` 叠加后 fa3 冒烟 passed（121 s）；Qwen3.5-4B 三个变体都停在 MambaComponent 断点 |
+| kdi1（01:47–02:03） | 加第九笔 | 门测试 6 passed；`test_cpu_cache_sources` 3 passed + 28 subtests；`qwen35_fp8_fa.py` 90 passed；`flashattention_interface_cpu.py` 7 passed + 12 subtests；Qwen3.5-4B 两个变体端到端答完（就绪 247 s / 147 s，长提示、8 并发、前缀命中、日志无异常各 5 项），冒烟判 failed 只因锚点问题的 64 token 预算被思考文本占满 |
+| kdi2（02:13–02:23） | 同上 | Qwen3.5-4B 默认 triton 与 fa3 两个变体的冒烟六项全过（就绪 247 s / 151 s；锚点按 `</think>` 之后的回答判：Paris、7）；线头 `f81ea10` 的 `qwen35_fp8_fa.py` 报错文本：72 个在构造器读请求池的 `max_context_len`（线头测试的替身没跟上 v1.0.0），2 个是测试调宿主方法没传 `ver` |
+| kdk1（02:24–02:32） | 分支（见注） | fa3 冒烟两次 passed（就绪 181 s / 138 s，镜像自带 adapter / adapter 线头叠加）。这一轮本意是量线头，但脚本的工作目录留在 fix 树里，Python 优先从当前目录导入，服务导入的是分支的插件：按分支的重复测量记，不作线头证据 |
+| kdl1（02:33–02:40） | 线头插件（工作目录 = 线头树，导入的服务插件路径已打印核对） | 线头在 fa3 下：配镜像自带 adapter 起不来（调度器 `No module named 'sgl_fa3'`，130 s 后退出）；配 adapter 线头叠加 passed（就绪 161 s） |
+| kdm1（02:43–02:46） | 重建后的树（十笔） | `cpu_cache_cpu.py` 带卡：21 passed，1 failed 是 `test_gpu_was_not_initialized`（文件的无卡前提，带卡必败） |
+
+线头对照（同一容器、同一镜像、带卡）：`tests/runtime/qwen35_fp8_fa.py` 在线头 `f81ea10` 上 74 failed / 12 passed，
+本分支 90 passed；`flashattention_interface_cpu.py` 线头 7 passed + 12 subtests，与本分支相同。
+
+CPU-only 容器（nmz26，1.0.0 镜像）：r21a 上 11 个目标全绿（`qwen35_fp8_fa.py` 90 passed 在内）；r22h / r22b 上
+`tests/runtime/cpu_cache_cpu.py` 在线头与本分支（第十笔之前）上同为 3 failed / 19 passed；r23a（重建后的树）上
+`cpu_cache_cpu.py` 22 passed，`qwen35_fp8_fa.py` 90 passed，`test_cpu_cache_sources` 3 passed + 28 subtests，
+`test_mamba_component_host_gate` 6 passed。本机 L0 GREEN。
+
+教训两条。一是文件名带 `cpu` 不等于 CPU-only 容器能跑：`register()` 会导入 lightop，lightop 在导入期就要设备——CPU 链的
+目标清单按"是否调用 `register()` / 导入 lightop"分，不按文件名。二是让服务跑另一棵树的插件时，光把它放到
+`PYTHONPATH` 最前面不够：轮次运行器把工作目录设在 fix 树里，Python 先从当前目录找包；要同时改工作目录，并在起服务前
+把"服务会导入哪份插件"打印出来核对（kdk1 因此作废一轮）。
+
+没验到的：
+
+- FA3 + FP8 E5M2 KV 没有端到端证据。保留 fa3 的门（`server_args_hooks.py` 的 `around_qwen4_fa3_fp8_fallback`）按设计只对
+  gfx936 开（#14），nmz46、nmz26 都是 gfx938：带卡探针实测门的其余条件都成立，只有架构一条不成立，宿主照常回退
+  triton；回退后配显式打开的 HCU FA 布局，第一个请求死在宿主 `decode_attention.py:210`（KV 缓冲 4 维）。gfx936 上这条
+  路径本系列没有验证。
+- 同一张缓存登记表里另有 11 个拷贝与 v1.0.0 宿主文本有差异，全在 PD / HiCache / L3 存储后端路径上：只定位。
+- KDA 模型没有端到端（`fix_kda_backend.py` 带卡 8 passed + 2 subtests 是内核级）；更大的 GDN 模型（发布版权重的
+  Qwen4-35B-A3B 一类）没有起服务；MTP / 投机解码下的 ReplaySSM 提交没有整模验证。
+- [来源对齐清单](../tests/contracts/hcu_source_alignment_targets.json) 的 `official_sha` 仍是上游 v0.5.22（`baa9befa`），
+  清单没有对 1.0.0 重出；main 挑回时 c3 / c4 / c5 不再声明的那些 v0.5.22 拷贝要按宿主能力保留新旧两套，或把 main 的
+  支持下限定到 1.0.0。
+
 ## Kimi K2.7 全量评测时的 KV 回收兼容
 
 - 复现：连续混合图文与文本请求，分页 decode 申请空间时，旧回收钩子把 `KVDemand` 误作 `EvictParams`，读取 `num_tokens` 失败。
@@ -7094,6 +7177,55 @@ Prefill 运行分层写入修正后的代码，Decode 在修改前已启动，�
 
 合并后在 SGLang 1.0.0 容器运行 83 项定向 CPU 测试及 8 项 KV 回收和前缀匹配测试，均通过。
 本地 EPLB 静态放置回归 4 项通过。上文的设备推理和精度结果来自合并前，本次没有重跑。
+
+### 2026-12-18 与默认请求路径分支（#305）合并后的钩子口径
+
+同日合入的 `fix/release-sglang-v1.0.0-prefill-admission-1217`（#305）在 1.0.0 的函数文本上重建了 `Req` 与
+`ForwardBatch` 一族。上文「具有 KVStorage 的版本沿用上游前缀协议、请求对象、预填充准入及预算」和上一节的两句
+口径因此有变化，按该分支 owner 当日的决定：
+
+- 具有 KVStorage 的宿主上，`ForwardBatch.init_new` 与 `Req` 改由插件绑定重建版，重建版 `init_new` 收
+  `iteration_ids` 与 `input_ids_from_graph`。`dp_pure_prefill`、`orig_seq_lens_cpu`、`pd_hidden_capture_layer_ids`
+  只有重建版 `init_new` 会设，`models/qwen/qwen4_exp.py` 与 V4 `hcu_backend/backend.py` 不带保护地读前两个。
+  预填充准入与预算两份拷贝仍不装。`tests/runtime/release_shapes_cpu.py` 的
+  `test_forward_batch_init_follows_iteration_ids` 改钉这一条。
+- 前缀协议、`MatchPrefixParams` 与树核 helper 仍沿用上游，`cache_retention.py` 的门保留。#305 的
+  `_MatchPrefixParams` 没有宿主的 `defer_cow_slot`，在 1.0.0 上绑定后，`match_kv_cache` 的字段过滤会把 IFB
+  传入的这项丢掉。
+
+上文 IFB 与 PD 的设备推理和精度数字是在请求路径全部沿用上游时量的。「重建版 `Req` / `init_new` 加原生前缀协议」
+这一组合没有人在设备上重跑过。
+
+同日再合入 #301、#313、#311、#302 与 #314（线头 `31eaf781`）。KDA 一族里 #301 与本分支各自对 1.0.0 做过
+适配，合并以本分支在宿主文本上重建的拷贝为底，只叠 #301 叠在宿主之上的增量：空批次的零输出与空元数据、
+TileLang 验证的预热、延迟提交的 `pending`、状态槽经 v2p 表映射时不预热 fused 变体、verify 布局只挂在
+`spec_info` 上时从那里读。#301 的 `Mamba2Metadata.prepare_mixed` 拷贝与 1.0.0 宿主原文逐行相同，不声明也不
+绑定。#301 测试里的替身按重建后的拷贝补了宿主自有方法，`__init__` 一条改为跑完整的拷贝（#307 的提前返回
+不保留，见上）。请求级 ring 传入时本分支不让 HCU fold 内核跑，这个条件同时加在
+延迟提交上：此时既不立即折叠，也不延后（#316 之后 fold 一半有变化，见下）。GLM-5.3 与 MTP 在这一组合上
+没有设备验证。
+
+再合入 #304（Qwen3.8 Flash Next W4A8 DPEP，线头 `14827e08`）。#304 在 `forward_batch`、`prefill_graph_sync`、
+`speculative_kda`、`disaggregation`、`cpu_cache` 的注册入口上按 Qwen4 KV 存储模式（`SGLANG_HCU_QWEN4_W4A8`
+或 `SGLANG_HCU_QWEN4_KV_STORAGE`）提前返回，这一模式保持 #304 作者验证过的样子：请求路径走宿主自己的，
+本分支的预填充准入在该模式下不生效。`prefill_request.py` 里 #304 的 `ChainPrefillBudget` 探针换成同一模式的
+判断，其余情况绑定重建版 `Req`（口径同上）。`prefill_admission` 与 `prefill_memory_budget` 两处门取并集，任一
+命中即不装。GDN 拷贝仍按 1.0.0 宿主原文读层缓存，#304 的 `layer_cache_for` 在 1.0.0 上解析到同一个调用，只
+保留在 `gdn_commit.py` 的插件自有函数里。KDA 后端的 `update_mamba_state_after_mtp_verify` 取本分支重建的拷贝；
+`register_hooks` 保留 #304 的模式分支，另一分支用本分支的绑定清单。Qwen3.8 在合并后的树上没有设备验证。
+
+再合入 #316（线头 `6523f8f4`）。#316 给 HCU 的递归内核和 fold 内核补了请求级 ring 的行号，按它的口径，
+上面「请求级 ring 传入时本分支不让 HCU fold 内核跑」不再成立：`commit_kda_replayssm_after_verify` 的 HCU
+分支去掉 ring 条件，ring 行号一并传给 fold 内核。非 HCU 分支仍是 1.0.0 宿主原文的调用（本分支的 fold 模块
+就是宿主内核模块的拷贝，#316 在旧文本上绕到宿主模块去的那段不搬）。延迟提交上的 ring 条件保留：#316 没有
+让延迟提交认识请求级 ring，建池时 ring 开启本来也不装延迟提交。KDA 后端的 `_hcu_forward_extend` 取 #316
+的 target-verify 重排：ring 开启时走 `fused_sigmoid_gating_delta_rule_update` 并带 ring 行号，
+`replayssm_pending` 一律传给 `target_verify`；TileLang 验证的预热在 ring 开启时不做。`_forward_metadata`
+与 `_replay_metadata` 里 #316 给 `metadata.replayssm_ring_indices` 赋值的几行是对旧文本的适配，1.0.0 宿主
+原文构造 `ForwardMetadata` 时已经传了这一项，不搬；`update_mamba_state_after_mtp_verify` 里 `routed` 一段
+同理。`speculative_kda.py` 与本分支合并前的文本一字不差。#316 的两条新测试按 v1.0.0 文本的读法改了替身
+（池经 layer router 取，层缓存走 `state_layer_cache`）。请求级 ring 在合并后的树上没有设备验证。
+
 ## 2026-12-17 GLM-5.3 与 Flash 适配 SGLang 1.0.0
 
 在 56d5f069 上对照 1.0.0 解包源码，按 #260、#270、#138、#241、#242、#250、#271 分支移植。范围为插件启动默认值、主模型注意力与缓存、Flash 量化加载、KDA 和多模态处理，以及对应测试与来源契约。保留现有注册冲突检查、路由、Mamba 池和 pdmux 处理。调度与 P/D 存储改造由各自分支负责。此处记录工作区变更，未提交。

@@ -131,9 +131,17 @@ def around_SharedSWAPrefillBudget(original, self, *args, **kwargs):
 def register_hooks():
     if not is_hcu():
         return
+    # These copies exist for the ``auxiliary_swa_host_hit_length`` the PrefillAdder copy of
+    # hcu_sglang.prefill_admission passes; they are the v0.5.22 shape of check_prefill. Where the host
+    # carries that admission itself nothing passes the keyword, and the copies would refuse the
+    # keywords the host's own PrefillAdder passes (state slots, window host hits, chunk alignment).
     from sglang.srt.mem_cache import prefill_budget
 
     if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
+    from hcu_sglang.prefill_admission import host_carries_prefill_admission
+
+    if host_carries_prefill_admission():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.mem_cache.prefill_budget.PrefillBudget.check_prefill", around_PrefillBudget, HookType.AROUND)

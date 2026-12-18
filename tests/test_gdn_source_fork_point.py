@@ -24,10 +24,11 @@ import unittest
 SOURCE = (Path(__file__).resolve().parents[1]
           / "hcu_sglang/layers/attention/linear/gdn_source.py")
 
-# The forward_extend state lookup follows SGLang v1.0.0 (168f85b3).
+# The forward_extend state lookup and the strided-pool route of _convolve_prefill follow SGLang
+# v1.0.0 (168f85b3).
 PINNED = {
-    "_convolve_prefill": "685e9a08dbf278b2765f528dbeec6eeb3ce66d92fb4a1cf40d939692353039b0",
-    "forward_extend": "b630abb6675f4898440fbc74e93f4962a2f7ce6ff7353c3077f172b08afc7478",
+    "_convolve_prefill": "fe94e25dcc27a54d1652930c31279fec0a28822d6e61f558450456b71be00951",
+    "forward_extend": "50ce356a71cb0d5465db297f3a6b7abb480e39219bfc4d271e23d3956eb78060",
     "_verify_attempt": "7699ece34c2620ff555fa8f606577e5ff51aa1f3fbbfc307fb28867f856c4185",
 }
 

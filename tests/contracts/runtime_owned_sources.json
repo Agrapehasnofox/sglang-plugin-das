@@ -1603,7 +1603,7 @@
   "adapter_files": [
     {
       "target": "hcu_sglang/mem_cache/cpu_cache.py",
-      "target_sha256": "1dc01f2a074d815f710b875c77f9a8ee65cc9b2559393ca9867da8ac76ab91fc",
+      "target_sha256": "823ca184b8b5b91dcc3959b7839a14b0fe629825a295187c688dd7509dc45483",
       "provenance": "original_plugin_adapter",
       "sources": [
         {

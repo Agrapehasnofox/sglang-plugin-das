@@ -38,14 +38,15 @@ class PrefillGraphGpuTests(unittest.TestCase):
         def model_forward(ids,positions,fb,**kwargs):
             result=layer.forward(ids+100)
             return LogitsProcessorOutput(None,hidden_states=result,draft_topk_index=buffers['input_ids'][:,None])
-        mr=S(attn_backend=S(),spec_algorithm=S(is_speculative=lambda:False),pp_group=S(is_first_rank=True),model=S(forward=model_forward),attn_tp_sequence_sharded=lambda n:False,prepare_dummy_forward_batch=lambda fb:fb,kv_index_translator=object())
+        mr=S(attn_backend=S(),spec_algorithm=S(is_speculative=lambda:False),pp_group=S(is_first_rank=True),model=S(forward=model_forward),attn_tp_sequence_sharded=lambda n:False,prepare_dummy_forward_batch=lambda fb:fb,runner_ids=object())
         attrs=dict(prefill_backend_name=N.Backend.BREAKABLE,_is_full_backend=False,_use_draft_input_embeds=False,is_dsv41_model=True,model_runner=mr,layer_model=layer,device_module=torch.cuda,capture_num_tokens=[4],max_context_size=None,enable_cp_bcg_capture=False,static_draft_hidden_states=None,_prefill_static_buffers=None,capture_return_pooled_hidden_states=False,has_mha_companion_layers=False,capture_hidden_mode=N.CaptureHiddenMode.NULL,attention_layers=[],moe_layers=[],moe_fusions=[],dsa_indexers=[],mha_companion_layers=[],quant_config=None,backend=S(replay_session=lambda:nullcontext(),replay=replay),buffer_registry=S(fill_from=fill,has_slot=lambda key:key in buffers,get_slot=lambda key:S(slice_for=lambda bs,n:buffers[key][:n])))
         for key,value in attrs.items():setattr(obj,key,value)
         obj._prefill_logits_buffer_rows=lambda fb:0;obj._next_token_logits_buffer=lambda n:None;obj._shape_key=lambda *a:S(variant_label=None);obj._prepare_forward_metadata_for_replay=lambda live,static,key:events.append(static.encoder_swa_row_floor);obj._restore_qwen_bcg_hc_output=lambda x:x
+        obj.model_context=lambda:nullcontext()  # SGLang v1.0.0 executes under the runner's model layout
         with patch.object(N,'set_tc_piecewise_forward_context',return_value=nullcontext()),patch.object(N,'maybe_publish_prefill_shared_read_done'),patch.object(U,'get_moe_a2a_backend',return_value=S(is_megamoe=lambda:False)):
             for ids in [[4,5,6],[9,8,7]]:
                 x=torch.tensor(ids,device='cuda');fb=N.ForwardBatch(forward_mode=N.ForwardMode.EXTEND,batch_size=1,input_ids=x,req_pool_indices=torch.tensor([0],device='cuda'),seq_lens=torch.tensor([3],device='cuda'),out_cache_loc=torch.arange(3,device='cuda'),seq_lens_sum=3,positions=torch.arange(3,device='cuda'),extend_num_tokens=3,capture_hidden_mode=N.CaptureHiddenMode.NULL,encoder_swa_row_floor=torch.tensor([0,1,2],device='cuda'))
-                fb.kv_loc_plan=S(bind_replay=lambda target,reader,**kw:None)
+                fb.iteration_ids=S(bind_replay=lambda target,reader,**kw:None)
                 output=obj.execute(fb);torch.cuda.synchronize()
                 torch.testing.assert_close(output.hidden_states,(x+100)[:,None].expand(3,2).float()*2,rtol=0,atol=0)
                 torch.testing.assert_close(output.draft_topk_index,(x+100)[:,None],rtol=0,atol=0)

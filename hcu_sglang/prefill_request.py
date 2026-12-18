@@ -19,7 +19,7 @@ from __future__ import annotations
 from sglang.srt.managers import schedule_batch as N
 from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan as _LegacyStagedPrefetchPlan
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 
 _LEGACY_PLAN = [_LegacyStagedPrefetchPlan]
@@ -658,9 +658,12 @@ class Req(N.Req):
         plan = self.staged_prefetch_plan
         if isinstance(plan, _LEGACY_PLAN[0]):
             return 0
-        return (
-            plan.window_tokens(ComponentType.AUXILIARY_SWA) if plan is not None else 0
-        )
+        auxiliary_swa = getattr(ComponentType, "AUXILIARY_SWA", None)
+        if auxiliary_swa is None:
+            # SGLang v1.0.0 names window slots dynamically; the plan's per-window host hits
+            # (window_host_hit_lengths, read by needs_host_load_back) carry the auxiliary window.
+            return 0
+        return plan.window_tokens(auxiliary_swa) if plan is not None else 0
 
     def needs_host_load_back(self) -> bool:
         """Whether any cache layer has a host hit that needs L2 H2D load_back."""
@@ -675,9 +678,8 @@ class Req(N.Req):
 def register_hooks():
     if not is_hcu():
         return
-    from sglang.srt.mem_cache import prefill_budget
-
-    if hasattr(prefill_budget, "ChainPrefillBudget"):
+    # Qwen4 KV storage mode (#304) runs the host's own request path.
+    if use_qwen4_kv_storage():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.schedule_batch.Req", Req, HookType.REPLACE)

@@ -111,7 +111,7 @@ class ScheduleBatch(_NativeScheduleBatch):
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
         mamba_track_mask_cpu = []
-        mamba_track_indices_cpu = []
+        mamba_track_positions_cpu = []
         mamba_track_seqlens_cpu = []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
@@ -152,6 +152,11 @@ class ScheduleBatch(_NativeScheduleBatch):
             # flag will always True
             if not req.retracted_stain:
                 new_cached = pre_len - req.already_computed
+                if req.is_dllm():
+                    # Denoising revisits the current block while only earlier
+                    # blocks are a reusable prefix. Recomputing that block must
+                    # not subtract its size from cross-request cache hits.
+                    new_cached = max(0, new_cached)
                 req.cached_tokens += new_cached
 
                 # Calculate detailed breakdown of cached tokens by source (for HiCache)
@@ -179,7 +184,7 @@ class ScheduleBatch(_NativeScheduleBatch):
             if SB.get_exec().mamba.enable_mamba_extra_buffer:
                 track_entry = self._mamba_radix_cache_v2_req_prepare_for_extend(req)
                 mamba_track_mask_cpu.append(track_entry.track_mask)
-                mamba_track_indices_cpu.append(track_entry.track_index)
+                mamba_track_positions_cpu.append(track_entry.track_position)
                 mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
 
             if self.return_logprob:
@@ -287,21 +292,21 @@ class ScheduleBatch(_NativeScheduleBatch):
         if SB.get_exec().mamba.enable_mamba_extra_buffer:
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
-            self.mamba_track_indices = SB.torch.tensor(
-                mamba_track_indices_cpu,
-                dtype=SB.torch.int64,
-                device=self.device,
+            # Ping-pong slot ids live on the device; gather them there.
+            track_positions = SB.torch.tensor(
+                mamba_track_positions_cpu, dtype=SB.torch.int64, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
+            self.mamba_track_indices = SB._gather_mamba_track_indices(
+                self.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping,
+                self.req_pool_indices,
+                track_positions,
             )
             self.mamba_track_mask = SB.torch.tensor(
-                mamba_track_mask_cpu,
-                dtype=SB.torch.bool,
-                device=self.device,
-            )
+                mamba_track_mask_cpu, dtype=SB.torch.bool, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
             self.mamba_track_seqlens = SB.torch.tensor(
-                mamba_track_seqlens_cpu,
-                dtype=SB.torch.int64,
-                device=self.device,
-            )
+                mamba_track_seqlens_cpu, dtype=SB.torch.int64, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
 
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):
@@ -315,47 +320,6 @@ class ScheduleBatch(_NativeScheduleBatch):
             self,
             self.model_config.vocab_size,
         )
-
-
-
-
-    def convert_decode_to_extend(self):
-        """View every decode request as a 1-token extend with its context as
-        prefix, making this a plain extend (prefill) batch. Called after the
-        DP mlp-sync when a peer rank runs extend, so this rank replays the
-        extend graphs; requires prepare_for_decode(); token count unchanged.
-        """
-        bs = self.batch_size()
-        self.forward_mode = SB.ForwardMode.EXTEND
-        # Stale residue from this object's life as a prefill batch; the
-        # extend-merge path would exclude (silently drop) that req otherwise.
-        self.chunked_req = None
-        # Also stale residue; None keeps the prefill result path from
-        # re-reporting old prefill stats for what is decode work.
-        self.prefill_stats = None
-        # Also stale residue: decode rows are never fresh placements, so they
-        # reset no encoder SWA window and fold no replay rows the vote missed.
-        if self.encoder_swa_reset is not None:
-            self.encoder_swa_reset = [False] * bs
-        # A 1-token extend's position is arange(prefix, prefix + 1), so prefix
-        # must be seq_len - 1; output_ids trails the row by one or zero and
-        # cannot stand in for it. Rows past bs are a beam tail, not requests.
-        seq_lens = self.seq_lens_cpu[:bs].tolist()
-        for req, seq_len in zip(self.reqs, seq_lens, strict=True):
-            req.refresh_fill_ids()
-            # end runs one past full_untruncated_fill_ids while output_ids
-            # trails; safe only while decoding_reqs suppresses the checkpoint insert.
-            # As in mix_with_running, read prefix and extend length off the batch.
-            req.extend_end = seq_len
-
-        self.prefix_lens = [seq_len - 1 for seq_len in seq_lens]
-        self.extend_lens = [1] * bs
-        self.extend_num_tokens = bs
-        self.extend_logprob_start_lens = [0] * bs
-        self.decoding_reqs = self.reqs
-        self.is_prefill_only = False
-
-
 
 
     def prepare_for_idle(self):
@@ -374,8 +338,6 @@ class ScheduleBatch(_NativeScheduleBatch):
             self,
             self.model_config.vocab_size,
         )
-
-
 
 
     def prepare_for_decode(self):
@@ -447,6 +409,8 @@ class ScheduleBatch(_NativeScheduleBatch):
 
         if SB.get_exec().mamba.enable_mamba_extra_buffer:
             mamba_track_interval = SB.mamba_track_grid(self.tree_cache.page_size)
+            track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
+            track_mask_cpu = track_remainders_cpu == 0
 
             if len(self.reqs) == 0:
                 self.mamba_track_indices = SB.torch.empty(
@@ -455,11 +419,11 @@ class ScheduleBatch(_NativeScheduleBatch):
                 self.mamba_track_buffer_indices = []
             else:
                 if SB.get_exec().mamba.enable_mamba_extra_buffer_lazy:
-                    self.mamba_lazy_prealloc_at_boundary(mamba_track_interval)
+                    track_mask_cpu = self.mamba_lazy_prealloc_at_boundary(
+                        track_mask_cpu
+                    )
                 SB.set_mamba_track_indices_from_reqs(self)
 
-            track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
-            track_mask_cpu = track_remainders_cpu == 0
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
                 (track_remainders_cpu == mamba_track_interval - 1).tolist()
@@ -478,8 +442,6 @@ class ScheduleBatch(_NativeScheduleBatch):
             )
 
 
-
-
     def filter_batch(
         self,
         reqs_to_exclude: Optional[Union[SB.Req, List[SB.Req]]] = None,
@@ -494,7 +456,9 @@ class ScheduleBatch(_NativeScheduleBatch):
             keep_indices = [
                 i
                 for i in range(len(self.reqs))
-                if not self.reqs[i].finished() and self.reqs[i] not in reqs_to_exclude
+                if not self.reqs[i].finished()
+                and not SB.beam_launch_complete(self.reqs[i])
+                and self.reqs[i] not in reqs_to_exclude
             ]
 
         if keep_indices is None or len(keep_indices) == 0:
@@ -563,13 +527,14 @@ class ScheduleBatch(_NativeScheduleBatch):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
         self.sampling_info.filter_batch(keep_indices, keep_indices_device)
+        self.sampling_info.refresh_top_k_flags(
+            [req.sampling_params.top_k for req in self.reqs]
+        )
         if self.spec_info:
             self.spec_info.filter_batch(
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,
             )
-
-
 
 
     def merge_batch(self, other: ScheduleBatch):
@@ -644,11 +609,7 @@ class ScheduleBatch(_NativeScheduleBatch):
             self.spec_info.merge_batch(other.spec_info)
 
 
-
-
     def copy(self):
-        if not hasattr(self, "fpm_start_time"):
-            return super().copy()
         # Only contain fields that will be used by process_batch_result.
         # Shallow-copy the reqs list as a defensive snapshot. filter_batch and
         # merge_batch historically mutated the list in place; they now rebind
@@ -656,9 +617,12 @@ class ScheduleBatch(_NativeScheduleBatch):
         # original.
         return SB.ScheduleBatch(
             reqs=self.reqs[:],
+            launched_reqs=self.launched_reqs,
+            chunked_req=self.chunked_req,
             extend_lens=self.extend_lens,
             prefix_lens=self.prefix_lens,
             req_to_token_pool=self.req_to_token_pool,
+            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             req_pool_indices=self.req_pool_indices,
             req_pool_indices_cpu=self.req_pool_indices_cpu,
             model_config=self.model_config,
@@ -698,73 +662,11 @@ class ScheduleBatch(_NativeScheduleBatch):
             dp_cooperation_info=self.dp_cooperation_info,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,
-            fpm_start_time=self.fpm_start_time,
             forward_iter=self.forward_iter,
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
-            split_prefill_start=self.split_prefill_start,
             extend_num_tokens=self.extend_num_tokens,
         )
-
-
-
-
-    def maybe_evict_swa(self):
-        if self.tree_cache.supports_swa():
-            retain_window = self.tree_cache.swa_retain_window
-            # Auxiliary windows check their own cursors and prefix locks.
-            has_auxiliary_swa = self.tree_cache.supports_auxiliary_swa()
-
-            release_leaf_lock = SB.envs.SGLANG_OPT_RELEASE_PREFILL_SWA.get() and hasattr(
-                self.tree_cache, "release_swa_prefix_lock"
-            )
-
-            eviction_interval = max(1, SB.envs.SGLANG_SWA_EVICTION_INTERVAL.get())
-            swa_evict_due = self._swa_eviction_trigger(retain_window, eviction_interval)
-            self.token_to_kv_pool_allocator.free_group_begin()
-            for idx, req in enumerate(self.reqs):
-                if self.forward_mode.is_decode():
-                    # In overlap scheduler, we cannot evict swa when
-                    # req.decode_batch_idx == 0 since the prev extend batch is
-                    # still running. `_swa_eviction_trigger` owns the rest.
-                    if (
-                        req.decode_batch_idx >= 1
-                        and req.kv.holds_kv
-                        and (has_auxiliary_swa or swa_evict_due(req))
-                    ):
-                        # The scheduler already gated the primary window,
-                        # including backends that use a forward-based cadence.
-                        self._evict_swa(
-                            req,
-                            req.seqlen - 1,
-                            eviction_interval=(
-                                eviction_interval if has_auxiliary_swa else 1
-                            ),
-                        )
-
-                    # Past the retain window the request no longer reads its prefill's
-                    # SWA; release that part of the tree lock so SWA LRU can reclaim it.
-                    if release_leaf_lock and req.decode_batch_idx >= retain_window:
-                        self.tree_cache.release_swa_prefix_lock(req)
-                elif (
-                    self.forward_mode.is_extend()
-                    and not self.tree_cache.supports_prefix_sharing()
-                ):
-                    pre_len = self.prefix_lens[idx]
-                    if self.enable_overlap:
-                        # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
-                        if req.extend_batch_idx < 2:
-                            continue
-                        else:
-                            pre_len = (
-                                pre_len - SB.get_schedule().chunked_prefill_size
-                                if SB.get_schedule().chunked_prefill_size > 0
-                                else pre_len
-                            )
-                            self._evict_swa(req, pre_len)
-                    else:
-                        self._evict_swa(req, pre_len)
-            self.token_to_kv_pool_allocator.free_group_end()
 
 
 

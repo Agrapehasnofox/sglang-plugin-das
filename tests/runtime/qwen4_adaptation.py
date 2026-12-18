@@ -186,7 +186,7 @@ def test_idle_public_init_and_padding_materialize_three_axis_positions():
     runner = SimpleNamespace(server_args=SimpleNamespace(disaggregation_mode=None),
         is_draft_worker=False,device="cpu",lora_manager=None,attn_backend=backend,
         model_config=SimpleNamespace(model_is_mrope=True),
-        kv_index_translator=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
+        runner_ids=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
     with patch.object(F.N,"_maybe_build_forward_token_modalities",return_value=None), \
          patch.object(F.N,"enable_num_token_non_padded",return_value=False), \
          patch.object(ForwardBatch,"init_mlp_sync_metadata",F.ForwardBatchMethods.init_mlp_sync_metadata):

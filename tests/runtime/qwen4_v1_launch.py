@@ -180,13 +180,16 @@ def test_v1_mamba_checkpoint_uses_native_slots(monkeypatch):
     register = Mock()
     monkeypatch.setattr(HookRegistry, "register", register)
     monkeypatch.setattr(cpu_cache, "is_hcu", lambda: True)
+    # Where the host's MambaComponent carries the checkpoint state itself (SGLang 1.0.0 does), the plugin's
+    # copies of it stay off in every mode: against 1.0.0 they read int8_ckpt_pool, which the host removed.
+    copies_serve = not cpu_cache.host_carries_mamba_checkpoint_state()
     for flag in ("1", "0"):
         monkeypatch.setenv("SGLANG_HCU_QWEN4_W4A8", flag)
         register.reset_mock()
         cpu_cache.register_hooks()
         names = [call.args[0] for call in register.call_args_list]
         assert any(name.endswith("MambaComponent.prepare_for_caching_req")
-                   for name in names) == (flag == "0")
+                   for name in names) == (copies_serve and flag == "0")
         assert any(name.endswith("MultiModalStaticCache.set") for name in names)
 
 

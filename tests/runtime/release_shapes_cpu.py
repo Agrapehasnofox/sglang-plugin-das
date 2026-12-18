@@ -402,13 +402,20 @@ class TestKeywordPassthrough(unittest.TestCase):
             def init_new(cls, batch, *, iteration_ids=None):
                 pass
 
-        for base, has_storage in ((Current, True), (Current, False), (Legacy, True), (Legacy, False)):
+        # 2026-12-18, merge of #305: a host with KVStorage no longer keeps its own init_new.
+        # The plugin binds the copy #305 rebuilt on this release's text; it takes
+        # iteration_ids itself. The KVStorage / signature gate this test pinned
+        # before went with it: the branch owner chose #305's rule over #312's.
+        from inspect import signature
+
+        for base in (Current, Legacy):
             record = type("ForwardBatch", (base,), {})
-            with self.subTest(base=base, has_storage=has_storage), device(forward_batch, True), patch.object(
-                forward_batch, "sglang_has_kv_storage", return_value=has_storage
-            ), patch.object(backend, "ForwardBatch", record):
+            with self.subTest(base=base), device(forward_batch, True), patch.object(
+                backend, "ForwardBatch", record
+            ):
                 forward_batch.register_hooks()
-                self.assertEqual("init_new" in vars(record), base is Legacy and not has_storage)
+                self.assertIn("init_new", vars(record))
+                self.assertIn("iteration_ids", signature(record.init_new).parameters)
                 self.assertIn("init_mlp_sync_metadata", vars(record))
 
     def test_kv_storage_keeps_native_prefix_params(self):

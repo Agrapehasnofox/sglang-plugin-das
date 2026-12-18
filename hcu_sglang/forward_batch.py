@@ -3,15 +3,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional, Union
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 from sglang.srt.model_executor import forward_batch_info as N
 from sglang.srt.distributed.utils import all_gather_single
-from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 from hcu_sglang.disagg.hidden_state import get_pd_hidden_capture_layer_ids
 from hcu_sglang.disagg.hidden_capture_consensus import agree_pd_hidden_capture_layers
 
@@ -73,16 +73,31 @@ class ForwardBatchMethods:
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
         if materialize_device_tensors:
-            self.global_num_tokens_gpu = N.torch.tensor(
-                global_num_tokens,
-                dtype=N.torch.int64,
-                pin_memory=_pin_host_metadata(device),
-            ).to(device, non_blocking=True)
-            self.global_num_tokens_for_logprob_gpu = N.torch.tensor(
-                global_num_tokens_for_logprob,
-                dtype=N.torch.int64,
-                pin_memory=_pin_host_metadata(device),
-            ).to(device, non_blocking=True)
+            if N._kernel_writes_metadata(device):
+                # One kernel writes both: a pinned host-to-device copy would queue on
+                # the copy engine behind bulk transfers (such as host KV restores)
+                # and hold up this forward.
+                self.global_num_tokens_gpu = N.torch.empty(
+                    len(global_num_tokens), dtype=N.torch.int64, device=device
+                )
+                self.global_num_tokens_for_logprob_gpu = N.torch.empty(
+                    len(global_num_tokens_for_logprob), dtype=N.torch.int64, device=device
+                )
+                N.write_host_ints(
+                    (self.global_num_tokens_gpu, self.global_num_tokens_for_logprob_gpu),
+                    (global_num_tokens, global_num_tokens_for_logprob),
+                )
+            else:
+                self.global_num_tokens_gpu = N.torch.tensor(
+                    global_num_tokens,
+                    dtype=N.torch.int64,
+                    pin_memory=_pin_host_metadata(device),
+                ).to(device, non_blocking=True)
+                self.global_num_tokens_for_logprob_gpu = N.torch.tensor(
+                    global_num_tokens_for_logprob,
+                    dtype=N.torch.int64,
+                    pin_memory=_pin_host_metadata(device),
+                ).to(device, non_blocking=True)
         else:
             # Draft-extend CUDA Graph replay consumes its own persistent token
             # count buffers.  Building these transient tensors from pageable
@@ -142,19 +157,18 @@ class ForwardBatchMethods:
         *,
         capture_hidden_mode: Optional[N.CaptureHiddenMode] = None,
         return_hidden_states_before_norm: bool,
+        ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
         extend_position_info=None,
         spec_mrope_positions: Optional[N.torch.Tensor] = None,
-        kv_loc_plan: Optional[KVLocPlan] = None,
+        pp_loras: Optional[set[Optional[str]]] = None,
+        iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
         defer_device_metadata: bool = False,
+        input_ids_from_graph: bool = False,
     ):
-        # init_new must not mutate the input ScheduleBatch; per-forward
-        # overrides go through explicit keyword arguments.
-        #
-        # `kv_loc_plan`: the iteration's plan when this forward is one of
-        # several over the same slots (a speculative iteration), `write_cols`
-        # the columns of its window this forward writes. Without one, this
-        # forward is its own iteration and builds the plan itself.
+        # init_new must not mutate ScheduleBatch; use explicit forward overrides.
+        # Speculative forwards share iteration_ids and select their write_cols;
+        # a standalone forward builds its own iteration plan.
 
         pd_hidden_capture_layer_ids = get_pd_hidden_capture_layer_ids(batch.reqs)
         if (
@@ -210,12 +224,35 @@ class ForwardBatchMethods:
         # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
 
+        beam = None
+        if batch.beam_tail is not None:
+            from sglang.srt.beam_search.forward_inputs import (
+                build_beam_forward_inputs,
+            )
+
+            beam = build_beam_forward_inputs(batch, model_runner)
+
         # TODO(seq-lens-removal): the whole ScheduleBatch seq_lens family
         # (incl. seq_lens_sum) is slated for removal in favor of kv-committed
         # lengths, so this init_new-time backfill onto the ScheduleBatch is
         # tolerated for now despite the init_new-must-not-mutate-SB rule.
         if batch.seq_lens_sum is None and seq_lens_cpu is not None:
             batch.seq_lens_sum = int(seq_lens_cpu.sum())
+
+        contains_last_prefill_chunk = False
+        extend_is_final_cpu = None
+        if batch.forward_mode.is_extend_without_speculative():
+            decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
+            extend_is_final_cpu = [
+                id(req) in decoding_req_ids
+                or req.extend_end == len(req.full_untruncated_fill_ids)
+                for req in batch.reqs
+            ]
+            contains_last_prefill_chunk = any(
+                final
+                for req, final in zip(batch.reqs, extend_is_final_cpu)
+                if id(req) not in decoding_req_ids
+            )
 
         from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -236,6 +273,7 @@ class ForwardBatchMethods:
             seq_lens_sum=batch.seq_lens_sum,
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
+            max_seq_len_host=getattr(batch, "max_seq_len_host", None),
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
@@ -249,6 +287,7 @@ class ForwardBatchMethods:
             ),
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
+            engram_staged_rows=batch.engram_staged_rows,
             mamba_track_indices=batch.mamba_track_indices,
             mamba_track_mask=batch.mamba_track_mask,
             mamba_track_seqlens=batch.mamba_track_seqlens,
@@ -268,6 +307,8 @@ class ForwardBatchMethods:
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
             input_embeds=batch.input_embeds,
+            cp_positions=None,
+            cp_input_ids=None,
             replace_embeds=batch.replace_embeds,
             replace_positions=batch.replace_positions,
             # Scalar config / flags
@@ -280,11 +321,15 @@ class ForwardBatchMethods:
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
+            beam=beam,
+            contains_last_prefill_chunk=contains_last_prefill_chunk,
+            extend_is_final_cpu=extend_is_final_cpu,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             pd_hidden_capture_layer_ids=pd_hidden_capture_layer_ids,
             tbo_split_seq_index=batch.tbo_split_seq_index,
+            input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
             token_ids_logprobs=batch.token_ids_logprobs,
@@ -293,6 +338,9 @@ class ForwardBatchMethods:
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            attention_kv_len_lower_bound=(
+                batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
+            ),
             watermark_prompt_tail_ids=(
                 watermark_state.prompt_tails(batch)
                 if watermark_state is not None
@@ -308,11 +356,12 @@ class ForwardBatchMethods:
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
+            ragged_verify_layout=ragged_verify_layout,
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,
         # and so does the plan's window. An NPU DCP target writes rank-local
-        # slots, which its translator maps the window to at `bind` below; keep
+        # slots, which its `RunnerIds` maps the window to at `bind` below; keep
         # the global view for the consumers that read it.
         if N._is_npu and N.get_parallel().dcp_enabled and not model_runner.is_draft_worker:
             ret.origin_out_cache_loc = ret.out_cache_loc
@@ -330,10 +379,10 @@ class ForwardBatchMethods:
             device,
         )
 
-        translator = model_runner.kv_index_translator
-        if kv_loc_plan is None:
-            kv_loc_plan = translator.own_plan(ret)
-        kv_loc_plan.bind(ret, translator, cols=write_cols)
+        runner_ids = model_runner.runner_ids
+        if iteration_ids is None:
+            iteration_ids = runner_ids.own_plan(ret)
+        iteration_ids.bind(ret, runner_ids, cols=write_cols)
 
         if N.envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
             hashed = N._hash_rids_to_tensor(
@@ -368,15 +417,13 @@ class ForwardBatchMethods:
                 device, non_blocking=True
             )
 
-        num_tokens = len(batch.input_ids) if batch.input_ids is not None else 0
-        if N.enable_num_token_non_padded():
-            if not defer_device_metadata:
-                ret.global_num_token_non_padded = N.torch.tensor(
-                    num_tokens,
-                    dtype=N.torch.int32,
-                    pin_memory=pin_host_metadata,
-                ).to(device, non_blocking=True)
-        ret.global_num_token_non_padded_cpu = num_tokens
+        ret._init_num_token_non_padded(
+            device=device, is_draft_worker=model_runner.is_draft_worker
+        )
+        if defer_device_metadata:
+            # A graph-first prepare keeps the CPU count and materializes the device
+            # tensor only if the caller falls back to eager execution.
+            ret.global_num_token_non_padded = None
 
         ret.init_mlp_sync_metadata(
             batch,
@@ -388,7 +435,8 @@ class ForwardBatchMethods:
         if ret.forward_mode.is_idle():
             ret.positions = N.torch.empty((0,), dtype=N.torch.int64, device=device)
             if model_runner.model_config.model_is_mrope:
-                ret.mrope_positions = ret.positions.new_empty((3, 0))
+                # DP padding can turn an idle rank into a target verify batch.
+                ret.mrope_positions = ret.positions.unsqueeze(0).expand(3, -1)
             if model_runner.lora_manager is not None:
                 model_runner.lora_manager.reset_lora_batch()
             return ret
@@ -398,14 +446,35 @@ class ForwardBatchMethods:
         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
             block_size = batch.dllm_config.block_size
             positions_dtype = N.torch.int64 if N.is_hip() or N._is_npu else N.torch.int32
-            ret.positions = N.torch.tensor(
-                [
-                    i
-                    for block_offset in (req.dllm_block_offset for req in batch.reqs)
-                    for i in range(block_offset, block_offset + block_size)
-                ],
-                dtype=positions_dtype,
-            ).to(device, non_blocking=True)
+            positions = [
+                i
+                for block_offset in (req.dllm_block_offset for req in batch.reqs)
+                for i in range(block_offset, block_offset + block_size)
+            ]
+            if any(req.dllm_has_literal_mask for req in batch.reqs):
+                # Committed outputs are immutable too when a retracted request
+                # rebuilds its KV. Transfer their lengths with the block
+                # positions to avoid an extra, blocking H2D copy.
+                committed_lens = [
+                    len(req.origin_input_ids) + len(req.output_ids)
+                    for req in batch.reqs
+                ]
+                position_info = N.torch.tensor(
+                    positions + committed_lens,
+                    dtype=positions_dtype,
+                    pin_memory=N.is_pin_memory_available(device),
+                ).to(device, non_blocking=True)
+                ret.positions = position_info[: len(positions)]
+                prompt_lens = position_info[len(positions) :]
+                ret.dllm_prompt_mask = (
+                    ret.positions.view(-1, block_size) < prompt_lens[:, None]
+                )
+            else:
+                # Without literal mask IDs among committed tokens, every mask
+                # ID in the block is still to be denoised.
+                ret.positions = N.torch.tensor(positions, dtype=positions_dtype).to(
+                    device, non_blocking=True
+                )
         elif (
             ret.spec_info is not None
             and getattr(ret.spec_info, "positions", None) is not None
@@ -414,19 +483,30 @@ class ForwardBatchMethods:
 
         # Init position information
         if ret.forward_mode.is_decode() or ret.forward_mode.is_target_verify():
-            if ret.positions is None:
+            if ret.positions is None and not ret.input_ids_from_graph:
                 ret.positions = N.clamp_position(batch.seq_lens)
         else:
             if isinstance(extend_seq_lens, list):
                 # Main path: H2D from host lists; populate *_cpu mirrors.
                 assert isinstance(extend_prefix_lens, list)
-                pin_memory = N.is_pin_memory_available(device)
-                ret.extend_seq_lens = N.torch.tensor(
-                    extend_seq_lens, dtype=N.torch.int32, pin_memory=pin_memory
-                ).to(device, non_blocking=True)
-                ret.extend_prefix_lens = N.torch.tensor(
-                    extend_prefix_lens, dtype=N.torch.int32, pin_memory=pin_memory
-                ).to(device, non_blocking=True)
+                if N._kernel_writes_metadata(device):
+                    # Written by kernels: a pinned host-to-device copy would queue
+                    # on the copy engine behind bulk transfers (such as host KV
+                    # load-backs) and hold up this forward.
+                    ret.extend_seq_lens = N._host_ints_to_device(
+                        extend_seq_lens, N.torch.int32, device
+                    )
+                    ret.extend_prefix_lens = N._host_ints_to_device(
+                        extend_prefix_lens, N.torch.int32, device
+                    )
+                else:
+                    pin_memory = N.is_pin_memory_available(device)
+                    ret.extend_seq_lens = N.torch.tensor(
+                        extend_seq_lens, dtype=N.torch.int32, pin_memory=pin_memory
+                    ).to(device, non_blocking=True)
+                    ret.extend_prefix_lens = N.torch.tensor(
+                        extend_prefix_lens, dtype=N.torch.int32, pin_memory=pin_memory
+                    ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
             else:
@@ -450,6 +530,9 @@ class ForwardBatchMethods:
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
+            if N._is_npu and ret.forward_mode.is_target_verify():
+                # Stage verify tokens before NPU ngram lookup reads the token table.
+                model_runner.ngram_embedding_manager.prepare_for_verify(ret)
 
         if model_runner.model_config.model_is_mrope:
             if spec_mrope_positions is not None:
@@ -481,7 +564,9 @@ class ForwardBatchMethods:
             # In the non-LoRA overlap loading case, we fetch LoRA adapters into the memory pool
             # as a batch, right before running the batch
             if not N.get_lora().enable_lora_overlap_loading:
-                model_runner.lora_manager.fetch_new_loras(set(ret.lora_ids))
+                model_runner.lora_manager.fetch_new_loras(
+                    set(ret.lora_ids), pp_loras=pp_loras
+                )
 
             model_runner.lora_manager.prepare_lora_batch(ret)
 
@@ -588,26 +673,6 @@ class ForwardBatchMethods:
 
 
 
-    @property
-    def logical_forward_mode(self) -> ForwardMode:
-        """The mode these rows actually carry.
-
-        ``prepare_mlp_sync_batch`` may relabel a decode batch as a 1-token
-        extend so every DP rank presents one shape to the collectives.
-        Consumers that need the decode semantics behind the label -- mamba
-        state updates, linear-attention gates -- read through it here.
-        """
-        original = self._original_forward_mode
-        if (
-            original is not None
-            and original.is_decode()
-            and self.forward_mode.is_extend()
-        ):
-            return original
-        return self.forward_mode
-
-
-
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
@@ -669,15 +734,34 @@ class ForwardBatchMethods:
         # Larger prefills fall back to eager and keep the memory-efficient
         # SUM_LEN. global_num_tokens is identical across ranks (all-gathered),
         # so the decision is consistent cluster-wide.
+        #
+        # Opt-in: with the env set, an idle (zero-token) DP rank keeps SUM_LEN
+        # instead of being padded to the capture bucket, so the step runs
+        # eagerly with only the rows that exist.  Off keeps the MAX_LEN path
+        # used by GPU prefill on MoE-TP; turn on for EP prefill (e.g. Ascend
+        # ascend_ops).
         prefill_cg = N.get_exec().graph.cuda_graph_config.prefill
+        max_len_with_idle_allowed = (
+            min(global_num_tokens) > 0
+            if N.envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
+            else True
+        )
         if (
             self.can_run_dp_prefill_cuda_graph
             and self.is_extend_in_batch
             and prefill_cg.bs
             and max(global_num_tokens) <= max(prefill_cg.bs)
+            and max_len_with_idle_allowed
             and not N.prefill_graph_tolerates_sum_len()
         ):
             dp_padding_mode = N.DpPaddingMode.MAX_LEN
+            # Keep every DP rank on the same captured token bucket. The raw
+            # global maximum can sit between buckets, while the BCG replay
+            # requires a common padded shape for MoE collectives and attention.
+            bucket = min(
+                size for size in prefill_cg.bs if size >= max(global_num_tokens)
+            )
+            global_num_tokens = [bucket] * sync_group_size
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = N.DpPaddingMode.SUM_LEN
@@ -818,12 +902,18 @@ class ForwardBatchMethods:
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
         self.use_pin_memory = not N._is_cpu
-        global_num_tokens_pinned = N.torch.tensor(
-            global_num_tokens, pin_memory=self.use_pin_memory
-        )
-        self.global_num_tokens_gpu.copy_(
-            global_num_tokens_pinned, non_blocking=self.use_pin_memory
-        )
+        if N._kernel_writes_metadata(self.global_num_tokens_gpu.device):
+            # One kernel writes the padded counts in place: a pinned host-to-device
+            # copy would queue on the copy engine behind bulk transfers and hold up
+            # this forward.
+            N.write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
+        else:
+            global_num_tokens_pinned = N.torch.tensor(
+                global_num_tokens, pin_memory=self.use_pin_memory
+            )
+            self.global_num_tokens_gpu.copy_(
+                global_num_tokens_pinned, non_blocking=self.use_pin_memory
+            )
         # Exchanged here, not in the model forward: every rank reaches this point
         # after reshaping its batch and before it picks a prefill graph or eager.
         if (
@@ -833,13 +923,21 @@ class ForwardBatchMethods:
         ):
             local_late_rows = model_runner.attn_backend.late_layer_num_tokens(self)
             if local_late_rows is not None:
-                late_rows = N.torch.empty(sync_group_size, dtype=N.torch.int64)
+                tail_graph_compatible = (
+                    self.forward_mode.is_idle()
+                    or self.forward_mode.is_extend_without_speculative()
+                )
+                late_layout = N.torch.empty(2 * sync_group_size, dtype=N.torch.int64)
                 all_gather_single(
-                    late_rows,
-                    N.torch.tensor([local_late_rows], dtype=N.torch.int64),
+                    late_layout,
+                    N.torch.tensor(
+                        [local_late_rows, tail_graph_compatible], dtype=N.torch.int64
+                    ),
                     group=N.get_parallel().tp_group.cpu_group,
                 )
-                self.global_late_layer_num_tokens_cpu = late_rows.tolist()
+                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                self.global_late_layer_num_tokens_cpu = late_rows
+                self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 
         TboForwardBatchPreparer.prepare(
             batch=self, is_draft_worker=model_runner.is_draft_worker
@@ -849,9 +947,7 @@ class ForwardBatchMethods:
         # function is refactored and merged into the Scheduler.
         if self.tbo_children:
             for child in self.tbo_children:
-                child._pad_inputs_to_size(
-                    model_runner, child.tbo_padded_len, child.batch_size
-                )
+                child._pad_tbo_child_inputs(model_runner)
 
 
 
@@ -985,12 +1081,31 @@ class ForwardBatchMethods:
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:bs]
         elif self.forward_mode.is_extend():
-            num_tokens = self._original_num_tokens
+            # Drop the MLP-sync pad rows: a spec draft re-pads the hidden states to
+            # its own bucket. seq_lens_sum also counts the cached prefix.
+            num_tokens = (
+                self._original_num_tokens
+                if self._original_num_tokens is not None
+                else self.seq_lens_sum
+            )
             logits_output.next_token_logits = logits_output.next_token_logits[
                 :num_tokens
             ]
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
+            if logits_output.mm_input_embeds is not None:
+                logits_output.mm_input_embeds = logits_output.mm_input_embeds[
+                    :num_tokens
+                ]
+
+        # Full aux capture keeps both outputs on the same token rows.
+        if (
+            logits_output.hidden_states is not None
+            and logits_output.last_hidden_states is not None
+        ):
+            logits_output.last_hidden_states = logits_output.last_hidden_states[
+                : logits_output.hidden_states.shape[0]
+            ]
 
 
 
@@ -1020,15 +1135,10 @@ def _install_qwen4_batch_hooks(batch_class):
 def register_hooks():
     if not is_hcu():
         return
-    from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
     if use_qwen4_kv_storage():
         _install_qwen4_batch_hooks(ForwardBatch)
         return
-    keep_native_init = sglang_has_kv_storage() or "iteration_ids" in signature(
-        ForwardBatch.init_new
-    ).parameters
-    for name in ('init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
-        if name == 'init_new' and keep_native_init:
-            continue
+    # logical_forward_mode is not installed: the host carries the same property.
+    for name in ('init_mlp_sync_metadata', 'init_new', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
         setattr(ForwardBatch, name, ForwardBatchMethods.__dict__[name])

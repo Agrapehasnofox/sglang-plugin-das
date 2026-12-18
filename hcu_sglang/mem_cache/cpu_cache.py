@@ -155,15 +155,40 @@ def _storage_attachment_init(original, self, *args, **kwargs):
     return result
 
 
+MAMBA_COMPONENT_MODULE = "sglang.srt.mem_cache.unified_cache.components.mamba"
+
+
+def host_carries_mamba_checkpoint_state() -> bool:
+    """Whether the host's MambaComponent already carries what the plugin's copies of it add.
+
+    SGLang v1.0.0 took them upstream behind its state storage: the lazy-buffer lock release before an
+    evicting slot allocation, the request handed to that allocation, the external linker transfers of a
+    Mamba state, and the ReplaySSM cursor of a finished request and of a loaded state. The copies in
+    cpu_cache_methods.MambaComponent are the v0.5.22 shape of the class; against v1.0.0 they read a
+    member it no longer has (int8_ckpt_pool) and go around its state storage, which is where the slot
+    allocation and the replay cursor are settled now.
+    """
+    try:
+        native = import_module(MAMBA_COMPONENT_MODULE)
+    except ImportError:  # no such component here: nothing says the host carries the set
+        return False
+    return all(
+        hasattr(native.MambaComponent, name) for name in ("_state", "_try_alloc_mamba_slot", "_defers_checkpoint")
+    )
+
+
 def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    mamba_copies_stay_off = host_carries_mamba_checkpoint_state()
     for module_name, class_name, donor_name, methods, helpers in _GROUPS:
         if module_name.endswith(".components.mamba") and use_qwen4_kv_storage():
             continue
         if donor_name == "Tensorcast" and find_spec("tensorcast") is None:
+            continue
+        if mamba_copies_stay_off and donor_name == "MambaComponent":
             continue
         donor = getattr(cpu_cache_methods, donor_name)
         parent = module_name + ("." + class_name if class_name else "")

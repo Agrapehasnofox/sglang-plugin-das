@@ -29,8 +29,10 @@ def around_forward(original, self, hidden_states, forward_batch):
     if count == 0:
         return self.out_proj(qkvz.new_empty((0, v_width)))[0]
 
-    index = req.mamba2_layer_index(attn.layer_id)
-    cache = req.mamba2_layer_cache(attn.layer_id)
+    # The host routes a layer's recurrent state through its layer router; the
+    # pool-side layer index is the one the routed view carries.
+    index = linear.state_layer(attn.layer_id).view_layer_id
+    cache = linear.state_layer_cache(attn.layer_id)
     slots = linear.forward_metadata.mamba_cache_indices[:count // 4]
     state = SimpleNamespace(
         temporal=cache.temporal, log4_decay=pool.log4_decay[index],

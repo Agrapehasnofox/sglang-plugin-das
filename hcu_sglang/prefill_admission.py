@@ -702,12 +702,30 @@ class PrefillAdder(N.PrefillAdder):
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
 
+def host_carries_prefill_admission() -> bool:
+    """Whether the host's PrefillAdder already carries the prefill admission this module backports.
+
+    SGLang v1.0.0 took the fork's work upstream -- bounded encoder replay
+    (``_replay_len``), the staged-admission deferral when idle, and the
+    window host-hit accounting -- and then went on from there (state slots,
+    request rows, admitted chunk limits). The class above is the v0.5.22 shape
+    of that work: against v1.0.0 it only lacks behind. On a host that has the
+    set, hooking would trade the newer implementation for the older copy.
+    """
+    return all(
+        hasattr(N.PrefillAdder, name)
+        for name in ("_replay_len", "_defer_staged_for_capacity_if_idle", "_select_prefill_admission")
+    )
+
+
 def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.mem_cache import prefill_budget
 
     if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
+    if host_carries_prefill_admission():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder", PrefillAdder, HookType.REPLACE)

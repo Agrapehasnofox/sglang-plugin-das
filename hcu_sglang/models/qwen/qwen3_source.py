@@ -46,70 +46,6 @@ if _use_aiter:
 if _is_hcu and _use_fused_qwen_bailing_rotary:
     from lightop import rms_rotary_embedding_fuse_with_kv_store
 
-def aiter_fused_qk_norm_rope_set_kv(
-    qkv: torch.Tensor,
-    q_norm: RMSNorm,
-    k_norm: RMSNorm,
-    rotary_emb: RotaryEmbedding,
-    positions: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    k_scale: torch.Tensor,
-    v_scale: torch.Tensor,
-) -> torch.Tensor:
-    """QK-norm + RoPE (1D, or 3D mRoPE for MRotaryEmbedding) + KV cache write in
-    one aiter HIP kernel.
-
-    ``qkv`` is the (num_tokens, (num_heads + 2 * num_kv_heads) * head_dim) QKV
-    projection; ``k_cache`` / ``v_cache`` are the NHD (slots, num_kv_heads,
-    head_dim) pool buffers. ``k_scale`` / ``v_scale`` must be CPU tensors: the
-    kernel reads them on the host. Returns q as (num_tokens, num_heads * head_dim).
-    """
-    num_tokens = qkv.shape[0]
-    q_out = torch.empty(
-        num_tokens, num_heads, head_dim, dtype=qkv.dtype, device=qkv.device
-    )
-    kernel_kwargs = dict(
-        qkv=qkv.view(num_tokens, -1, head_dim),
-        qw=q_norm.weight,
-        kw=k_norm.weight,
-        cos_sin=rotary_emb.cos_sin_cache_as(qkv.dtype),
-        positions=positions,
-        num_tokens=num_tokens,
-        num_heads_q=num_heads,
-        num_heads_k=num_kv_heads,
-        num_heads_v=num_kv_heads,
-        head_size=head_dim,
-        is_neox_style=rotary_emb.is_neox_style,
-        eps=q_norm.variance_epsilon,
-        q_out=q_out,
-        # The kernel reads cache strides as (block, token, head); an NHD buffer
-        # is one-slot blocks addressed with block_size=0.
-        k_cache=k_cache.unsqueeze(1),
-        v_cache=v_cache.unsqueeze(1),
-        slot_mapping=out_cache_loc,
-        per_tensor_k_scale=k_scale,
-        per_tensor_v_scale=v_scale,
-        k_out=None,
-        v_out=None,
-        return_kv=False,
-        use_shuffle_layout=False,
-        block_size=0,
-        x=0,
-    )
-    if isinstance(rotary_emb, MRotaryEmbedding):
-        fused_qk_norm_mrope_3d_cache_pts_quant_shuffle(
-            **kernel_kwargs,
-            mrope_section_=rotary_emb.mrope_section,
-            is_interleaved=rotary_emb.mrope_interleaved,
-        )
-    else:
-        fused_qk_norm_rope_cache_pts_quant_shuffle(**kernel_kwargs)
-    return q_out.view(num_tokens, -1)
 
 class Qwen3Attention(nn.Module):
     def __init__(
@@ -128,6 +64,7 @@ class Qwen3Attention(nn.Module):
         attention_bias: bool = False,
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
+        enable_prefill_qk_norm_rope: bool = False,
     ) -> None:
         torch.nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -200,7 +137,61 @@ class Qwen3Attention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
         )
+        if (
+            _is_npu
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+        ):
+            quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
         self.alt_stream = alt_stream
+        self.use_jit_qk_norm_rope = can_use_jit_qk_norm_rope(
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            self.head_dim,
+            torch.get_default_dtype(),
+        )
+
+        # Qwen3 guarantees matching norm eps and full-head NeoX RoPE; these
+        # CUDA head sizes also select the non-fallback RoPE implementation.
+        self.use_table_qk_norm_rope = (
+            _is_cuda
+            and get_exec().kernel.enable_fused_qk_norm_rope
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            and get_exec().deterministic.rl_on_policy_target is None
+            and get_exec().graph.cuda_graph_config.prefill.tc_compiler != "inductor"
+            and (
+                type(self.rotary_emb) is RotaryEmbedding
+                or (
+                    # At head_dim 256, triton_mrope_fused's BF16 rounding differs.
+                    type(self.rotary_emb) is MRotaryEmbedding
+                    and self.rotary_emb.mrope_section is not None
+                    and self.head_dim in (64, 128)
+                )
+            )
+            and self.head_dim in (64, 128, 256)
+        )
+        self.table_rope_positions_ndim = (
+            2 if type(self.rotary_emb) is MRotaryEmbedding else 1
+        )
+
+        # Only the ordinary dense-Qwen3 caller opts in; inherited callers stay native.
+        self.use_prefill_qk_norm_rope = (
+            enable_prefill_qk_norm_rope
+            and self.use_table_qk_norm_rope
+            and type(self) is Qwen3Attention
+            and type(self.rotary_emb) is RotaryEmbedding
+            and quant_config is None
+            and attn_tp_size == 1
+            and self.head_dim == 128
+            and torch.cuda.get_device_capability()[0] == 9
+            and attention_backends()[0] in ("fa3", "flashinfer")
+            and get_spec().speculative_algorithm is None
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == self.head_dim
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+        )
         self.page_size = 64
         self.layer_id = layer_id
         if get_server_args().kv_cache_dtype == "fp8_e4m3":
@@ -225,13 +216,9 @@ class Qwen3Attention(nn.Module):
             and self.head_dim in (64, 128, 256, 512)
             and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
         )
-        if self.use_fused_qk_norm_mrope or self.use_fused_qk_norm_rope:
-            # Scale tensors MUST stay on CPU: the C++ kernel uses .item<float>()
-            # which triggers hipMemcpy D2H + sync on CUDA tensors, breaking graph capture.
-            # Explicit device='cpu' is required because SGLang constructs models inside
-            # a `with torch.device('cuda'):` context that changes the default device.
-            self._fused_k_scale = torch.tensor(1.0, dtype=torch.float32, device="cpu")
-            self._fused_v_scale = torch.tensor(1.0, dtype=torch.float32, device="cpu")
+        # Built on first use: the KV scales are set after __init__, by
+        # process_weights_after_loading or load_kv_cache_scales.
+        self._fused_kv_scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
         qkv, _ = self.qkv_proj(hidden_states)
@@ -246,7 +233,7 @@ class Qwen3Attention(nn.Module):
                 # Persist the converted cache so we don't re-copy/re-allocate
                 # on every forward when the original buffer starts on CPU.
                 self.rotary_emb.cos_sin_cache = cos_sin_cache
-            k_buffer, v_buffer = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
+            k_cache, v_cache = get_kv_layers().read(self.attn.layer_id).kv()
 
             q, k, v = rms_rotary_embedding_fuse_with_kv_store(
                 positions,
@@ -256,8 +243,8 @@ class Qwen3Attention(nn.Module):
                 cos_sin_cache,
                 self.head_dim,
                 self.page_size,
-                k_buffer,
-                v_buffer,
+                k_cache,
+                v_cache,
                 forward_batch.out_cache_loc,
                 is_neox=True,
                 weight_q=self.q_norm.weight,
@@ -270,8 +257,56 @@ class Qwen3Attention(nn.Module):
                 epsilon=self.q_norm.variance_epsilon,
             )
         else:
-            if hasattr(upstream, "apply_qk_norm_rope"):
-                q, k = upstream.apply_qk_norm_rope(
+            if (
+                self.use_table_qk_norm_rope
+                and forward_batch.forward_mode.is_decode()
+                and qkv.dtype == torch.bfloat16
+                and self.q_norm.weight.dtype == torch.bfloat16
+                and self.k_norm.weight.dtype == torch.bfloat16
+                and positions.ndim == self.table_rope_positions_ndim
+            ):
+                axis_map = None
+                if positions.ndim == 2:
+                    axis_map = self.rotary_emb.axis_map
+                    self.rotary_emb._match_cos_sin_cache_dtype(qkv)
+                table_qk_norm_rope_(
+                    qkv,
+                    positions,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.q_norm.variance_epsilon,
+                    match_cuda=True,
+                    axis_map=axis_map,
+                )
+            elif (
+                self.use_prefill_qk_norm_rope
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and not torch.compiler.is_compiling()
+                and qkv.is_cuda
+                and qkv.is_contiguous()
+                and qkv.dtype in (torch.bfloat16, torch.float16)
+                and self.q_norm.weight.dtype == qkv.dtype
+                and self.k_norm.weight.dtype == qkv.dtype
+                and self.rotary_emb.cos_sin_cache.dtype == torch.float32
+                and positions.is_contiguous()
+                and positions.dtype in (torch.int32, torch.int64)
+            ):
+                q = qk_norm_rope(
+                    q=q,
+                    k=k,
+                    q_weight=self.q_norm.weight,
+                    k_weight=self.k_norm.weight,
+                    cos_sin_cache=self.rotary_emb.cos_sin_cache,
+                    positions=positions,
+                    head_dim=self.head_dim,
+                    eps=self.q_norm.variance_epsilon,
+                )
+            else:
+                q, k = apply_qk_norm_rope(
                     q=q,
                     k=k,
                     q_norm=self.q_norm,
@@ -280,109 +315,6 @@ class Qwen3Attention(nn.Module):
                     positions=positions,
                     head_dim=self.head_dim,
                     alt_stream=self.alt_stream,
-                    use_jit=False,
+                    use_jit=self.use_jit_qk_norm_rope,
                 )
-                return q, k, v
-            q, k = upstream.apply_qk_norm(
-                q=q,
-                k=k,
-                q_norm=self.q_norm,
-                k_norm=self.k_norm,
-                head_dim=self.head_dim,
-                alt_stream=self.alt_stream,
-            )
-            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
-
-    def forward_prepare_npu(self, positions, hidden_states, forward_batch):
-        qkv, _ = self.qkv_proj(hidden_states)
-
-        if self.attn.layer_id == self.start_layer:
-            self.rotary_emb.get_cos_sin_with_position(positions)
-        q, k, v = split_qkv_rmsnorm_rope(
-            qkv,
-            self.rotary_emb.position_sin,
-            self.rotary_emb.position_cos,
-            self.q_size,
-            self.kv_size,
-            self.head_dim,
-            eps=self.q_norm.variance_epsilon,
-            q_weight=self.q_norm.weight,
-            k_weight=self.k_norm.weight,
-            q_bias=getattr(self.q_norm, "bias", None),
-            k_bias=getattr(self.k_norm, "bias", None),
-        )
-        return q, k, v
-
-    def forward_prepare_aiter_fused(
-        self, positions, hidden_states, forward_batch, k_cache, v_cache
-    ):
-        """Decode-only fused path; KV is already in the paged cache when this
-        returns, so the caller must pass save_kv_cache=False to attn."""
-        qkv, _ = self.qkv_proj(hidden_states)
-        q = aiter_fused_qk_norm_rope_set_kv(
-            qkv,
-            self.q_norm,
-            self.k_norm,
-            self.rotary_emb,
-            positions,
-            k_cache,
-            v_cache,
-            forward_batch.out_cache_loc,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self._fused_k_scale,
-            self._fused_v_scale,
-        )
-        return q, None, None
-
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        if get_exec().deterministic.rl_on_policy_target is not None:
-            hidden_states = hidden_states.bfloat16()
-
-        save_kv_cache = True
-        use_aiter_fused = False
-        can_try_aiter_fused = (
-            (self.use_fused_qk_norm_mrope or self.use_fused_qk_norm_rope)
-            and forward_batch.forward_mode.is_decode()
-            and get_exec().deterministic.rl_on_policy_target is None
-        )
-        if can_try_aiter_fused:
-            k_cache, v_cache = get_token_to_kv_pool().get_kv_buffer(self.attn.layer_id)
-            # The fused write targets the NHD layout in the activation dtype and
-            # does not apply per-layer KV scales.
-            use_aiter_fused = (
-                k_cache.dim() == 3 and k_cache.dtype == hidden_states.dtype
-            )
-
-        if use_aiter_fused:
-            q, k, v = self.forward_prepare_aiter_fused(
-                positions, hidden_states, forward_batch, k_cache, v_cache
-            )
-            save_kv_cache = False
-        elif not _is_npu:
-            q, k, v = self.forward_prepare_native(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
-        else:
-            q, k, v = self.forward_prepare_npu(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
-
-        if get_exec().deterministic.rl_on_policy_target is not None:
-            q = q.to(torch.bfloat16)
-            k = k.to(torch.bfloat16)
-
-        attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
-        output, _ = self.o_proj(attn_output)
-        return output

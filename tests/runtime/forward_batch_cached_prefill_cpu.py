@@ -34,6 +34,9 @@ class CachedPrefillHiddenStatesTests(unittest.TestCase):
         output = S(
             next_token_logits=torch.arange(output_rows),
             hidden_states=torch.arange(output_rows * 4).reshape(output_rows, 4),
+            # fields of LogitsProcessorOutput the host's post-forward sync reads
+            last_hidden_states=None,
+            mm_input_embeds=None,
         )
         ForwardBatchMethods.post_forward_mlp_sync_batch(batch, output)
         self.assertEqual(output.hidden_states.shape, (current_tokens, 4))

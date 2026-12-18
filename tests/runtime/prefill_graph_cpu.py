@@ -22,7 +22,7 @@ class PrefillGraphCpuTests(unittest.TestCase):
 
     def runner(self,**kw):
         obj=object.__new__(N.PrefillCudaGraphRunner)
-        defaults=dict(_is_full_backend=False,_fa4_prefill=False,_qwen_bcg_hc_sidechannel=False,_qwen_bcg_mtp_draft=False,_captured_attn_metadata_max_bs=None,has_mha_companion_layers=False,prefill_backend_name=N.Backend.BREAKABLE,max_context_size=None,max_seq_len=None,capture_hidden_mode=N.CaptureHiddenMode.NULL,max_num_tokens=16,capture_num_tokens=[4,8,16],enable_lora=False,enable_cp_bcg_capture=False,_backend_can_run_prefill_cuda_graph=None,_backend_vote_prefill_cuda_graph=None,_capture_chunked_prefix=False)
+        defaults=dict(_is_full_backend=False,_fa4_prefill=False,_qwen_bcg_hc_sidechannel=False,_qwen_bcg_mtp_draft=False,_captured_attn_metadata_max_bs=None,has_mha_companion_layers=False,prefill_backend_name=N.Backend.BREAKABLE,max_context_size=None,max_seq_len=None,capture_hidden_mode=N.CaptureHiddenMode.NULL,max_num_tokens=16,capture_num_tokens=[4,8,16],enable_lora=False,enable_cp_bcg_capture=False,_backend_can_run_prefill_cuda_graph=None,_backend_vote_prefill_cuda_graph=None,_capture_chunked_prefix=False,_kimi_k31_rocm_bcg=False)
         defaults.update(kw)
         for k,v in defaults.items():setattr(obj,k,v)
         return obj
@@ -113,7 +113,7 @@ class PrefillGraphCpuTests(unittest.TestCase):
             mr=S(attn_backend=attn,model=S(),model_config=S(is_multimodal=False,hf_config=S(model_type='deepseek_v41')),lora_manager=None,is_generation=True,spec_algorithm=spec,is_draft_worker=False,req_to_token_pool=S(size=2,req_to_token=torch.empty(2,32)),dtype=torch.float32,attn_tp_sequence_sharded=lambda n:False,pp_group=S(is_first_rank=True),get_pp_proxy_topk_size=lambda:0,get_pp_proxy_residual_num_blocks=lambda:0,get_pp_proxy_dspark_hidden_size=lambda:0,attention_layers=[],mha_companion_layers=[],moe_layers=[],moe_fusions=[],server_args=S())
             def base_init(obj,mr):obj.model_runner=mr;obj.device='cpu';obj.device_module=S(synchronize=lambda:events.append('sync'));obj.pp_size=1;obj.return_hidden_states_mode=N.CaptureHiddenMode.NULL
             with ExitStack() as stack:
-                patches=[(N.BaseCudaGraphRunner,'__init__',base_init),(NATIVE[0],'__init__',lambda *a:(_ for _ in ()).throw(AssertionError('old constructor ran'))),(N,'get_schedule',lambda:S(enable_mixed_chunk=False)),(N,'get_exec',lambda:S(graph=S(cuda_graph_config=S(prefill=cfg)))),(N,'get_parallel',lambda:S(attn_dp_enabled=False,tp_group=S(barrier=lambda:events.append('barrier')))),(N,'is_qwen4_exp',lambda cfg:False),(N,'get_prefill_num_tokens_to_capture',lambda x:list(x)),(O.PrefillCudaGraphRunner,'_is_mamba_track_enabled',lambda self:False),(O.PrefillCudaGraphRunner,'_input_embeds_hidden_size',lambda self:4),(O.PrefillCudaGraphRunner,'_cache_loc_dtype',lambda self:torch.int64),(N.PrefillInputBuffers,'create',lambda **k:S(share_buffers=lambda:None)),(N,'build_prefill_registry',lambda **k:object()),(N,'enable_num_token_non_padded',lambda:False),(N,'require_gathered_buffer',lambda:False),(N,'require_mlp_tp_gather',lambda:False),(N,'require_attn_tp_gather',lambda:False),(N,'is_dsa_enable_prefill_cp',lambda:False),(N,'is_mla_cp_enabled',lambda:False),(N,'maybe_pre_warm_aiter_chip_info',lambda:events.append('prewarm')),(N,'resolve_prefill_backend',lambda self:events.append('backend') or object()),(O.PrefillCudaGraphRunner,'capture',lambda self:events.append('capture'))]
+                patches=[(N.BaseCudaGraphRunner,'__init__',base_init),(NATIVE[0],'__init__',lambda *a:(_ for _ in ()).throw(AssertionError('old constructor ran'))),(N,'get_schedule',lambda:S(enable_mixed_chunk=False)),(N,'get_exec',lambda:S(graph=S(cuda_graph_config=S(prefill=cfg)))),(N,'get_parallel',lambda:S(attn_dp_enabled=False,attn_dcp_size=1,tp_group=S(barrier=lambda:events.append('barrier')))),(N,'is_qwen4_exp',lambda cfg:False),(N,'get_prefill_num_tokens_to_capture',lambda x:list(x)),(O.PrefillCudaGraphRunner,'_is_mamba_track_enabled',lambda self:False),(O.PrefillCudaGraphRunner,'_input_embeds_hidden_size',lambda self:4),(O.PrefillCudaGraphRunner,'_cache_loc_dtype',lambda self:torch.int64),(N.PrefillInputBuffers,'create',lambda **k:S(share_buffers=lambda:None)),(N,'build_prefill_registry',lambda **k:object()),(N,'enable_num_token_non_padded',lambda:False),(N,'require_gathered_buffer',lambda:False),(N,'require_mlp_tp_gather',lambda:False),(N,'require_attn_tp_gather',lambda:False),(N,'is_dsa_enable_prefill_cp',lambda:False),(N,'is_mla_cp_enabled',lambda:False),(N,'maybe_pre_warm_aiter_chip_info',lambda:events.append('prewarm')),(N,'resolve_prefill_backend',lambda self:events.append('backend') or object()),(O.PrefillCudaGraphRunner,'capture',lambda self:events.append('capture'))]
                 for obj,key,value in patches:stack.enter_context(patch.object(obj,key,value))
                 obj=O.PrefillCudaGraphRunner(mr)
             self.assertEqual(events,['prewarm','backend','sync','barrier','capture'])
@@ -121,10 +121,13 @@ class PrefillGraphCpuTests(unittest.TestCase):
             self.assertTrue(obj.is_dsv41_model);self.assertIs(obj._backend_vote_prefill_cuda_graph,attn.vote_prefill_cuda_graph)
 
     def test_public_execute_waits_for_full_kv_layers_before_replay(self):
+        # SGLang v1.0.0: execute runs under model_context, load_batch also returns the replay's read ends, and the
+        # layer-load barrier of a non-full backend also waits for an external prefill body.
         for full,consumer,expected_wait in [(True,0,True),(False,0,False),(True,-1,False)]:
             events=[];counter=S(consumer_index=consumer,num_layers=5,wait_until=lambda n:events.append(('wait',n)))
-            obj=self.runner(_is_full_backend=full,raw_num_tokens=2,device_module=object(),backend=S(replay_session=lambda:nullcontext()),model_runner=S(token_to_kv_pool=S(layer_transfer_counter=counter)))
-            obj._validate_capture_hidden_mode=lambda fb:None;obj.load_batch=lambda fb,**k:S(input_ids=torch.zeros(4,dtype=torch.long));obj._shape_key=lambda *a:S(variant_label=None);obj._uses_eager_prefill_tail=lambda:False;obj._execute_tc_piecewise=lambda *a,**k:events.append('replay') or 7;obj._finalize_execute_output=lambda out:out
+            obj=self.runner(_is_full_backend=full,raw_num_tokens=2,device_module=object(),backend=S(replay_session=lambda:nullcontext()),model_runner=S(token_to_kv_pool=S(layer_transfer_counter=counter),model=S()))
+            obj._validate_capture_hidden_mode=lambda fb:None;static=S(input_ids=torch.zeros(4,dtype=torch.long));obj.load_batch=lambda fb,**k:((static,'ends') if hasattr(N,'external_prefill_body') else static);obj.model_context=lambda:nullcontext()
+            obj._shape_key=lambda *a:S(variant_label=None);obj._uses_eager_prefill_tail=lambda:False;obj._execute_tc_piecewise=lambda *a,**k:events.append('replay') or 7;obj._finalize_execute_output=lambda out:out
             with patch.object(N,'maybe_publish_prefill_shared_read_done',side_effect=lambda *a:events.append('published')):self.assertEqual(obj.execute(S()),7)
             self.assertEqual(events,['published']+([('wait',4)] if expected_wait else [])+['replay'])
 
@@ -147,14 +150,16 @@ class PrefillGraphCpuTests(unittest.TestCase):
 
     def test_load_batch_carries_real_forward_record_encoder_fold_fields(self):
         fb=N.ForwardBatch(forward_mode=N.ForwardMode.EXTEND,batch_size=1,input_ids=torch.tensor([7,8,9]),req_pool_indices=torch.tensor([0]),seq_lens=torch.tensor([3]),out_cache_loc=torch.arange(3),seq_lens_sum=3,positions=torch.arange(3),extend_num_tokens=3,extend_seq_lens_cpu=[3],extend_prefix_lens_cpu=[0],encoder_swa_replay=True,encoder_swa_row_floor=torch.tensor([0,0,1]),encoder_swa_compress_rows=torch.tensor([0,2]))
-        fb.kv_loc_plan=S(bind_replay=lambda target,reader,**kw:None)
+        fb.iteration_ids=S(bind_replay=lambda target,reader,**kw:None)
         buffers={key:torch.zeros(4,dtype=torch.long) for key in ['input_ids','positions','out_cache_loc']}
         def fill(batch,**kw):
             for key,value in buffers.items():value[:3].copy_(getattr(batch,key))
         registry=S(fill_from=fill,has_slot=lambda key:key in buffers,get_slot=lambda key:S(slice_for=lambda bs,n:buffers[key][:n]))
-        seen=[];obj=self.runner(model_runner=S(attn_tp_sequence_sharded=lambda n:False,prepare_dummy_forward_batch=lambda fb:fb,kv_index_translator=object()),backend=object(),buffer_registry=registry,_use_draft_input_embeds=False,static_draft_hidden_states=None,_prefill_static_buffers=None,capture_return_pooled_hidden_states=False)
+        # SGLang v1.0.0 pads through _pad_to_bucket and returns the replay's read ends with the static batch
+        seen=[];obj=self.runner(model_runner=S(attn_tp_sequence_sharded=lambda n:False,prepare_dummy_forward_batch=lambda fb:fb,runner_ids=object()),backend=object(),buffer_registry=registry,_use_draft_input_embeds=False,static_draft_hidden_states=None,_prefill_static_buffers=None,capture_return_pooled_hidden_states=False,capture_num_tokens=4,_pad_to_bucket=lambda num_tokens,tokens:4)
         obj._prefill_logits_buffer_rows=lambda fb:0;obj._next_token_logits_buffer=lambda n:None;obj._shape_key=lambda *a:object();obj._prepare_forward_metadata_for_replay=lambda live,static,key:seen.append(static.encoder_swa_compress_rows)
         result=obj.load_batch(fb)
+        result=result[0] if isinstance(result,tuple) else result
         self.assertTrue(result.encoder_swa_replay);self.assertIs(result.encoder_swa_row_floor,fb.encoder_swa_row_floor);self.assertIs(result.encoder_swa_compress_rows,fb.encoder_swa_compress_rows);self.assertEqual(seen,[fb.encoder_swa_compress_rows]);self.assertEqual(result.input_ids[:3].tolist(),[7,8,9])
 
     def test_body_replay_refreshes_v41_ids_and_megamoe_count_then_restores_forward(self):

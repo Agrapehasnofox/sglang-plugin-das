@@ -801,29 +801,51 @@ class Glm53RuntimeTests(unittest.TestCase):
 
         prepare, triton = Mock(), Mock()
 
-        def base(backend, runner):
-            backend._state_ids = runner.runner_ids.state_ids(
-                runner.req_to_token_pool.state_sub_pool
-            )
-            backend._fused_state_indices_ok = runner.req_to_token_pool.holds_state_slots
-            backend.device = "cuda"
+        class Base:
+            # The copy is the v1.0.0 init text and runs whole: these stand in for
+            # the host members it reads.
+            def validate_mis_support(self, server_args):
+                pass
+
+            def get_cuda_graph_seq_len_fill_value(self):
+                return 1
+
+            def _replayssm_request_ring(self):
+                return False
+
+            def _fill_replayssm_ring_indices(self, bs, req_pool_indices, num_padding=0):
+                return None
 
         init = load_function(
             path,
             "__init__",
             owner="_BaseMethods",
-            _hcu_native_state_init=base,
+            MambaAttnBackendBase=Base,
+            PAD_SLOT_ID=-1,
+            STATE_PART="state",
+            ForwardMetadata=NS,
+            get_spec=lambda: NS(speculative_eagle_topk=0),
+            get_memory=lambda: NS(enable_unified_memory=False),
+            torch=torch,
             fused_replay_state_indices=triton,
             get_bool_env_var=lambda *a, **kw: True,
             prepare_fused_replay_state_indices=prepare,
         )
+        router = NS(part_view=Mock(), part_indices=Mock())
         for holds, table in ((True, None), (True, [4, 3]), (False, None)):
             pool = NS(state_sub_pool=3, holds_state_slots=holds)
             runner = NS(
+                server_args=None,
+                device="cuda",
+                is_draft_worker=False,
                 req_to_token_pool=pool,
-                runner_ids=NS(state_ids=Mock(return_value=NS(read_v2p=table))),
+                token_to_kv_pool=NS(layer_router=router),
+                runner_ids=NS(
+                    state_ids=Mock(return_value=NS(read_v2p=table)),
+                    request_ids=Mock(),
+                ),
             )
-            backend = NS(state_layer_cache=Mock())
+            backend = Base()
             init(backend, runner)
             runner.runner_ids.state_ids.assert_called_once_with(3)
             expected = prepare.return_value if holds and table is None else triton
@@ -859,7 +881,6 @@ class Glm53RuntimeTests(unittest.TestCase):
             owner="_BaseMethods",
             torch=torch,
             ForwardMetadata=NS,
-            MD=NS(ForwardMetadata=NS),
             _refresh_handoff_rows=load_function(
                 path, "_refresh_handoff_rows", torch=torch
             ),
@@ -872,6 +893,8 @@ class Glm53RuntimeTests(unittest.TestCase):
             req_to_token_pool=NS(get_mamba_indices=lambda rows: rows + 10),
             _translate_mamba_indices=lambda rows: rows,
             _has_cpu_prefill_track_metadata=lambda batch: False,
+            _replayssm_request_ring=lambda: False,
+            _fill_replayssm_ring_indices=lambda bs, req_pool_indices, num_padding=0: None,
         )
         mode = NS(
             is_decode_or_idle=lambda: False,
@@ -987,12 +1010,16 @@ class Glm53RuntimeTests(unittest.TestCase):
             replayssm_is_kda=True,
             use_hcu_kda=True,
             replayssm_request_ring=True,
+            replayssm_cache_base=None,
             get_speculative_mamba2_params_all_layers=Mock(),
         )
+        # The copy is the v1.0.0 text: it reads the pool through the layer router,
+        # asks the built megakernel first and commits the PLE state after the fold.
         worker = NS(
             model_runner=NS(
                 model_config=None,
-                req_to_token_pool=NS(mamba_pool=pool),
+                model=None,
+                token_to_kv_pool=NS(layer_router=NS(part_view=lambda part: pool)),
                 attn_backend=NS(forward_state_slots=resolve),
             )
         )
@@ -1002,11 +1029,17 @@ class Glm53RuntimeTests(unittest.TestCase):
             "commit_mamba_states_after_verify",
             mambaish_config=Mock(),
             pp_spec_stable_rows_enabled=lambda: False,
+            STATE_PART="state",
+            built_megakernel=lambda model: None,
+            SupportsRecurrentCommit=type("Built", (), {}),
         )
         modules = {
             "sglang.srt.speculative.spec_utils": NS(
                 _verify_commit_step_indices=Mock(),
                 relayed_commit_state_slots=relay,
+            ),
+            "sglang.srt.layers.attention.hybrid_linear_attn_backend": NS(
+                commit_ple_states_after_verify=Mock()
             ),
             "hcu_sglang.layers.attention.linear.kda_replayssm": NS(
                 commit_kda_replayssm_after_verify=fold
@@ -1049,12 +1082,13 @@ class Glm53RuntimeTests(unittest.TestCase):
         verify = load_function(
             path + "kda_backend.py",
             "_hcu_forward_extend",
-            _kda_layer_cache=lambda *args: state,
             causal_conv1d_update=lambda x, *a, **kw: x,
         )
         pool = NS(use_hcu_kda_replayssm=True, replayssm_request_ring=True)
         backend = NS(
             req_to_token_pool=NS(mamba_pool=pool),
+            # the copy is the v1.0.0 text: the layer cache is the host's own read
+            state_layer_cache=lambda layer_id: state,
             verify_intermediate_state_indices=torch.tensor([0]),
             forward_metadata=NS(
                 query_start_loc=torch.tensor([0, 2]),

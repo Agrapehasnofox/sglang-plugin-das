@@ -17,6 +17,10 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer, PoolHit
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.plugins.hook_registry import HookRegistry
 
+# SGLang v1.0.0 names window slots dynamically and has no fixed ComponentType.AUXILIARY_SWA: `of` registers a slot's
+# name. v0.5.22 has the fixed member.
+AUXILIARY_SWA = getattr(ComponentType, "AUXILIARY_SWA", None) or ComponentType.of("AUXILIARY_SWA")
+
 
 class LinkerPhase(str, Enum):
     OFFLOAD = "offload"
@@ -71,7 +75,10 @@ class CpuCacheTests(unittest.TestCase):
             cache = self.cache_alias(8)
             cache.set(1, C.EmbeddingResult(embedding=torch.ones(2)))
             self.assertFalse(cache.set(2, C.EmbeddingResult(embedding=torch.ones(3))))
-            self.assertEqual(list(cache.mm_cache), [])
+            # v1.0.0's host refuses an item that cannot fit before it evicts anything (v0.5.22 let it evict the
+            # entry in front of it), so the entry admitted first stays
+            self.assertEqual(list(cache.mm_cache), [1])
+            self.assertEqual(cache.current_size, 8)
         with patch.object(H, "is_hcu", return_value=True):
             cache = self.cache_alias(8)
             raw = torch.arange(32, dtype=torch.float32)
@@ -103,9 +110,10 @@ class CpuCacheTests(unittest.TestCase):
         self.assertEqual(actual[1].stride(), native[1].stride())
 
     def method(self, donor, name, **namespace):
-        return H._bind(vars(donor)[name], dict(torch=torch, replace=replace,
-            PoolName=PoolName, PoolTransfer=PoolTransfer, PoolHitPolicy=PoolHitPolicy,
-            ComponentType=ComponentType, **namespace))
+        bound = dict(torch=torch, replace=replace, PoolName=PoolName, PoolTransfer=PoolTransfer,
+            PoolHitPolicy=PoolHitPolicy, ComponentType=ComponentType)
+        bound.update(namespace)
+        return H._bind(vars(donor)[name], bound)
 
     def test_storage_keys_separate_mamba_tp_but_share_mla_kv(self):
         hf = self.method(M.HiCacheHF3FS, "_pool_component_key")
@@ -131,8 +139,11 @@ class CpuCacheTests(unittest.TestCase):
             validate(pool, family=family.MLA, storage_config=config)
 
     def test_both_window_minima_and_pending_wait_cleanup(self):
-        threshold = self.method(M.StorageAttachment, "resolve_prefetch_threshold")
-        cache = S(host_memory_mode="buffer_only", page_size=8, components={ComponentType.SWA:S(full_window_pages=3), ComponentType.AUXILIARY_SWA:S(full_window_pages=5)})
+        # the copy reads the fixed v0.5.22 name; the namespace it is bound in for the test names both windows on
+        # either host (v1.0.0 has no ComponentType.AUXILIARY_SWA and does not install this copy)
+        windows = S(SWA=ComponentType.SWA, AUXILIARY_SWA=AUXILIARY_SWA)
+        threshold = self.method(M.StorageAttachment, "resolve_prefetch_threshold", ComponentType=windows)
+        cache = S(host_memory_mode="buffer_only", page_size=8, components={ComponentType.SWA:S(full_window_pages=3), AUXILIARY_SWA:S(full_window_pages=5)})
         self.assertEqual(threshold(S(_cache=cache), 16), 40)
         cache.host_memory_mode = "cache"
         self.assertEqual(threshold(S(_cache=cache), 16), 16)
@@ -191,7 +202,7 @@ class CpuCacheTests(unittest.TestCase):
             self.assertEqual(wrapper.pending_host_prefetch_submissions, {})
             self.assertTrue(cache.tree_core.enable_external_cache_linker)
             self.assertEqual(cache.write_through_threshold, 1)
-            cache.tree_components = (ComponentType.AUXILIARY_SWA,)
+            cache.tree_components = (AUXILIARY_SWA,)
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 hook(original, S(), cache, linker)
         self.assertIs(native._EXTERNAL_LINKER_SUPPORTED_COMPONENTS, supported)

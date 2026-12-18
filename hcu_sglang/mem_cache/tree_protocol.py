@@ -14,36 +14,13 @@ class _TreeMethods:
         if len(key) == 0:
             return self._empty_match_result
 
-        (
-            value,
-            best_match_node,
-            best_match_device_node,
-            best_match_device_value_len,
-            full_kv_hit_length,
-            action,
-        ) = self._match_prefix_helper(
-            key, return_full_match=params.return_full_match
-        )
-        return self._match_post_processor(
-            params,
-            value,
-            best_match_node,
-            best_match_device_node,
-            best_match_device_value_len,
-            full_kv_hit_length,
-            action,
+        return self._match_prefix_helper(
+            key, params, return_full_match=params.return_full_match
         )
 
     def _match_prefix_helper(
-        self, key: RadixKey, *, return_full_match: bool = False
-    ) -> tuple[
-        list[torch.Tensor],
-        UnifiedTreeNode,
-        UnifiedTreeNode,
-        int,
-        int,
-        Optional[CacheAction | ComponentAction],
-    ]:
+        self, key: RadixKey, params: MatchPrefixParams, *, return_full_match: bool = False
+    ) -> MatchResult:
         # Non-HiCache mode has only device-resident matches, so the scheduler
         # device anchor follows the best match. In HiCache mode, host-backed
         # nodes can also match, so we separately track the best device-resident
@@ -58,6 +35,8 @@ class _TreeMethods:
         full_kv_hit_length = 0
         action: Optional[CacheAction | ComponentAction] = None
         separate_device_match = self.enable_hicache
+        # A full-only match validates the FULL component alone; the host's _create_match_validators
+        # walks every component, so the validators are built here over the components that count.
         match_components = (
             tuple(
                 component
@@ -67,22 +46,21 @@ class _TreeMethods:
             if return_full_match
             else self.components
         )
-        if separate_device_match:
-            validators = tuple(
-                comp.create_match_validator() for comp in match_components
-            )
-            device_validators = tuple(
+        validators = tuple(
+            comp.create_match_validator(match_device_only=not separate_device_match)
+            for comp in match_components
+        )
+        device_validators = (
+            tuple(
                 comp.create_match_validator(match_device_only=True)
                 for comp in match_components
             )
-        else:
-            validators = tuple(
-                comp.create_match_validator(match_device_only=True)
-                for comp in match_components
-            )
+            if separate_device_match
+            else validators
+        )
 
         def _all_valid(validators, node):
-            return all([v(node) for v in validators])
+            return all([validator(node) for validator in validators])
 
         def _update_best_if_valid(node):
             nonlocal best_match_node
@@ -124,13 +102,16 @@ class _TreeMethods:
             if key_offset < len(key):
                 child_key = key.child_key_at(key_offset, self.page_size)
 
-        return (
+        return self._match_post_processor(
+            params,
             value,
             best_match_node,
             best_match_device_node,
             best_match_device_value_len,
             full_kv_hit_length,
             action,
+            last_visited_node_id=node.id if node is not self.root_node else None,
+            device_validators=device_validators,
         )
 
 _REGISTERED = False
@@ -140,6 +121,8 @@ def register_hooks():
     global _REGISTERED
     if _REGISTERED or not is_hcu():
         return
+    # The rebuilt _match_prefix_helper below builds its validators itself; this wrapper
+    # only serves callers of the host's entry.
     if hasattr(N.UnifiedTreeCore, "_create_match_validators"):
         native = N.UnifiedTreeCore._create_match_validators
 
@@ -150,8 +133,6 @@ def register_hooks():
             return (full.create_match_validator(match_device_only=match_device_only),)
 
         N.UnifiedTreeCore._create_match_validators = create_match_validators
-        _REGISTERED = True
-        return
     for name, raw in vars(_TreeMethods).items():
         if not isinstance(raw, types.FunctionType):
             continue

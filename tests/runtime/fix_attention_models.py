@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
+import inspect
 import sys
 import unittest
 import torch
@@ -183,37 +184,67 @@ class AttentionModelParityTests(unittest.TestCase):
         self.assertFalse(hasattr(batch,'_hcu_fused_rms_rotary_kv_layers'))
 
     def test_qwen3_constructor_installs_1d_path_and_keeps_cpu_scales(self):
-        def linear(*args,**kwargs):return NS()
+        def linear(*args,**kwargs):return NS(k_scale=None,v_scale=None,k_scale_float=None,v_scale_float=None)
         class Norm:
             def __init__(self,size,eps,**kw):self.weight=torch.ones(size);self.variance_epsilon=eps
         class Rotary:
             def __init__(self):self.rotary_dim=64
-        attn=torch.nn.Module()
+        # the hook constructs on the host's class: SGLang v1.0.0 serves the lazy KV scales from there
+        from sglang.srt.models import qwen3 as HQ
+        attn=object.__new__(HQ.Qwen3Attention)
         with patch('hcu_sglang.utils.detection.is_hcu',return_value=True):
-            with patch.object(S3,'get_parallel',return_value=NS(attn_tp_size=2)),patch.object(S3,'get_exec',return_value=NS(deterministic=NS(rl_on_policy_target=None))),patch.object(S3,'get_server_args',return_value=NS(kv_cache_dtype='bf16')),patch.object(S3,'RMSNorm',Norm),patch.object(S3,'QKVParallelLinear',linear),patch.object(S3,'RowParallelLinear',linear),patch.object(S3,'RadixAttention',linear),patch.object(S3,'RotaryEmbedding',Rotary),patch.object(S3,'get_rope',return_value=Rotary()),patch.object(S3,'_has_fused_qk_norm_rope',True):
+            with patch.object(S3,'get_parallel',return_value=NS(attn_tp_size=2)),patch.object(S3,'get_exec',return_value=NS(deterministic=NS(rl_on_policy_target=None))),patch.object(S3,'get_server_args',return_value=NS(kv_cache_dtype='bf16')),patch.object(S3,'RMSNorm',Norm),patch.object(S3,'QKVParallelLinear',linear),patch.object(S3,'RowParallelLinear',linear),patch.object(S3,'RadixAttention',linear),patch.object(S3,'RotaryEmbedding',Rotary),patch.object(S3,'get_rope',return_value=Rotary()),patch.object(S3,'can_use_jit_qk_norm_rope',return_value=False),patch.object(S3,'_has_fused_qk_norm_rope',True):
                 Q3.around_init(lambda *a: self.fail('HCU constructor delegated'),attn,256,4,2,rms_norm_eps=1e-5)
         self.assertTrue(attn.use_fused_qk_norm_rope)
         self.assertEqual(attn.num_heads,2);self.assertEqual(attn.num_kv_heads,1)
-        self.assertEqual(attn._fused_k_scale.device.type,'cpu')
-        self.assertIsNot(attn._fused_k_scale,attn._fused_v_scale)
+        # SGLang v1.0.0 builds the fused KV scales on first use, as CPU float32 tensors, from the attention's own scales
+        self.assertIsNone(attn._fused_kv_scales)
+        k_scale,v_scale=attn._aiter_fused_kv_scales()
+        self.assertEqual((k_scale.device.type,v_scale.device.type),('cpu','cpu'));self.assertEqual(k_scale.dtype,torch.float32)
+        self.assertIsNot(k_scale,v_scale);self.assertEqual((k_scale.item(),v_scale.item()),(1.0,1.0));self.assertIs(attn._aiter_fused_kv_scales()[0],k_scale)
+        # the constructor is the only other copy: the host's forward and its fused / NPU prepare methods serve
+        self.assertEqual(Q3._PREPARES,('forward_prepare_native',))
+        names=('forward','forward_prepare_native','forward_prepare_npu','forward_prepare_aiter_fused')
+        # the copy class carries exactly the one method of that set (nn.Module itself answers to "forward")
+        self.assertEqual([n for n in names if n in vars(S3.Qwen3Attention)],['forward_prepare_native'])
+        # the instance gets exactly the one copy; the dispatch and the other prepares stay the host class's
+        self.assertEqual([n for n in names if n in vars(attn)],['forward_prepare_native'])
         self.assertIs(attn.forward_prepare_native.__func__,S3.Qwen3Attention.forward_prepare_native)
+        for name in ('forward','forward_prepare_npu','forward_prepare_aiter_fused'):
+            self.assertIs(getattr(attn,name).__func__,getattr(HQ.Qwen3Attention,name))
 
-    def test_qwen3_forward_selects_1d_decode_only_for_nhd_matching_dtype(self):
-        calls=[]
-        x=torch.zeros(2,128)
-        pool=NS(get_kv_buffer=lambda layer:(torch.empty(4,1,64),torch.empty(4,1,64)))
-        model=NS(use_fused_qk_norm_mrope=False,use_fused_qk_norm_rope=True,attn=lambda *a,**kw:(calls.append(kw) or x),o_proj=lambda y:(y,None))
-        model.attn=type('Attention',(),{'layer_id':1,'__call__':lambda self,*a,**kw:(calls.append(kw) or x)})()
-        model.forward_prepare_aiter_fused=lambda *a:(calls.append('aiter') or (x,None,None))
-        model.forward_prepare_native=lambda **kw:(calls.append('native') or (x,x,x))
-        batch=NS(forward_mode=NS(is_decode=lambda:True))
-        with patch.object(S3,'get_exec',return_value=NS(deterministic=NS(rl_on_policy_target=None))),patch.object(S3,'get_token_to_kv_pool',return_value=pool):
-            S3.Qwen3Attention.forward(model,None,x,batch)
-        self.assertEqual(calls,['aiter',{'save_kv_cache':False}])
-        calls.clear();pool.get_kv_buffer=lambda layer:(torch.empty(4,1,64,dtype=torch.bfloat16),None)
-        with patch.object(S3,'get_exec',return_value=NS(deterministic=NS(rl_on_policy_target=None))),patch.object(S3,'get_token_to_kv_pool',return_value=pool),patch.object(S3,'_is_npu',False):
-            S3.Qwen3Attention.forward(model,None,x,batch)
-        self.assertEqual(calls,['native',{'save_kv_cache':True}])
+    def test_qwen3_copies_take_every_parameter_the_host_declares(self):
+        # the host's callers name the parameters of the host's declaration: its v1.0.0 decoder layer passes
+        # enable_prefill_qk_norm_rope, which the v0.5.22-era copy constructor did not take
+        from sglang.srt.models import qwen3 as HQ
+        shape=lambda f:[(p.name,p.kind) for p in inspect.signature(f).parameters.values()]
+        for name in ('__init__','forward_prepare_native'):
+            self.assertEqual(shape(getattr(S3.Qwen3Attention,name)),shape(getattr(HQ.Qwen3Attention,name)),name)
+
+    def test_qwen3_native_prepare_takes_the_hcu_fused_branch_only_when_enabled(self):
+        calls=[];reads=[];x=torch.zeros(2,128)
+        kv=(torch.empty(4,1,64),torch.empty(4,1,64));router=NS(read=lambda layer:(reads.append(layer) or NS(kv=lambda:kv)))
+        model=NS(qkv_proj=lambda x:(x,None),q_size=128,kv_size=0,head_dim=128,page_size=64,attn=NS(layer_id=3),
+            q_norm=NS(weight=torch.ones(128),variance_epsilon=1e-5),k_norm=NS(weight=torch.ones(128)),
+            rotary_emb=NS(cos_sin_cache=torch.zeros(8,128)),kv_cache_dtype=torch.bfloat16,
+            use_table_qk_norm_rope=False,use_prefill_qk_norm_rope=False,use_jit_qk_norm_rope=False,alt_stream=None)
+        batch=NS(out_cache_loc=torch.tensor([1,2]),forward_mode=NS(is_decode=lambda:True))
+        def fused(*args,**kwargs):calls.append(('fused',args[4:8],args[8],args[9],kwargs['weight_q'] is model.q_norm.weight));return x,x,x
+        # the parameter list of the host's apply_qk_norm_rope (sglang.srt.models.utils): a call with fewer arguments raises
+        def host_apply(q,k,q_norm,k_norm,rotary_emb,positions,head_dim,alt_stream=None,use_jit=False):
+            calls.append(('host',torch.equal(q,x),k.shape,q_norm,k_norm,rotary_emb,head_dim,use_jit));return x,x
+        with patch.object(S3,'_is_hcu',True),patch.object(S3,'_use_fused_qwen_bailing_rotary',True),patch.object(S3,'get_kv_layers',return_value=router),patch.object(S3,'rms_rotary_embedding_fuse_with_kv_store',fused,create=True):
+            q,k,v=S3.Qwen3Attention.forward_prepare_native(model,None,x,batch)
+        # the KV buffers come through the host's layer router, at the attention's layer, the way the v1.0.0 host reads them
+        self.assertEqual(calls,[('fused',(model.rotary_emb.cos_sin_cache,128,64,kv[0]),kv[1],batch.out_cache_loc,True)]);self.assertEqual(reads,[3])
+        calls.clear()
+        with patch.object(S3,'_is_hcu',True),patch.object(S3,'_use_fused_qwen_bailing_rotary',False),patch.object(S3,'apply_qk_norm_rope',host_apply):
+            S3.Qwen3Attention.forward_prepare_native(model,None,x,batch)
+        # q, k, both norms, the rotary embedding, the head size and the jit switch all reach the host's helper
+        self.assertEqual(calls,[('host',True,torch.Size([2,0]),model.q_norm,model.k_norm,model.rotary_emb,128,False)])
+        from sglang.srt.models import utils as host_utils
+        shape=lambda f:[(p.name,p.kind==p.KEYWORD_ONLY,p.default is not p.empty) for p in inspect.signature(f).parameters.values()]
+        self.assertEqual(shape(host_apply),shape(host_utils.apply_qk_norm_rope))
 
     def test_mla_fp8_padding_and_dense_scheduler_object(self):
         with patch.object(MU,'is_hcu',return_value=True):
