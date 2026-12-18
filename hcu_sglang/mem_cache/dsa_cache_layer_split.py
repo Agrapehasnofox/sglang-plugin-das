@@ -40,7 +40,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from hcu_sglang.mem_cache.dsa_index_cache_mode import (
     IndexKCacheMode,
     quantize_and_store_index_k_int8,
@@ -345,7 +344,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ):
         buf = self.get_buffer(layer_id)
         self.pool.prefetch_kv_buffer(layer_id)
-        return dsa_index_k_cache.GetKAndS.execute(
+        return self._k_and_scale_reader()(
             self.pool,
             buf,
             page_indices=page_indices,
@@ -366,8 +365,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         if not (
             self.pool._compact_index_k_enabled and self.pool._is_layer_owned(layer_id)
         ):
-            dsa_index_k_cache.SetKAndS.execute(
-                pool=self.pool,
+            self._store_quantized_buffer(
                 buf=self.remote_buffer,
                 loc=self.pool.translate_index_k_write_loc(layer_id, loc),
                 index_k=index_k,
@@ -421,7 +419,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 index_k,
                 self.remote_buffer,
                 self.pool.translate_index_k_write_loc(layer_id, loc),
-                page_size=self.pool.page_size,
+                page_size=self.pool.index_page_size,
                 int8_k=remote_int8_k,
                 fp32_scales=remote_fp32_scales,
             )
@@ -434,7 +432,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             index_k,
             self.buffer[cache_idx],
             loc,
-            page_size=self.pool.page_size,
+            page_size=self.pool.index_page_size,
             int8_k=local_int8_k,
             fp32_scales=local_fp32_scales,
         )

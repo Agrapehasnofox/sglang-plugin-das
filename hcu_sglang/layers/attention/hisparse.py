@@ -172,6 +172,8 @@ def around_sparse_module(
     top_k_is_blocks=False,
     record_miss_plan=False,
     skip_io=False,
+    pass_through_device_locs=False,
+    late_bound_host_base=False,
 ):
     values = (
         item_size_bytes,
@@ -184,6 +186,8 @@ def around_sparse_module(
         top_k_is_blocks,
         record_miss_plan,
         skip_io,
+        pass_through_device_locs,
+        late_bound_host_base,
     )
     if not enabled():
         return original(*values)

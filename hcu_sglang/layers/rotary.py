@@ -215,25 +215,36 @@ class HcuRotaryFallback:
             self.original(positions, query, key, head_size, cache, is_neox)
 
 
+def _configure_lightop_rope(layer):
+    if layer.dtype != torch.bfloat16 or getattr(layer, "_hcu_lightop_rope", None) is not None:
+        return
+    try:
+        import lightop
+    except ModuleNotFoundError as exc:
+        if exc.name != "lightop":
+            raise
+        return
+    kernel = getattr(lightop, "rotary_embedding_fuse", None)
+    if callable(kernel):
+        layer._hcu_lightop_rope = HcuRotaryFallback(kernel, split_heads=False)
+
+
 def configure_glm_rope_cache(layer, config):
-    layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
-    if (
-        _glm53_fp8_model(config)
-        and layer.dtype == torch.bfloat16
-        and getattr(layer, "_hcu_lightop_rope", None) is None
-    ):
+    flag = envs.SGLANG_HCU_USE_LIGHTOP_ROPE
+    if is_hcu() and (not flag.is_set() or flag.get()):
+        _configure_lightop_rope(layer)
+    if getattr(layer, "_hcu_lightop_rope", None) is not None:
+        layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
+    elif _glm53_fp8_model(config) and layer.dtype == torch.bfloat16:
+        layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
         layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(_glm53_aot_rotary())
 
 
 def after_rotary_init(result, layer, *args, **kwargs):
     if not is_hcu():
         return result
-    if envs.SGLANG_HCU_USE_LIGHTOP_ROPE.get() and layer.dtype == torch.bfloat16:
-        from lightop import rotary_embedding_fuse
-
-        layer._hcu_lightop_rope = HcuRotaryFallback(
-            rotary_embedding_fuse, split_heads=False
-        )
+    if envs.SGLANG_HCU_USE_LIGHTOP_ROPE.get():
+        _configure_lightop_rope(layer)
     if getattr(layer, 'use_fallback_kernel', False):
         current = layer.fallback_rotary_embedding
         if not isinstance(current, HcuRotaryFallback):
@@ -244,6 +255,10 @@ def after_rotary_init(result, layer, *args, **kwargs):
 def forward_cuda(original_fn, layer, positions, query, key, offsets=None,
                  fused_set_kv_buffer_arg=None):
     native = getattr(layer, '_hcu_lightop_rope', None)
+    if native is not None and (
+        key is None or query.dtype != torch.bfloat16 or key.dtype != query.dtype
+    ):
+        native = None
     if native is None and _use_glm53_fp8_aot_rope(
         layer, positions, query, key, offsets, fused_set_kv_buffer_arg
     ):

@@ -188,12 +188,12 @@
       "source": "python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py",
       "owned": "hcu_sglang/layers/attention/current_dsa/dsa_topk_backend.py",
       "source_ast_sha256": "18e4a8e09632f4bddf3dac76df5d084351f0c9b1cbe58aa62bdc4250c6badb8f",
-      "owned_ast_sha256": "7db7b9c8d413025d5b56ffc2ff68557e14ebaa526e31bfc0b82bf1c3ec226214",
+      "owned_ast_sha256": "9bc91b450c878f3f0727e31e9076e1cd3c95231fe9d28cf4884438cfbd9e39f1",
       "callers": [
         "hcu_sglang/layers/attention/current_dsa/dsa_indexer_metadata.py",
         "hcu_sglang/layers/attention/current_dsa/backend.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). GLM-5.3 ragged top-k checks the available LightOp entry before dispatch."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsa/paged_mqa_logits_backend.py",
@@ -292,21 +292,22 @@
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",
       "owned": "hcu_sglang/layers/attention/linear/kda_hcu.py",
       "source_ast_sha256": "a757b03f7623c6c4449073ca597ec85441870ee56cf123325300826e2bd89f1f",
-      "owned_ast_sha256": "a757b03f7623c6c4449073ca597ec85441870ee56cf123325300826e2bd89f1f",
+      "owned_ast_sha256": "361d0341cca3ba151c584367ebd9098772e5c17a83f45756982347a73cc9db61",
       "callers": [
         "hcu_sglang/layers/attention/linear/kda_backend.py"
-      ]
+      ],
+      "adaptation": "GLM-5.3 KDA TileLang verify consumes replay rings and pending accepted lengths."
     },
     {
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",
       "owned": "hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py",
       "source_ast_sha256": "701c5f07613aa0a64030b73ea40e45b092aec8ad9ab8ce2d7465e957e6c892ce",
-      "owned_ast_sha256": "191fd1127398c8c4ee04f7a6ca1bd0f5558d51d05d9fc4a3b3f29c515e928f20",
+      "owned_ast_sha256": "6e130aff66205c793afbae6e7dbfbd13f5755d8f7950ad5b0123e84c150417f3",
       "callers": [
         "hcu_sglang/layers/quantization/slimquant_w4a8.py",
         "hcu_sglang/layers/quantization/registry.py"
       ],
-      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+      "adaptation": "Owned AST moved on from source_head through GLM-5.3 CT W4A8 integration (PR #23, 82b8609); Kimi W4A8 triton MoE SituGLU (ba71325); HY4 compressed-tensors W4A8 checkpoints (PR #39, 9543829); Qwen3.8-Flash-Next W4A8 and INT8 PLE (PR #14, d78af8c); SlimQuant DeepEP HIPC and DSpark runtime paths (PR #44, 6769d89); release-to-main picks #68/#37/#69/#65 (PR #79, 1857497); HYV4 packed W4A8 experts through HCU DeepEP (f821d11); MiniMax-M3.1 wiring (346ea3e); W4A8 prefill activation fusion (8384ef7); us-sync #121 then brought the release-line #112 version of the owned file, row re-pinned at the #125 merge follow-up.; Port #113: extract shared apply_w4a8_marlin_lightop() helper for GLM CT W4A8 TP8 LightOp MoE; Integrated proj/deepseek4.1 #153 HiSparse DSPARK / W4A8 updates while preserving main situ/TP helpers. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Kimi #307 adds mixed QKV and BF16 gate loading for fused_qkvg_proj."
     }
   ]
 }

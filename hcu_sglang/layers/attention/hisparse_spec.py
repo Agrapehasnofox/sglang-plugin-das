@@ -18,13 +18,13 @@ from .hisparse import _source, enabled
 
 
 def around_spec_init(original, self, coordinator, *, num_draft_tokens):
-    if num_draft_tokens <= 4 or not enabled():
+    if num_draft_tokens not in (5, 6) or not enabled():
         return original(self, coordinator, num_draft_tokens=num_draft_tokens)
 
     import torch
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
 
-    if coordinator.is_dsv4_hisparse or not 5 <= num_draft_tokens <= 6 or coordinator.top_k < 1024:
+    if coordinator.is_dsv4_hisparse or coordinator.top_k < 1024:
         raise ValueError("Expected GLM DSA HiSparse with 5-6 draft tokens and top_k >= 1024.")
     workspace_capacity = num_draft_tokens * coordinator.top_k
     if workspace_capacity > 16384:
@@ -138,8 +138,14 @@ def _jit_spec_module(
 
 def around_spec_load(original, **values):
     steps = values["top_k_tokens"].size(1)
-    if steps in (2, 3, 4) or not enabled():
+    if (
+        steps not in (5, 6) or not enabled()
+        or values.get("device_locs") is not None
+        or values.get("host_binding") is not None
+    ):
         return original(**values)
+    values.pop("device_locs", None)
+    values.pop("host_binding", None)
     return _load_spec(**values)
 
 

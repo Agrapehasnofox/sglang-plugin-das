@@ -255,8 +255,6 @@ _is_hcu = is_hcu()
 _use_aiter_tilelang_mhc = get_bool_env_var("SGLANG_ROCM_USE_AITER_TILELANG_MHC")
 if _is_hcu and _use_aiter_tilelang_mhc:
     from aiter.ops.tilelang import (
-        mhc_post_fwd,
-        mhc_pre_big_fuse,
         pre_big_fuse_tilelang,
     )
 
@@ -2146,6 +2144,7 @@ def _mhc_pre_dispatch(
     sinkhorn_repeat: int,
     norm_weight: torch.Tensor | None = None,
     norm_eps: float | None = None,
+    n_splits_pre: int = 32,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     assert residual.dim() == 3, f"residual must be (s, n, h); got {residual.shape}"
     if _use_aiter_mhc():
@@ -2183,6 +2182,9 @@ def _mhc_pre_dispatch(
     if _is_hcu and _use_aiter_tilelang_mhc:
         # The HCU implementation includes prenorm GEMM and leaves the model's
         # output RMSNorm to the caller, as in the original GLM-Next path.
+        from hcu_sglang.kernel_compat import _native_mhc_functions
+
+        mhc_pre_big_fuse, _ = _native_mhc_functions(residual.device)
         post_mix, comb_mix, layer_input = mhc_pre_big_fuse(
             residual=residual,
             fn=fn,
@@ -2209,6 +2211,7 @@ def _mhc_pre_dispatch(
         sinkhorn_repeat=sinkhorn_repeat,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
+        n_splits_pre=n_splits_pre,
     )
     return post_mix, comb_mix, layer_input, norm_weight is not None
 
@@ -2235,6 +2238,9 @@ def _mhc_post_dispatch(
     if not _use_tilelang_mhc_post():
         return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     if _is_hcu and _use_aiter_tilelang_mhc:
+        from hcu_sglang.kernel_compat import _native_mhc_functions
+
+        _, mhc_post_fwd = _native_mhc_functions(residual.device)
         return mhc_post_fwd(x, residual, post_layer_mix.squeeze(-1), comb_res_mix)
     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
 

@@ -450,7 +450,11 @@ class NativeSparseAttnBackend(
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
-        self.real_page_size = model_runner.page_size
+        from hcu_sglang.layers.attention.dsa_page import physical_page_size
+
+        config = model_runner.model_config.hf_config
+        self.dsa_index_kpool = get_dsa_index_kpool(getattr(config, "text_config", None) or config)
+        self.real_page_size = physical_page_size(model_runner.page_size, self.dsa_index_kpool)
         self.num_splits = (
             1 if get_global_server_args().enable_deterministic_inference else 0
         )
@@ -460,7 +464,6 @@ class NativeSparseAttnBackend(
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
         )
         self.dsa_index_topk = get_dsa_index_topk(model_runner.model_config.hf_config)
-        self.dsa_index_kpool = get_dsa_index_kpool(model_runner.model_config.hf_config)
         self.max_context_len = model_runner.model_config.context_len
         self.num_q_heads = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size

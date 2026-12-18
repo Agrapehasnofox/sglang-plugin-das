@@ -55,6 +55,9 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_KDA_USE_TILELANG_VERIFY": (EnvBool, False),
+    "SGLANG_KDA_REPLAYSSM_DEFER_COMMIT": (EnvBool, False),
+    "SGLANG_HCU_KPOOL_EAGER_HEAD_GATE": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_LINEAR_GATE_CP_SHARD": (EnvBool, False),
     "SGLANG_ENABLE_HCU_CONCAT_MLA_ABSORB_Q": (EnvBool, False),

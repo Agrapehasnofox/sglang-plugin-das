@@ -48,15 +48,15 @@
           "source": "_hcu_mqa_logits",
           "owned": "_hcu_mqa_logits",
           "ast_sha256": "9a7ea82db4cfebc04859374a247d3c2ce59dc1211df2eff342cf8e8c1f366dec",
-          "owned_ast_sha256": "38fe3c762e38721ab5e4a18bd11fc175406008b37832aa1bc53c7516217f95c8",
-          "adaptation": "Owned definition moved on from source_head through GLM MQA prefill request grouping (PR #41, 610d9f4)."
+          "owned_ast_sha256": "373021b6a629dcfa7470447124a8c8f8a055a577a3952170d02652a1c881238b",
+          "adaptation": "Owned definition moved on from source_head through GLM MQA prefill request grouping (PR #41, 610d9f4). GLM-5.3 ragged LightOp MQA uses a two-dimensional key for the beta ABI."
         },
         {
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "197ec5b8f07b449ae871dbf3eca5cf31f979faccf7287b9d1b82ecf2fe7bd3ca",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+          "owned_ast_sha256": "d0fbd178b1ffe3f30afe913af7238f4217907391bee1ea88e313fae83136773a",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Kimi #307 retains independent projections via prepare_merged_k_gate."
         },
         {
           "source": "Indexer.__init__",

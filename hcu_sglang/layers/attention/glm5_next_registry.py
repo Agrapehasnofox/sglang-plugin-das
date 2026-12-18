@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import time
 
-from hcu_sglang.glm5_next_policy import is_glm5_next_hcu
+from hcu_sglang.glm5_next_policy import use_glm5_native_dsa
 from hcu_sglang.utils.detection import is_hcu
 
 
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 def around_create_dsa_backend(original, runner):
-    if is_glm5_next_hcu(runner.model_config.hf_config):
+    if use_glm5_native_dsa(runner.model_config.hf_config):
         from hcu_sglang.layers.attention.glm5_next.dsa_backend import (
             NativeSparseAttnBackend,
         )
@@ -31,7 +31,7 @@ def create_hcu_glm5_backend(runner):
 
 def around_create_dsa_decode_backend(original, factory):
     runner = factory.draft_model_runner
-    if not is_glm5_next_hcu(runner.model_config.hf_config):
+    if not use_glm5_native_dsa(runner.model_config.hf_config):
         return original(factory)
 
     from hcu_sglang.layers.attention.glm5_next.dsa_backend import (
@@ -48,7 +48,7 @@ def around_create_dsa_decode_backend(original, factory):
 
 def around_create_dsa_prefill_backend(original, factory):
     runner = factory.draft_model_runner
-    if not is_glm5_next_hcu(runner.model_config.hf_config):
+    if not use_glm5_native_dsa(runner.model_config.hf_config):
         return original(factory)
 
     from hcu_sglang.layers.attention.glm5_next.dsa_backend import NativeSparseAttnBackend
@@ -63,7 +63,7 @@ def around_create_dsa_prefill_backend(original, factory):
 def after_capture_draft_graphs(_result, worker):
     if (
         worker.cuda_graph_runner_for_draft_extend is not None
-        or not is_glm5_next_hcu(worker.draft_runner.model_config.hf_config)
+        or not use_glm5_native_dsa(worker.draft_runner.model_config.hf_config)
     ):
         return
 

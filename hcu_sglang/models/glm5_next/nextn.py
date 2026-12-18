@@ -75,11 +75,14 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         layer_prefixes = (
             f"model.layers.{layer_id}.",
             f"model.language_model.layers.{layer_id}.",
+            f"language_model.model.layers.{layer_id}.",
+            f"language_model.layers.{layer_id}.",
         )
         nextn_weights = (
-            (name.replace("language_model.", ""), weight)
+            (layer_prefixes[0] + name[len(prefix):], weight)
             for name, weight in weights
-            if name.startswith(layer_prefixes)
+            for prefix in layer_prefixes
+            if name.startswith(prefix)
         )
         return Glm5NextForCausalLM.load_weights(self, nextn_weights, is_nextn=True)
 

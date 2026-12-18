@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import sglang.srt.layers.attention.dsa.dsa_indexer as native
 from typing import List
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
@@ -129,6 +131,16 @@ def _hcu_paged_mqa_logits(
         clean_logits=True,
     )
 
+def _lightop_ragged_mqa_key(k: torch.Tensor) -> torch.Tensor:
+    if (
+        os.getenv("LIGHTOP_MQA_LOGITS_BETA") == "1"
+        and k.ndim == 3
+        and k.shape[1] == 1
+    ):
+        return k.squeeze(1)
+    return k
+
+
 def _hcu_mqa_logits(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -141,7 +153,7 @@ def _hcu_mqa_logits(
 ) -> torch.Tensor:
     return lightop_attention.mqa_logits(
         q,
-        kv,
+        _lightop_ragged_mqa_key(kv),
         weights,
         ks,
         ke,

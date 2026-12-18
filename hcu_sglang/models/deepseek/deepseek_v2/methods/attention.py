@@ -189,9 +189,9 @@ def __init__(
             indexer_cls = (
                 N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else Indexer
             )
-            from hcu_sglang.models.deepseek.deepseek_common.model_types import is_glm5_next_hcu
+            from hcu_sglang.glm5_next_policy import use_glm5_native_dsa
 
-            if is_glm5_next_hcu(config):
+            if use_glm5_native_dsa(config):
                 from hcu_sglang.layers.attention.glm5_next.indexer import (
                     Indexer as GlmIndexer,
                 )
@@ -434,6 +434,7 @@ def forward_absorb_prepare(
 
     fuse_bmm_attention = (
         self.q_lora_rank is not None
+        and hasattr(self, "_eager_bmm_attention")
         and self._can_fuse_bmm_into_attention(forward_batch)
     )
     # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered

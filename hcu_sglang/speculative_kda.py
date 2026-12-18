@@ -11,6 +11,7 @@ def commit_mamba_states_after_verify(
     accept_index: torch.Tensor,
     draft_token_num: int,
     prepared_step_indices: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+    state_slots=None,
 ) -> None:
     """Commit accepted per-step mamba states into the persistent caches.
 
@@ -23,6 +24,11 @@ def commit_mamba_states_after_verify(
     No-op for models without mamba-style state or backends without the
     commit hook.
     """
+    from sglang.srt.speculative.spec_utils import (
+        _verify_commit_step_indices,
+        relayed_commit_state_slots,
+    )
+
     model_runner = target_worker.model_runner
     if mambaish_config(model_runner.model_config) is None:
         return
@@ -61,7 +67,7 @@ def commit_mamba_states_after_verify(
                 commit_gdn_replayssm_fold_after_verify,
             )
 
-        spec_state = req_pool.get_speculative_mamba2_params_all_layers()
+        spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         state_batch_indices = req_pool.get_mamba_indices(batch.req_pool_indices)
         if prepared_step_indices is None:
             last_correct_step_indices, mamba_steps_to_track = (
@@ -107,7 +113,7 @@ def commit_mamba_states_after_verify(
             fused_conv_window_scatter_with_mask,
         )
 
-        spec_state = req_pool.get_speculative_mamba2_params_all_layers()
+        spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         state_batch_indices = req_pool.get_mamba_indices(batch.req_pool_indices)
         replay_indices = batch.req_pool_indices
         if prepared_step_indices is None:
@@ -188,45 +194,26 @@ def commit_mamba_states_after_verify(
             commit_kda_replayssm_after_verify,
         )
 
-        spec_state = req_pool.get_speculative_mamba2_params_all_layers()
+        spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         bs = accept_lens.shape[0]
-        state_batch_indices = req_pool.translate_mamba_indices(req_pool.get_mamba_indices(batch.req_pool_indices))
-        accept_indices_offset = torch.arange(
-            0,
-            bs * draft_token_num,
-            step=draft_token_num,
-            dtype=accept_lens.dtype,
-            device=accept_lens.device,
+        if state_slots is None:
+            state_slots = relayed_commit_state_slots(target_worker, batch)
+        state_batch_indices = state_slots.working[:bs]
+        mamba_track_indices = (
+            None if batch.mamba_track_indices is None else state_slots.track[:bs]
         )
-        req_idx = torch.arange(bs, dtype=torch.int64, device=accept_lens.device)
-        last_correct_step_indices = (
-            accept_index[req_idx, (accept_lens - 1).to(torch.int64)]
-            - accept_indices_offset
-        )
-        # extra_buffer: the interval-crossing step whose state must snapshot into
-        # the track ping-pong slot (mirrors the regular commit's
-        # mamba_steps_to_track); commit_kda_replayssm_spec folds it in one pass, so
-        # `temporal` stays current and no device-side force-flush is needed.
-        mamba_track_indices = batch.mamba_track_indices
-        mamba_steps_to_track = None
-        if mamba_track_indices is not None:
-            ti = mamba_track_grid(batch.tree_cache.page_size)
-            seq_pre = batch.seq_lens
-            seq_post = batch.seq_lens + accept_lens
-            to_track_mask = seq_pre // ti != seq_post // ti
-            tracking_point = seq_post // ti * ti
-            to_track_ith = torch.clamp(tracking_point - seq_pre - 1, min=0).to(
-                torch.int64
+        if prepared_step_indices is None:
+            prepared_step_indices = _verify_commit_step_indices(
+                batch=batch,
+                accept_index=accept_index,
+                accept_lens=accept_lens,
+                draft_token_num=draft_token_num,
             )
-            candidate = accept_index[req_idx, to_track_ith] - accept_indices_offset
-            mamba_steps_to_track = torch.where(
-                to_track_mask, candidate, torch.full_like(candidate, -1)
-            )
-        if mamba_track_indices is not None:
-            mamba_track_indices = req_pool.translate_mamba_indices(mamba_track_indices)
+        last_correct_step_indices, mamba_steps_to_track = prepared_step_indices
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             use_hcu_kda=mamba_pool.use_hcu_kda,
+            pending=getattr(mamba_pool, "replayssm_pending", None),
             state_batch_indices=state_batch_indices,
             accept_lens=accept_lens,  # incl. bonus token
             last_correct_step_indices=last_correct_step_indices,
@@ -260,6 +247,7 @@ def commit_mamba_states_after_verify(
                 mamba_steps_to_track=mamba_steps_to_track,
                 model=model_runner.model,
                 req_pool_indices=batch.req_pool_indices[:bs],
+                state_slots=state_slots,
             )
 
 _HOOK = None
@@ -267,7 +255,11 @@ _HOOK = None
 
 def register_hooks():
     global _HOOK
-    if not is_hcu():
+    if not is_hcu() or not hasattr(N, "relayed_commit_state_slots"):
+        return
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+
+    if not hasattr(MambaAttnBackendBase, "state_layer_cache"):
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     target = "sglang.srt.speculative.spec_utils.commit_mamba_states_after_verify"

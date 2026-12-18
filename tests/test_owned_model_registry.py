@@ -212,7 +212,7 @@ class OwnedGlmAttentionRegistryTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("isolated_glm_attention_registry", module_path)
         registry = importlib.util.module_from_spec(spec)
         modules = {
-            "hcu_sglang.glm5_next_policy": SimpleNamespace(is_glm5_next_hcu=lambda cfg: cfg == "glm"),
+            "hcu_sglang.glm5_next_policy": SimpleNamespace(use_glm5_native_dsa=lambda cfg: cfg == "glm"),
             "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
             "sglang.srt.layers.attention.attention_registry": attention_registry,
             "sglang.srt.plugins.hook_registry": SimpleNamespace(

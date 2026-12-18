@@ -109,10 +109,11 @@ def after_deepseek_family_overrides(
 ) -> dict[str, Any]:
     if not is_hcu():
         return result
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
 
     if is_deepseek_dsa(hf_config):
-        result["page_size"] = 64
+        text = getattr(hf_config, "text_config", None) or hf_config
+        result["page_size"] = 64 * get_dsa_index_kpool(text)
     return result
 
 

@@ -359,6 +359,12 @@ def shared_experts_fusion_disable_reason(original, cls, hf_config, quant_config)
             and any(_is_channel_w4a8(quant_config, scheme) for scheme in schemes.values())
         ):
             return "GLM CT TP8 loads W8A8 shared experts separately from W4A8 routed experts."
+    if (
+        quant_config is not None
+        and quant_config.get_name() in ("slimquant_w4a8", "slimquant_w4a8_marlin")
+        and is_hcu()
+    ):
+        return "SlimQuant W4A8 loads W8A8 shared experts separately from packed INT4 routed experts."
     return original(cls, hf_config, quant_config)
 
 

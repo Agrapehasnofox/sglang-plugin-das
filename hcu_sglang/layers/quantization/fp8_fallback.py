@@ -131,6 +131,7 @@ def _apply_fallback_scaled_mm(
     )
     use_triton_fallback = _is_hcu and (
         hip_shape_key in _HIPBLASLT_UNSUPPORTED_FP8_SHAPES
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     )
     if not use_triton_fallback:
         try:

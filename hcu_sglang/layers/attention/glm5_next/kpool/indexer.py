@@ -14,6 +14,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64
 from sglang.srt.layers import deep_gemm_wrapper
 from hcu_sglang.layers.attention.glm5_next.topk_transform import TopkTransformMethod
 from hcu_sglang.layers.attention.glm5_next.indexer import (
@@ -889,9 +890,12 @@ class IndexerKPool(Indexer):
         else:
             pool_seqlens = pool_seqlens[: seqlens_32.shape[0]]
 
-        # Dense kpool (pool_size | PAGE_SIZE): the pooled page table is
-        # bitwise identical to the real page table -- consume it directly.
-        pool_block_tables = block_tables
+        plan = attn_metadata.kpool_write_plan
+        pool_block_tables = (
+            plan.paged_page_table
+            if plan is not None and plan.paged_page_table is not None
+            else build_pooled_page_table_64(block_tables, self.index_kpool)
+        )
 
         if pool_schedule_metadata is None:
             if is_hcu():
@@ -921,7 +925,7 @@ class IndexerKPool(Indexer):
         forward_mode = effective_forward_mode(forward_batch)
         assert forward_mode.is_decode_or_idle()
 
-        page_size = get_token_to_kv_pool().page_size
+        block_kv = get_token_to_kv_pool().index_page_size
 
         block_tables = metadata.get_page_table_64()
         kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
@@ -937,9 +941,6 @@ class IndexerKPool(Indexer):
             weights = weights[:n_real]
         q_fp8 = q_fp8.unsqueeze(1)
         assert len(kv_cache_buf.shape) == 2
-        # Anchor: index_kpool=1  -> block_kv=64, row=8448 B/page
-        # Dense : index_kpool=16 -> block_kv=4,  row=528  B/page
-        block_kv = page_size // self.index_kpool
         num_heads_kv = 1
         head_dim_with_sf = self.head_dim + 4  # +4 bytes for fp32 scale factor
         assert len(weights.shape) == 3
@@ -1306,7 +1307,9 @@ class IndexerKPool(Indexer):
             # index into page_indices), not per pool entry. Take the
             # leading `n_pages` entries of this batch's page-table row.
             n_pages = (pool_kv_len + slots_per_page - 1) // slots_per_page
-            packed_page_indices = bt_row[:n_pages].to(torch.int32).contiguous()
+            packed_page_indices = build_pooled_page_table_64(
+                block_tables, pool_size
+            )[0, :n_pages].to(torch.int32).contiguous()
             k_i8 = torch.empty(
                 (pool_kv_len, INDEX_HEAD_DIM), dtype=torch.int8, device=device
             )
@@ -1584,11 +1587,10 @@ class IndexerKPool(Indexer):
         very pages above, so the paged logits kernel reads correct
         draft-assuming data.
         """
-        page_size = get_token_to_kv_pool().page_size
+        block_kv = get_token_to_kv_pool().index_page_size
         kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
             layer_id=layer_id
         )
-        block_kv = page_size // self.index_kpool
         head_dim_with_sf = self.head_dim + 4
 
         assert q_index.dim() == 3

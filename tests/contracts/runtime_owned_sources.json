@@ -363,8 +363,16 @@
       "target": "hcu_sglang/layers/attention/glm5_next/dsa_backend.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/dsa_backend.py",
       "source_sha256": "9cbf93216b537f00cbe5a01e58c979ae0df6f04d94db68bd4eee3e7fce58cd04",
-      "target_sha256": "cb2d52e63b96041458a0e4d0d1ae542b1350298da443aef6a61c9a6d66806fd0",
+      "target_sha256": "f6a166299adc67966be5cf3163f10a29469011c4da845450400ca008f815702d",
       "reverse_replacements": [
+        [
+          "        from hcu_sglang.layers.attention.dsa_page import physical_page_size\n\n        config = model_runner.model_config.hf_config\n        self.dsa_index_kpool = get_dsa_index_kpool(getattr(config, \"text_config\", None) or config)\n        self.real_page_size = physical_page_size(model_runner.page_size, self.dsa_index_kpool)",
+          "        self.real_page_size = model_runner.page_size"
+        ],
+        [
+          "        self.max_context_len = model_runner.model_config.context_len\n        self.num_q_heads = (",
+          "        self.dsa_index_kpool = get_dsa_index_kpool(model_runner.model_config.hf_config)\n        self.max_context_len = model_runner.model_config.context_len\n        self.num_q_heads = ("
+        ],
         [
           "try:\n    from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (\n        fused_dsa_decode_metadata_kpool as fused_dsa_decode_metadata,\n    )\nexcept ImportError:\n    from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n        fused_dsa_decode_metadata,\n    )\n",
           "from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (\n    fused_dsa_decode_metadata,\n)\n"
@@ -637,8 +645,36 @@
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/indexer.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/kpool/indexer.py",
       "source_sha256": "11b95842a038ae37ae260566f82ef7ab7db67c87cd98d6382a96e32116b87368",
-      "target_sha256": "af883f3c6607bb7a8c831d87098517ba29f8a14b9a63cfab73ce50cdd9cb13a7",
+      "target_sha256": "81d4fd11c0c0bb8885cc112c1dc40ef3679d4d4d34a67fd022b318776469e8a2",
       "reverse_replacements": [
+        [
+          "from sglang.srt.environ import envs\nfrom sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64\nfrom sglang.srt.layers import deep_gemm_wrapper\n",
+          "from sglang.srt.environ import envs\nfrom sglang.srt.layers import deep_gemm_wrapper\n"
+        ],
+        [
+          "\n        plan = attn_metadata.kpool_write_plan\n        pool_block_tables = (\n            plan.paged_page_table\n            if plan is not None and plan.paged_page_table is not None\n            else build_pooled_page_table_64(block_tables, self.index_kpool)\n        )\n\n",
+          "\n        # Dense kpool (pool_size | PAGE_SIZE): the pooled page table is\n        # bitwise identical to the real page table -- consume it directly.\n        pool_block_tables = block_tables\n\n"
+        ],
+        [
+          "\n        block_kv = get_token_to_kv_pool().index_page_size\n\n",
+          "\n        page_size = get_token_to_kv_pool().page_size\n\n"
+        ],
+        [
+          "        assert len(kv_cache_buf.shape) == 2\n        num_heads_kv = 1\n",
+          "        assert len(kv_cache_buf.shape) == 2\n        # Anchor: index_kpool=1  -> block_kv=64, row=8448 B/page\n        # Dense : index_kpool=16 -> block_kv=4,  row=528  B/page\n        block_kv = page_size // self.index_kpool\n        num_heads_kv = 1\n"
+        ],
+        [
+          "            n_pages = (pool_kv_len + slots_per_page - 1) // slots_per_page\n            packed_page_indices = build_pooled_page_table_64(\n                block_tables, pool_size\n            )[0, :n_pages].to(torch.int32).contiguous()\n            k_i8 = torch.empty(\n",
+          "            n_pages = (pool_kv_len + slots_per_page - 1) // slots_per_page\n            packed_page_indices = bt_row[:n_pages].to(torch.int32).contiguous()\n            k_i8 = torch.empty(\n"
+        ],
+        [
+          "        \"\"\"\n        block_kv = get_token_to_kv_pool().index_page_size\n        kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(\n",
+          "        \"\"\"\n        page_size = get_token_to_kv_pool().page_size\n        kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(\n"
+        ],
+        [
+          "        )\n        head_dim_with_sf = self.head_dim + 4\n",
+          "        )\n        block_kv = page_size // self.index_kpool\n        head_dim_with_sf = self.head_dim + 4\n"
+        ],
         [
           "            try:\n                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant\n            except ImportError:\n                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n",
           "            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant\n"
@@ -738,8 +774,60 @@
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/planner.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/kpool/planner.py",
       "source_sha256": "c4f995c94c9021aa7cb1855b9b86fa134361109a302ee744fa15d82df06621f0",
-      "target_sha256": "83eebd1725c095a0aa313253408580dfee0af05b0cfd062b62ebc3101182777c",
+      "target_sha256": "35b208f36de6f0d43fd197bbf67ebb9642e79971cf8342207d1c6a233f51111a",
       "reverse_replacements": [
+        [
+          "from sglang.srt.environ import envs\nfrom sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64\nfrom hcu_sglang.layers.attention.glm5_next.kpool.kernels import (\n",
+          "from sglang.srt.environ import envs\nfrom hcu_sglang.layers.attention.glm5_next.kpool.kernels import (\n"
+        ],
+        [
+          "\n    paged_page_table: Optional[torch.Tensor] = None\n    # Verify-only (decode leaves these None).\n    pool_seqlens_per_q: Optional[torch.Tensor] = None  # int32 [B*N]\n",
+          "\n    # Verify-only (decode leaves these None).\n    paged_page_table: Optional[torch.Tensor] = None  # int32 [B*N, max_seq_pages]\n    pool_seqlens_per_q: Optional[torch.Tensor] = None  # int32 [B*N]\n"
+        ],
+        [
+          "    \"\"\"\n    slots_per_page = page_size\n    q_offset = 0\n",
+          "    \"\"\"\n    slots_per_page = page_size // pool_size\n    q_offset = 0\n"
+        ],
+        [
+          "\n    slots_per_page = page_size\n    total_pool_pages = cpu.total_pool_pages\n",
+          "\n    slots_per_page = page_size // pool_size\n    total_pool_pages = cpu.total_pool_pages\n"
+        ],
+        [
+          "\n    full_real_page_table = build_pooled_page_table_64(full_real_page_table, pool_size)\n    if local_real_page_table is None:\n        local_real_page_table = full_real_page_table\n    else:\n        local_real_page_table = build_pooled_page_table_64(local_real_page_table, pool_size)\n    if local_seqlens_expanded is None:\n",
+          "\n    if local_real_page_table is None:\n        local_real_page_table = full_real_page_table\n    if local_seqlens_expanded is None:\n"
+        ],
+        [
+          "    if deep_gemm is not None:\n        slots_per_page = real_page_size\n        pooled_schedule = deep_gemm.get_paged_mqa_logits_metadata(\n",
+          "    if deep_gemm is not None:\n        slots_per_page = real_page_size // pool_size\n        pooled_schedule = deep_gemm.get_paged_mqa_logits_metadata(\n"
+        ],
+        [
+          "            pool_seqlens.unsqueeze(-1),\n            real_page_size,\n            deep_gemm.get_num_sms(),\n",
+          "            pool_seqlens.unsqueeze(-1),\n            real_page_size // pool_size,\n            deep_gemm.get_num_sms(),\n"
+        ],
+        [
+          "    Verify-only fields (``pool_seqlens_per_q`` / ``seqlens_per_q`` /\n    ``pool_schedule_metadata``) are allocated and\n    wired only when ``is_verify`` is True; for decode they stay None.\n",
+          "    Verify-only fields (``pool_seqlens_per_q`` / ``seqlens_per_q`` /\n    ``pool_schedule_metadata`` / ``paged_page_table``) are allocated and\n    wired only when ``is_verify`` is True; for decode they stay None.\n"
+        ],
+        [
+          "    )\n    plan = dataclasses.replace(\n        plan,\n        paged_page_table=torch.empty_like(\n            real_page_table[:, ::pool_size], memory_format=torch.contiguous_format\n        ),\n    )\n    if is_verify:\n        slots_per_page = real_page_size\n        schedule = _compute_pool_schedule_metadata(\n",
+          "    )\n    if is_verify:\n        slots_per_page = real_page_size // pool_size\n        schedule = _compute_pool_schedule_metadata(\n"
+        ],
+        [
+          "            plan,\n            pool_schedule_metadata=schedule,\n",
+          "            plan,\n            paged_page_table=real_page_table,\n            pool_schedule_metadata=schedule,\n"
+        ],
+        [
+          "    )\n    slots_per_page = real_page_size\n    plan.paged_page_table.copy_(build_pooled_page_table_64(real_page_table, pool_size))\n    kernel_kwargs = dict(\n",
+          "    )\n    slots_per_page = real_page_size // pool_size\n    kernel_kwargs = dict(\n"
+        ],
+        [
+          "        req_pool_indices=req_pool_indices,\n        real_page_table=plan.paged_page_table,\n        req_out=plan.req,\n",
+          "        req_pool_indices=req_pool_indices,\n        real_page_table=real_page_table,\n        req_out=plan.req,\n"
+        ],
+        [
+          "\n    slots_per_page = real_page_size\n    pooled = build_pooled_page_table_64(real_page_table, pool_size)\n    for plan in (plan0, plan1, plan2, plan3):\n        if plan is not None:\n            plan.paged_page_table[:, : pooled.shape[1]].copy_(pooled)\n    real_page_table = plan0.paged_page_table\n    if plan3 is not None and not _disable_jit_kpool_write_plan():\n",
+          "\n    slots_per_page = real_page_size // pool_size\n    if plan3 is not None and not _disable_jit_kpool_write_plan():\n"
+        ],
         [
           "        assert tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={tail_extra_slots}, \"",
           "        pool = get_token_to_kv_pool()\n        assert pool.tail_extra_slots == num_draft_tokens, (\n            f\"tail_extra_slots mismatch: pool={pool.tail_extra_slots}, \"",
@@ -1485,7 +1573,7 @@
     },
     {
       "target": "hcu_sglang/mem_cache/dsa_cache_layer_split.py",
-      "target_sha256": "920e3aa524fffb94c44e4dc2eadab356e3198b4a8a319e99259a590fe3217527",
+      "target_sha256": "bdfcccfd77c62030a44f153e8554c72edc16c4097f4d2d5de267a385e8c8bd22",
       "definition_contract": "tests/contracts/runtime_reviewed_definitions.json",
       "sources": [
         {

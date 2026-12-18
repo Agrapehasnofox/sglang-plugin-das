@@ -86,26 +86,30 @@ def after_default_pool_init(result, configurator, kvc):
 
     from sglang.srt.configs.model_config import (
         dsa_layer_skips_topk,
-        get_dsa_index_head_dim,
+        get_dsa_index_kpool,
     )
     from sglang.srt.mem_cache.kv_cache_configurator import (
         _should_elide_dsa_index_k,
         calculate_mla_kv_cache_dim,
     )
+    from hcu_sglang.mem_cache.dsa import resolve_configured_dsa_index_k_cache_mode
     from hcu_sglang.mem_cache.dsa_index_cache_mode import (
+        IndexKCacheMode,
         index_k_cache_bytes_per_token,
         index_k_workspace_bytes_per_token,
-        resolve_index_k_cache_mode,
     )
 
     main_kv_bytes = calculate_mla_kv_cache_dim(
         model_config=model_config, kv_cache_dtype=kvc.kv_cache_dtype,
     ) * kvc.kv_cache_dtype.itemsize
-    cache_mode = resolve_index_k_cache_mode(
-        kvc.kv_cache_dtype, kvc.pool_page_size, get_dsa_index_head_dim(hf_config),
-    )
+    cache_mode = resolve_configured_dsa_index_k_cache_mode(kvc)
     index_bytes = index_k_cache_bytes_per_token(cache_mode)
-    workspace_bytes = 2 * index_k_workspace_bytes_per_token(cache_mode)
+    if cache_mode is not IndexKCacheMode.BF16:
+        text = getattr(hf_config, "text_config", None) or hf_config
+        index_bytes /= get_dsa_index_kpool(text)
+    workspace_bytes = 2 * index_k_workspace_bytes_per_token(
+        cache_mode, pool_page_size=kvc.pool_page_size
+    )
     num_layers = kvc.layer_info.num_effective_layers
     first_layer = kvc.layer_info.start_layer
     elide_index_k = _should_elide_dsa_index_k(is_draft_worker=False)
@@ -195,6 +199,8 @@ class HCUKVCacheConfigurator(NativeKVCacheConfigurator):
                 dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
                 for layer_id in range(self.layer_info.start_layer, self.layer_info.end_layer)
             ]
+        hf_config = self.model_config.hf_config
+        text = getattr(hf_config, "text_config", None) or hf_config
         return LayerSplitDSATokenToKVPool(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -209,9 +215,9 @@ class HCUKVCacheConfigurator(NativeKVCacheConfigurator):
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
             end_layer=self.layer_info.end_layer,
-            index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
-            index_kpool=get_dsa_index_kpool(self.model_config.hf_config),
-            index_kpool_compress=get_dsa_index_kpool_compress(self.model_config.hf_config),
+            index_head_dim=get_dsa_index_head_dim(hf_config),
+            index_kpool=get_dsa_index_kpool(text),
+            index_kpool_compress=get_dsa_index_kpool_compress(text),
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             layer_shard_rank=rank,

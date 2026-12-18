@@ -187,12 +187,38 @@ def around_verify_quantization(original: Callable[..., Any], model_config):
         module.is_hip = original_is_hip
 
 
+def _select_glm5next_weights(weights, model):
+    model_types = {(cls.__module__, cls.__name__) for cls in type(model).__mro__}
+    if model_types.intersection({
+        ("sglang.srt.models.glm5_next_nextn", "Glm5NextForConditionalGenerationNextN"),
+        ("hcu_sglang.models.glm5_next.nextn", "Glm5NextForConditionalGenerationNextN"),
+    }):
+        config = getattr(model.config, "text_config", None) or model.config
+        layer_id = config.num_hidden_layers
+        prefixes = (
+            f"model.layers.{layer_id}.",
+            f"language_model.model.layers.{layer_id}.",
+            f"language_model.layers.{layer_id}.",
+            f"model.language_model.layers.{layer_id}.",
+        )
+        return ((name, tensor) for name, tensor in weights if name.startswith(prefixes))
+    if model_types.intersection({
+        ("sglang.srt.models.glm5_next", "Glm5NextForConditionalGeneration"),
+        ("hcu_sglang.models.glm5_next.model", "Glm5NextForConditionalGeneration"),
+    }):
+        if getattr(model, "encoder_only", getattr(getattr(model, "config", None), "encoder_only", False)):
+            return ((name, tensor) for name, tensor in weights if "visual" in name)
+        if getattr(model, "language_only", getattr(getattr(model, "config", None), "language_only", False)):
+            return ((name, tensor) for name, tensor in weights if "visual" not in name)
+    return weights
+
+
 def around_get_all_weights(original, loader, model_config, model):
     weights = original(loader, model_config, model)
     quant_config = getattr(model, "quant_config", None)
     converter = getattr(quant_config, "convert_weights", None)
     if type(quant_config).__module__.startswith("hcu_sglang.layers.quantization.") and callable(converter):
-        return converter(weights)
+        return converter(_select_glm5next_weights(weights, model))
     return weights
 
 

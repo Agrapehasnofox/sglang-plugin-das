@@ -36,6 +36,7 @@ from hcu_sglang.kernels.kpool_write_plan import (
     kpool_write_plan_multi_decode_cuda,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64
 from hcu_sglang.layers.attention.glm5_next.kpool.kernels import (
     INDEX_HEAD_DIM,
     kpool_build_ragged_layout,
@@ -244,8 +245,8 @@ class KPoolWritePlan:
     num_draft_tokens: int
     max_closed_pools: int = 1
 
+    paged_page_table: Optional[torch.Tensor] = None
     # Verify-only (decode leaves these None).
-    paged_page_table: Optional[torch.Tensor] = None  # int32 [B*N, max_seq_pages]
     pool_seqlens_per_q: Optional[torch.Tensor] = None  # int32 [B*N]
     seqlens_per_q: Optional[torch.Tensor] = None  # int32 [B*N]
     pool_schedule_metadata: Optional[torch.Tensor] = None
@@ -443,7 +444,7 @@ def _append_local_rows(
     counts); under non-CP they equal the full-seq counts. q is NOT
     gathered, so the ragged layout sizes match this rank's q footprint.
     """
-    slots_per_page = page_size // pool_size
+    slots_per_page = page_size
     q_offset = 0
     for q_len, seq_len in zip(
         local_extend_seq_lens_cpu, local_seq_lens_cpu, strict=True
@@ -537,7 +538,7 @@ def _kpool_plan_to_gpu(
     n_tail = len(cpu.tail_req)
     n_rag = len(cpu.ragged_q_len)
 
-    slots_per_page = page_size // pool_size
+    slots_per_page = page_size
     total_pool_pages = cpu.total_pool_pages
     ragged_total_k_rows = total_pool_pages * slots_per_page
     ragged_request_slices = _build_ragged_request_slices(
@@ -803,8 +804,11 @@ def init_kpool_extend_metadata(
     ):
         return metadata
 
+    full_real_page_table = build_pooled_page_table_64(full_real_page_table, pool_size)
     if local_real_page_table is None:
         local_real_page_table = full_real_page_table
+    else:
+        local_real_page_table = build_pooled_page_table_64(local_real_page_table, pool_size)
     if local_seqlens_expanded is None:
         local_seqlens_expanded = full_seqlens_expanded
     if local_req_pool_indices is None:
@@ -857,7 +861,7 @@ def init_pooled_paged_mqa_metadata(
     )
     deep_gemm = _get_deep_gemm()
     if deep_gemm is not None:
-        slots_per_page = real_page_size // pool_size
+        slots_per_page = real_page_size
         pooled_schedule = deep_gemm.get_paged_mqa_logits_metadata(
             pooled_cache_seqlens.unsqueeze(-1),
             slots_per_page,
@@ -916,7 +920,7 @@ def update_pooled_paged_mqa_metadata(
     try:
         new_schedule = deep_gemm.get_paged_mqa_logits_metadata(
             pool_seqlens.unsqueeze(-1),
-            real_page_size // pool_size,
+            real_page_size,
             deep_gemm.get_num_sms(),
         )
         metadata.pooled_paged_mqa_schedule_metadata.copy_(
@@ -1015,7 +1019,7 @@ def init_kpool_write_plan_capture(
     decode it's the plain ``[max_bs, max_pages]``.
 
     Verify-only fields (``pool_seqlens_per_q`` / ``seqlens_per_q`` /
-    ``pool_schedule_metadata`` / ``paged_page_table``) are allocated and
+    ``pool_schedule_metadata``) are allocated and
     wired only when ``is_verify`` is True; for decode they stay None.
     ``effective_n_per_batch`` is v2-only.
     """
@@ -1030,15 +1034,20 @@ def init_kpool_write_plan_capture(
         is_verify=is_verify,
         is_v2=is_v2,
     )
+    plan = dataclasses.replace(
+        plan,
+        paged_page_table=torch.empty_like(
+            real_page_table[:, ::pool_size], memory_format=torch.contiguous_format
+        ),
+    )
     if is_verify:
-        slots_per_page = real_page_size // pool_size
+        slots_per_page = real_page_size
         schedule = _compute_pool_schedule_metadata(
             plan.pool_seqlens_per_q,
             slots_per_page=slots_per_page,
         )
         plan = dataclasses.replace(
             plan,
-            paged_page_table=real_page_table,
             pool_schedule_metadata=schedule,
         )
     return dataclasses.replace(metadata, kpool_write_plan=plan)
@@ -1093,11 +1102,12 @@ def update_kpool_write_plan(
         "kpool_write_plan must be pre-allocated before update; "
         "see init_kpool_write_plan_capture"
     )
-    slots_per_page = real_page_size // pool_size
+    slots_per_page = real_page_size
+    plan.paged_page_table.copy_(build_pooled_page_table_64(real_page_table, pool_size))
     kernel_kwargs = dict(
         write_start=write_start,
         req_pool_indices=req_pool_indices,
-        real_page_table=real_page_table,
+        real_page_table=plan.paged_page_table,
         req_out=plan.req,
         write_start_out=plan.write_start,
         tail_logical_start_out=plan.tail_logical_start,
@@ -1202,7 +1212,12 @@ def update_kpool_write_plan_multi_decode(
             "see init_kpool_write_plan_capture"
         )
 
-    slots_per_page = real_page_size // pool_size
+    slots_per_page = real_page_size
+    pooled = build_pooled_page_table_64(real_page_table, pool_size)
+    for plan in (plan0, plan1, plan2, plan3):
+        if plan is not None:
+            plan.paged_page_table[:, : pooled.shape[1]].copy_(pooled)
+    real_page_table = plan0.paged_page_table
     if plan3 is not None and not _disable_jit_kpool_write_plan():
         try:
             kpool_write_plan_multi_decode_cuda(

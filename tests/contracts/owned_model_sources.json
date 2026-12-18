@@ -7,6 +7,7 @@
       "owned": "hcu_sglang/models/glm5_next/model.py",
       "source_sha256": "51ab7078e530b9ac5ebae1b27c6f0c0fb8077409c4dd51e40f8247fcae776c47",
       "replacements": {
+        "            return \"No shared experts are defined in the config.\"\n        if not _is_cuda:\n": "            return \"No shared experts are defined in the config.\"\n        if (\n            _is_hcu\n            and quant_config is not None\n            and quant_config.get_name() in (\"slimquant_w4a8\", \"slimquant_w4a8_marlin\")\n        ):\n            return \"SlimQuant W4A8 requires separate W8A8 shared experts.\"\n        if not _is_cuda:\n",
         "        if getattr(config, \"mla\", False):\n            self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)": "        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)",
         "            get_attn_tp_context().set_hidden_states_local(hidden_states)": "            attn_inputs = get_forward().attn_inputs\n            if attn_inputs is not None:\n                attn_inputs.hidden_states_local = hidden_states",
         "            zero_allocator=zero_allocator,\n            layer_scatter_modes=self.layer_scatter_modes,\n            prev_topk_indices=prev_topk_indices,": "            zero_allocator=zero_allocator,\n            prev_topk_indices=prev_topk_indices,",
@@ -49,7 +50,8 @@
       "owned": "hcu_sglang/models/glm5_next/vision.py",
       "source_sha256": "842e68f8f6df6d48dc6546ae1e9f29fa19affafcef3700082c17885e946c9d9a",
       "replacements": {
-        "from sglang.srt.utils import add_prefix, is_npu": "from sglang.srt.utils import is_npu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix"
+        "from sglang.srt.utils import add_prefix, is_npu": "from sglang.srt.utils import is_npu\ntry:\n    from sglang.srt.layers.utils import add_prefix\nexcept ImportError:\n    from sglang.srt.utils import add_prefix",
+        "        cos_combined = cos[pos_ids].flatten(1)": "        from sglang.srt.environ import envs\n\n        if not envs.SGLANG_ROPE_CACHE_FP32.get():\n            cos = cos.to(dtype=self.rotary_pos_emb.dtype)\n            sin = sin.to(dtype=self.rotary_pos_emb.dtype)\n        cos_combined = cos[pos_ids].flatten(1)"
       },
       "source_header_lines": [
         "# SPDX-License-Identifier: Apache-2.0"
@@ -61,6 +63,7 @@
       "owned": "hcu_sglang/models/glm5_next/nextn.py",
       "source_sha256": "e5447d0ac47222ef7c80041e099803e2b88ff41a4ae503e79955950dc412dc4d",
       "replacements": {
+        "            f\"model.language_model.layers.{layer_id}.\",\n        )\n        nextn_weights = (\n            (name.replace(\"language_model.\", \"\"), weight)\n            for name, weight in weights\n            if name.startswith(layer_prefixes)\n        )\n": "            f\"model.language_model.layers.{layer_id}.\",\n            f\"language_model.model.layers.{layer_id}.\",\n            f\"language_model.layers.{layer_id}.\",\n        )\n        nextn_weights = (\n            (layer_prefixes[0] + name[len(prefix):], weight)\n            for name, weight in weights\n            for prefix in layer_prefixes\n            if name.startswith(prefix)\n        )\n",
         "from sglang.srt.models.glm5_next import": "from hcu_sglang.models.glm5_next.model import"
       },
       "source_header_lines": [

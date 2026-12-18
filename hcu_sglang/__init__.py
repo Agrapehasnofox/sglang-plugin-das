@@ -12,9 +12,10 @@ def register() -> None:
 
     hook_guard.install()
 
-    from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
+    from hcu_sglang.serve_defaults import apply_glm53_serve_defaults, apply_qwen4_serve_defaults
 
     apply_qwen4_serve_defaults()
+    apply_glm53_serve_defaults()
 
     from hcu_sglang.compat.aiter import install_aiter_compat
 

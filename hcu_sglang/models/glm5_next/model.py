@@ -1455,6 +1455,12 @@ class ModelNextForCausalLM(nn.Module):
         config = getattr(hf_config, "text_config", hf_config)
         if not getattr(config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
+        if (
+            _is_hcu
+            and quant_config is not None
+            and quant_config.get_name() in ("slimquant_w4a8", "slimquant_w4a8_marlin")
+        ):
+            return "SlimQuant W4A8 requires separate W8A8 shared experts."
         if not _is_cuda:
             return "GLM shared experts fusion requires CUDA devices."
         if _device_sm is not None and _device_sm < 80:

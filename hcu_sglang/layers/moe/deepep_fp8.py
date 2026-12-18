@@ -638,6 +638,10 @@ def around_ep_init(original, layer, *args, **kwargs):
 
         return minimax_m31_moe.init_on_hip(original, layer, args, kwargs)
     result = original(layer, *args, **kwargs)
+    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_slimquant_deepep_hipc", False):
+        from hcu_sglang.layers.quantization.slimquant_deepep import configure_layer
+
+        configure_layer(layer)
     if _is_hcu:
         import inspect
         from hcu_sglang.layers.moe.deepep_int8 import configure_layer
@@ -649,6 +653,7 @@ def around_ep_init(original, layer, *args, **kwargs):
                 "hcu_w8a8_int8_dispatch": True,
                 "dispatcher_output_dtype": "int8",
                 "normal_dispatcher_output_dtype": "int8",
+                "normal_expert_alignment": 256,
                 "low_latency_dispatcher_output_dtype": "int8",
             })
     if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_w4a8_hipc", False):
