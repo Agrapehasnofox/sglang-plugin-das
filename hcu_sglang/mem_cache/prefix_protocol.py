@@ -442,7 +442,11 @@ def _extend_schema(native, source):
 
 def register_hooks():
     global _REGISTERED
-    if _REGISTERED or not is_hcu():
+    if not is_hcu():
+        return
+    from hcu_sglang.mem_cache import cache_index_views
+    cache_index_views.register_hooks()
+    if _REGISTERED:
         return
     _extend_schema(B.MatchPrefixParams, _MatchPrefixParams)
     _extend_schema(B.InsertParams, _InsertParams)
@@ -468,6 +472,4 @@ def register_hooks():
             setattr(owner, name, fn)
     from hcu_sglang.mem_cache import tree_protocol
     tree_protocol.register_hooks()
-    from hcu_sglang.mem_cache import cache_index_views
-    cache_index_views.register_hooks()
     _REGISTERED = True

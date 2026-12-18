@@ -3,7 +3,7 @@ import logging
 
 from hcu_sglang.layers.moe import deepep_current
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
-from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+from hcu_sglang.hook_guard import register_around_once
 from sglang.srt.runtime_context import get_parallel
 
 _logger = logging.getLogger(__name__)
@@ -99,8 +99,6 @@ def _log_kv_injection(original, injector, *args, **kwargs):
 
 def register_hooks():
     global _INSTALLED
-    if _INSTALLED:
-        return
 
     targets = {
         "speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.forward_batch_generation":
@@ -111,7 +109,9 @@ def register_hooks():
             _log_kv_injection,
     }
     for target, hook in targets.items():
-        HookRegistry.register(f"sglang.srt.{target}", hook, HookType.AROUND)
+        register_around_once(f"sglang.srt.{target}", hook)
+    if _INSTALLED:
+        return
 
     dispatcher = deepep_current.DeepEPDispatcher
     for method in ("dispatch", "combine"):

@@ -6893,3 +6893,36 @@ Prefill 运行分层写入修正后的代码，Decode 在修改前已启动，�
 本次仅改 KDA 后端、推测解码提交钩子、GLM 运行时测试及开发记录和导览。四项回归在修复前均失败。Python 3.12 与 CPU Torch 2.6 下，GLM-5.3 测试 41 项、相关契约及回归 87 项通过。另抽取官方图入口、回放方法和元数据类联测，固定缓冲区依次得到 [0, 4, 8]、[0, 2, 5]、[0, 3, 3]、[0, 4, 4]，与原生偏移、缓存及跟踪索引一致。首次及已有请求行时的空批次均返回 [0]、空缓存索引和零逻辑 token。
 
 扩展检查中，L2Norm 和 Qwen 链接器因环境缺少 SGLang、Triton 或 AITER 报错，依赖外部源码的比对跳过。未运行需要拉取 Git 引用的迁移测试、浏览器交互、HCU 图捕获与重放、模型精度或性能验证。
+## 2026-12-18 SGLang 1.0.0 多 AROUND 注册审计
+
+在 55c9f567 上读取两个 SRT 入口，使用官方 1.0.0 的 HookRegistry 和环境字段，在 CPU 子进程模拟 HCU 与算子依赖。首次执行已有多层包装，再次直接调用还会追加注册。两个互斥入口现在共用进程内注册状态，先检查 MiniMax 是否被选中。重入不追加，注册异常原样抛出，部分失败后在注册表重置前拒绝重试，避免重复应用已有副作用。
+
+按注册先后列出本次观测到的 19 个目标。位置相对 `hcu_sglang/`，从左至右为内层到外层。除标注已移除的位置外，行号对应修复后的注册调用。可选项包含 GEMM、同时打开的 Qwen INT8 和 FP8 融合，以及 MiniMax HiSparse、CP 和诊断。逐项条件见 `hook_guard.SAFE_AROUND_PAIRS`。
+
+| 完整目标 | 注册位置 | 调用与回退 |
+|---|---|---|
+| `sglang.srt.model_executor.model_runner.ModelRunner.load_model` | `weight_cache/__init__.py:50` → `layers/gemm/hooks.py:92` | 加载时设置草稿上下文，返回后才做可选 GEMM 转换。 |
+| `sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.prepare_paged_mha_query` | `layers/attention/flashattention_backend.py:50` → `layers/attention/flashattention_backend.py:50` | 同文件第 42、46 行分别处理无 RoPE 的 BF16 查询和缺失的 descale。外层先调用内层，保留现有顺序契约。 |
+| `sglang.srt.layers.attention.dsa_backend.DeepseekSparseAttnBackend.init_forward_metadata` | `layers/attention/dsa_empty_batch.py:55` → `mem_cache/glm5_layer_split.py:185` | 分层页配置总会继续调用，内层只接管空验证批次。 |
+| `hcu_sglang.layers.attention.glm5_next.dsa_backend.NativeSparseAttnBackend.init_forward_metadata` | `layers/attention/dsa_empty_batch.py:60` → `mem_cache/glm5_layer_split.py:190` | 自有后端复用相同的页配置和空验证逻辑。 |
+| `sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.process_weights_after_loading` | `layers/moe/deepep_fp8.py:729` → `layers/quantization/w8a8_lightop.py:200` | LightOp 与 DeepGEMM 加 DeepEP 的后端选择互斥。 |
+| `sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsConfig.get_moe_scheme` | `layers/quantization/w8a8_aiter.py:111` → `layers/quantization/compressed_w4a8_int8_moe.py:182` | 外层处理无激活量化或通道 INT4，内层先调用原方法再处理动态 INT8 的特定异常。 |
+| `sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head` | `layers/quantization/channelwise_fp8_heads.py:31` → `layers/glm53_decode.py:678` → `layers/gemm/hooks.py:92` | 可选 BF16 提供方优先，未命中进入 GLM 非 FP32 或通道 FP8 的 FP32 路径。显式传入 `out=None` 时仍可命中 GEMM 和通道 FP8。传入缓冲区时交给原方法。 |
+| `sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore._get_hybrid_page_component_keys` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:295` | Qwen 专用格式生成打包键，其他布局交给 CPU 缓存分支。 |
+| `sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_linear_kv_pool` | `mem_cache/glm5_index_cache.py:59` → `mem_cache/hcu_mha_pool.py:216` | MHA 类替换后继续调用，GLM 索引上下文在退出时恢复。 |
+| `sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost._backup_from_device_per_layer` | `mem_cache/glm5_layer_split.py:218` → `mem_cache/dsa_layer_split_integration.py:303` | 打包草稿仅由所属分片备份，其他情况沿用内层映射。 |
+| `sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.load_to_device_per_layer` | `mem_cache/glm5_layer_split.py:223` → `mem_cache/dsa_layer_split_integration.py:299` | 打包草稿仅由所属分片加载，其他情况沿用内层映射。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward` | `models/qwen/qwen3_5.py:37` → `models/qwen/qwen3_5.py:56` | 输出投影的 FP8 和动态对称 INT8 量化类型互斥。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5AttentionDecoderLayer.forward` | `models/qwen/qwen3_5.py:73` → `models/qwen/qwen3_5.py:73` | INT8 与 FP8 各自管理投影上下文，都调用原方法。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5LinearDecoderLayer.forward` | `models/qwen/qwen3_5.py:73` → `models/qwen/qwen3_5.py:73` | 与注意力解码层相同，投影改为 GDN 输入。 |
+| `sglang.srt.models.qwen2_moe.Qwen2MoeMLP.forward` | `models/qwen/silu_int8.py:24` → `models/qwen/silu_fp8.py:20` | 动态对称 INT8 与可接收 FP8 输入的下投影分开选择。 |
+| `sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode` | `models/minimax_m31_seq_lens.py:167` → `models/minimax_m31_hisparse.py:200` | HiSparse 分支自行消费已发布长度，未命中由内层消费后调用原方法。 |
+| `sglang.srt.models.minimax_m3.MiniMaxM3MoE.forward_deepep` | `layers/moe/minimax_m31_prefill_overlap.py:179` → `models/minimax_m31_decode_diagnostics.py:112` | 预填充分支按条件接管，外层诊断总会继续调用。保留原有 DeepEP 注册入口，未启用或验证实验性 HIPC 分支。 |
+| `sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.build_external_linker_transfer` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:292`（基线，已移除外层） | 外层完全覆盖内层，传输键与槽位分配相同。完整入口只注册内层，保留独立模块调用行为。 |
+| `sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.update_external_linker_load` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:292`（基线，已移除外层） | 外层覆盖准备和取消阶段，内层已负责相同的请求状态交接。完整入口只注册内层，保留独立模块调用行为。 |
+
+过滤器核对完整目标、条数、插件名、发行包及警告格式。只有 LM head 与 MiniMax MoE 允许三层。其他插件参与、来源未知、额外层数或未知目标继续告警。设置 `HCU_HOOK_KNOWN_PAIRS=0` 可恢复提示。
+
+- 用官方 1.0.0 注册器和离线替身分别运行五组 CPU 注册回归。默认 HCU 和可选组合分别有 10 和 15 个多层目标，MiniMax 可选组合有 2 个，Kimi 精简入口与 MiniMax 默认入口均无多层目标。
+- `tests/test_around_hook_pairs.py` 比对重复注册、`reset()` 和直接清空注册表后的完整目标、个数与顺序。两个 Mamba 外部链接器仍各由 CPU 缓存注册一次。缓存索引、DSpark、MiniMax 诊断与 GEMM 按注册表补回钩子，避免重复修改宿主类。
+- 本地检查覆盖 L0、导览构建和契约测试。契约检查使用官方源码片段和 CPU 依赖替身。保留此前核对的 Indexer 和 SlimQuant 实现指纹与来源指纹。本次修复的文件未被 JSON 中的 AST 指纹覆盖。未验证设备推理、浏览器截图或远端 CI。

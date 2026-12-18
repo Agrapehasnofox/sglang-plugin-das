@@ -11,7 +11,7 @@ or absent, ``register`` leaves the model on the upstream GEMM.
 
 import logging
 
-from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+from hcu_sglang.hook_guard import register_around_once
 
 from hcu_sglang.layers.gemm.backend import BYTES_PER_GIB
 
@@ -45,8 +45,12 @@ def _convert_model(model, runner):
 
 
 def _compute_lm_head(
-    wrapped, self, hidden_states, lm_head, embedding_bias=None
+    wrapped, self, hidden_states, lm_head, embedding_bias=None, out=None, **kwargs
 ):
+    if out is not None or kwargs:
+        if out is not None:
+            kwargs["out"] = out
+        return wrapped(self, hidden_states, lm_head, embedding_bias, **kwargs)
     out = _provider_logits(
         hidden_states, lm_head, embedding_bias, bool(self.use_fp32_lm_head)
     )
@@ -85,12 +89,13 @@ def _install_hooks():
             _compute_lm_head,
         ),
     ):
-        HookRegistry.register(target, hook, HookType.AROUND)
+        register_around_once(target, hook)
 
 
 def register() -> bool:
     global _installed
     if _installed:
+        _install_hooks()
         return True
     if not gemm.enabled():
         return False

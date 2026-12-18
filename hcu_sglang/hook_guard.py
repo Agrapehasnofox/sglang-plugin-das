@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import logging
 import os
+from importlib import import_module
+from threading import RLock
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +53,58 @@ logger = logging.getLogger(__name__)
 # is never bypassed. Audited 2026-11-10; each entry names the pair and why it is
 # safe. SGLang's "Multiple AROUND hooks" warning is suppressed for exactly these
 # targets and nothing else -- a new duplicate elsewhere still warns.
+_LM_HEAD = "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head"
+_M31_MOE = "sglang.srt.models.minimax_m3.MiniMaxM3MoE.forward_deepep"
+_M31_DECODE = "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode"
+
 SAFE_AROUND_PAIRS: dict[str, str] = {
+    "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.prepare_paged_mha_query":
+        "outer descale fill always calls through first; inner keeps unscaled BF16 queries "
+        "for FP8 KV without RoPE and delegates otherwise",
+    "sglang.srt.layers.attention.dsa_backend.DeepseekSparseAttnBackend.init_forward_metadata":
+        "GLM layer-split page setup always delegates; only empty HCU target verification "
+        "builds metadata locally",
+    "hcu_sglang.layers.attention.glm5_next.dsa_backend.NativeSparseAttnBackend.init_forward_metadata":
+        "GLM layer-split page setup always delegates to the same empty-verify guard "
+        "as the SGLang DSA backend",
+    "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.process_weights_after_loading":
+        "LightOp runner vs use_int8_w8a8_deepgemm (DeepGEMM runner plus DeepEP); "
+        "both delegate on other routes",
+    _LM_HEAD:
+        "optional GEMM provider gets first refusal on bias-free BF16, then GLM skinny "
+        "GEMM without FP32 vs channelwise FP8 with FP32; all delegate for out buffers",
+    "sglang.srt.model_executor.model_runner.ModelRunner.load_model":
+        "draft cache context surrounds the original load; GEMM conversion runs after it returns",
+    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore._get_hybrid_page_component_keys":
+        "only hcu_qwen_schema uses packed keys; other pools reach CPU cache layout "
+        "dispatch, which delegates off HCU",
+    "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_linear_kv_pool":
+        "MHA class substitution always delegates; GLM FP8 index context wraps the build "
+        "and resets in finally",
+    "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost._backup_from_device_per_layer":
+        "packed draft backup skips non-owners and passes an owner view as non-draft; "
+        "other backups retain GLM draft remapping and delegate",
+    "sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.load_to_device_per_layer":
+        "packed draft load skips non-owners and passes an owner view as non-draft; "
+        "other loads retain GLM draft remapping and delegate",
+    "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward":
+        "out_proj scheme must be dynamic symmetric W8A8Int8 vs W8A8Fp8 with FP8 "
+        "prequantized input; both delegate on misses",
+    "sglang.srt.models.qwen3_5.Qwen3_5AttentionDecoderLayer.forward":
+        "INT8 and FP8 RMS contexts select compatible QKV/FFN projections independently; "
+        "both always delegate and reset their own context",
+    "sglang.srt.models.qwen3_5.Qwen3_5LinearDecoderLayer.forward":
+        "INT8 and FP8 RMS contexts select compatible GDN/FFN projections independently; "
+        "both always delegate and reset their own context",
+    "sglang.srt.models.qwen2_moe.Qwen2MoeMLP.forward":
+        "SiLU down_proj uses dynamic symmetric INT8 vs FP8-capable float8 weights; "
+        "both delegate on misses",
+    _M31_DECODE:
+        "HiSparse verification consumes published lengths before window allocation; "
+        "other batches delegate to the length consumer wrapping normal decode",
+    _M31_MOE:
+        "normal dispatch for extend/split prefill vs low latency for decode/verify; "
+        "both delegate on misses and optional layer diagnostics always call through",
     "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
     "CompressedTensorsConfig.get_moe_scheme":
         "W4A8 channel-INT4/token-INT8 selection and W8A8-INT8 fallback have "
@@ -84,6 +137,44 @@ SAFE_AROUND_PAIRS: dict[str, str] = {
 # Target -> exception type name that made it unresolvable, in encounter order.
 _skipped: dict[str, str] = {}
 _installed = False
+_registration_lock = RLock()
+
+
+def register_around_once(target, hook):
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    entries = getattr(HookRegistry, "_hooks", {}).get(target, ())
+    if not any(fn is hook and kind == HookType.AROUND for kind, fn, _ in entries):
+        HookRegistry.register(target, hook, HookType.AROUND)
+
+
+def register_once(callback, *, guard_targets=False) -> None:
+    hook_registry = import_module("sglang.srt.plugins.hook_registry")
+    registry = hook_registry.HookRegistry
+    with _registration_lock:
+        state = vars(registry).get("_hcu_registration")
+        hooks = vars(registry).get("_hooks")
+        if state in ("complete", "failed") and hooks is not None:
+            anchor = registry._hcu_registration_anchor
+            if anchor is not None and hooks.get(anchor[0]) is not anchor[1]:
+                state = None
+        if state == "failed":
+            raise RuntimeError("Cannot repeat failed HCU hook registration in this process")
+        if state:
+            return
+        registry._hcu_registration = "running"
+        try:
+            if guard_targets:
+                install()
+            elif os.environ.get("HCU_HOOK_GUARD", "1") != "0":
+                _install_known_pair_filter(hook_registry)
+            callback()
+        except BaseException:
+            registry._hcu_registration = "failed"
+            raise
+        finally:
+            registry._hcu_registration_anchor = next(iter(hooks.items()), None) if hooks else None
+        registry._hcu_registration = "complete"
 
 
 def _report() -> None:
@@ -123,11 +214,20 @@ class _KnownPairFilter(logging.Filter):
             message = record.getMessage()
         except Exception:
             return True
-        if not message.startswith("Multiple AROUND hooks on "):
+        prefix = "Multiple AROUND hooks on '"
+        if not message.startswith(prefix):
             return True
-        if any(f"on '{target}'" in message for target in SAFE_AROUND_PAIRS):
-            return False
-        return True
+        target, sep, detail = message[len(prefix):].partition("' (")
+        if not sep or target not in SAFE_AROUND_PAIRS:
+            return True
+        plugin = "hcu_minimax_m31" if target in (_M31_MOE, _M31_DECODE) else "hcu"
+        source = f"plugin={plugin}, dist=hcu-sglang-plugin"
+        counts = (2, 3) if target in (_LM_HEAD, _M31_MOE) else (2,)
+        return not any(
+            detail == f"{count} hooks, from: {', '.join([source] * count)}). "
+            "If any AROUND hook skips calling original_fn, inner hooks will be bypassed."
+            for count in counts
+        )
 
 
 def _install_known_pair_filter(registry_module) -> None:

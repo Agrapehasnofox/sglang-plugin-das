@@ -48,9 +48,8 @@ def _split_full_index_views(
 
 
 def register_hooks():
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    HookRegistry.register(
+    from hcu_sglang.hook_guard import register_around_once
+    register_around_once(
         "sglang.srt.mem_cache.unified_cache.components.full.FullComponent.redistribute_on_node_split",
         around_full_index_split,
-        HookType.AROUND,
     )

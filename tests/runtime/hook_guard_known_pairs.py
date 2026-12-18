@@ -69,7 +69,7 @@ def apply_two_around(module, target):
     try:
         # Fire the exact notice the guard filters on.
         log.warning(
-            "Multiple AROUND hooks on '%s' (2 hooks, from: a, b). "
+            "Multiple AROUND hooks on '%s' (2 hooks, from: plugin=hcu, dist=hcu-sglang-plugin, plugin=hcu, dist=hcu-sglang-plugin). "
             "If any AROUND hook skips calling original_fn, inner hooks will be "
             "bypassed.",
             target,

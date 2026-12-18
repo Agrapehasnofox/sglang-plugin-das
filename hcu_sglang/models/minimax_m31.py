@@ -10,6 +10,12 @@ def register() -> None:
     selected = {name.strip() for name in os.getenv("SGLANG_PLUGINS", "").split(",")}
     if ENTRY_POINT not in selected or "hcu" in selected:
         return
+    from hcu_sglang import hook_guard
+
+    hook_guard.register_once(_register)
+
+
+def _register() -> None:
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,

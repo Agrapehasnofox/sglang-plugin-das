@@ -6,6 +6,8 @@ def compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None,
 
     method = getattr(lm_head, "quant_method", None)
     # An out= buffer (sglang v1.0.0) is only honoured by the original path.
+    if kwargs.get("out") is None:
+        kwargs.pop("out", None)
     if self.use_fp32_lm_head and isinstance(method, ChannelwiseFp8Method) and not kwargs:
         return method.apply_with_output_dtype(
             lm_head, hidden_states, embedding_bias, output_dtype=torch.float32

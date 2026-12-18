@@ -2510,15 +2510,16 @@ def around_accept_and_finalize(original, self, *args, **kwargs):
 
 def register_hooks():
     global _REGISTERED
-    if _REGISTERED or not is_hcu():
+    if not is_hcu():
         return
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.hook_guard import register_around_once
 
-    HookRegistry.register(
+    register_around_once(
         'sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.accept_and_finalize',
         around_accept_and_finalize,
-        HookType.AROUND,
     )
+    if _REGISTERED:
+        return
     C.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()

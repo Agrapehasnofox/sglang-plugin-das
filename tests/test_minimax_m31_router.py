@@ -21,9 +21,9 @@ class TestMiniMaxM31Router(unittest.TestCase):
         }
         switch = "SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER"
         legacy = "SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV"
-        registry = Mock()
         hook_module = SimpleNamespace(
-            HookRegistry=registry, HookType=SimpleNamespace(AROUND="around")
+            __name__="sglang.srt.plugins.hook_registry",
+            HookType=SimpleNamespace(AROUND="around")
         )
         unrelated_hooks = SimpleNamespace(register_hooks=Mock())
         with (
@@ -43,7 +43,7 @@ class TestMiniMaxM31Router(unittest.TestCase):
                 ({switch: "0", legacy: "1"}, False),
             ):
                 with self.subTest(overrides=overrides):
-                    registry.register.reset_mock()
+                    hook_module.HookRegistry = registry = Mock()
                     with patch.dict(os.environ, settings | overrides, clear=True):
                         minimax_m31.register()
                     if expected is None:

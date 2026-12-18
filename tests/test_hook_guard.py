@@ -162,7 +162,7 @@ class HookGuardTests(unittest.TestCase):
                 "sglang.srt.plugins.hook_registry", logging.WARNING, __file__, 1, msg, None, None
             )
 
-        notice = "Multiple AROUND hooks on '%s' (2 hooks, from: a, b). If any AROUND hook skips calling original_fn, inner hooks will be bypassed."
+        notice = "Multiple AROUND hooks on '%s' (2 hooks, from: plugin=hcu, dist=hcu-sglang-plugin, plugin=hcu, dist=hcu-sglang-plugin). If any AROUND hook skips calling original_fn, inner hooks will be bypassed."
         self.assertFalse(filt.filter(record(notice % known)))
         self.assertTrue(filt.filter(record(notice % unknown)))
         # Unrelated messages from the same logger are never touched.

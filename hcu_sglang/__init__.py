@@ -10,8 +10,9 @@ def register() -> None:
     """Entry point for sglang.srt.plugins (called by load_plugins)."""
     from hcu_sglang import hook_guard
 
-    hook_guard.install()
+    hook_guard.register_once(_register, guard_targets=True)
 
+def _register() -> None:
     from hcu_sglang.serve_defaults import apply_glm53_serve_defaults, apply_qwen4_serve_defaults
 
     apply_qwen4_serve_defaults()
@@ -237,7 +238,7 @@ def register() -> None:
     hcu_mha_pool.register_hooks()
     from hcu_sglang.mem_cache import qwen_direct_linker
 
-    qwen_direct_linker.register_hooks()
+    qwen_direct_linker.register_hooks(register_mamba=False)
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()

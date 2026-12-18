@@ -253,7 +253,7 @@ def around_update_load(original, self, phase, req, full_transfer, transfer, pref
     return transfer
 
 
-def register_hooks():
+def register_hooks(*, register_mamba=True):
     from hcu_sglang.utils.detection import is_hcu
 
     if not is_hcu():
@@ -279,14 +279,17 @@ def register_hooks():
             "MooncakeStore._get_hybrid_page_component_keys",
             around_component_keys,
         ),
-        (
-            "unified_cache.components.mamba.MambaComponent.build_external_linker_transfer",
-            around_build_transfer,
-        ),
-        (
-            "unified_cache.components.mamba.MambaComponent.update_external_linker_load",
-            around_update_load,
-        ),
     )
+    if register_mamba:
+        targets += (
+            (
+                "unified_cache.components.mamba.MambaComponent.build_external_linker_transfer",
+                around_build_transfer,
+            ),
+            (
+                "unified_cache.components.mamba.MambaComponent.update_external_linker_load",
+                around_update_load,
+            ),
+        )
     for target, hook in targets:
         HookRegistry.register(f"sglang.srt.mem_cache.{target}", hook, HookType.AROUND)
