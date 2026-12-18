@@ -761,15 +761,15 @@ def build_kv_layer_ids(
     draft_token_to_kv_pool,
     num_draft_entries: int,
     num_hidden_layers: int,
-    **unsupported,
+    storage=None,
 ) -> List[int]:
     """Return a global layer id for every target and draft KV entry."""
-    if unsupported:
-        # sglang v1.0.0 reads the ids off KVStorage regions.
-        raise RuntimeError(
-            "HCU P/D layer-id pairing supports sglang v0.5.22/v0.5.23 only; "
-            "sglang v1.0.0 pairs the entries through KVStorage "
-            f"(unexpected arguments: {sorted(unsupported)})"
+    if storage is not None:
+        return _NATIVE.build_kv_layer_ids(
+            token_to_kv_pool=token_to_kv_pool,
+            draft_token_to_kv_pool=draft_token_to_kv_pool,
+            num_draft_entries=num_draft_entries, num_hidden_layers=num_hidden_layers,
+            storage=storage,
         )
     if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
         return []
@@ -833,17 +833,16 @@ def append_state_component(
     conv_shard_groups: Optional[List[Optional[List[int]]]] = None,
     slice_outer_counts: Optional[List[int]] = None,
     layer_ids: Optional[List[int]] = None,
-    *unsupported,
+    sub_pool: str | None = None,
+    wire_key: str | None = None,
+    *,
     data_format: str = "",
-    **unsupported_keywords,
 ) -> None:
-    if unsupported or unsupported_keywords:
-        # sglang v1.0.0 tags each component with its sub-pool and wire key
-        # instead of a data format.
-        raise RuntimeError(
-            "HCU P/D state registration supports sglang v0.5.22/v0.5.23 only; "
-            "sglang v1.0.0 registers the components through KVStorage "
-            f"(unexpected arguments: {len(unsupported)} positional, {sorted(unsupported_keywords)})"
+    if sub_pool is not None or wire_key is not None or hasattr(kv_args, "state_sub_pools"):
+        return _NATIVE.append_state_component(
+            kv_args, state_type, data_ptrs, data_lens, item_lens,
+            dim_per_tensor, conv_shard_groups, slice_outer_counts, layer_ids,
+            sub_pool=sub_pool, wire_key=wire_key,
         )
     kv_args.state_types.append(state_type)
     kv_args.state_data_ptrs.append(data_ptrs)

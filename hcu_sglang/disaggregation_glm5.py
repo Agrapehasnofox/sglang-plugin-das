@@ -1,4 +1,4 @@
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 
 
 def around_resolve_cp(original, server_args, model):
@@ -60,6 +60,8 @@ def after_manager_init(result, manager, *args, **kwargs):
         return result
     from sglang.srt.runtime_context import get_parallel
 
+    if sglang_has_kv_storage() and not getattr(manager.kv_args, "hcu_glm_dsa", False):
+        return result
     parallel = get_parallel()
     manager._hcu_glm_layer_split = parallel.enable_dsa_cache_layer_split
     manager._hcu_glm_cp_state = (
@@ -101,9 +103,13 @@ def around_send_extra(original, manager, req, indices, executor, info=None):
     dst_index = resolve_state_component_dst_index(
         state_types, info.dst_state_types, mamba_index
     )
-    src_dims = manager.kv_args.state_dim_per_tensor[mamba_index]
-    dst_dims = info.dst_state_dim_per_tensor[dst_index]
-    if not src_dims or not dst_dims:
+    src_dims = getattr(manager.kv_args, "state_dim_per_tensor", None) or ()
+    dst_dims = getattr(info, "dst_state_dim_per_tensor", None) or ()
+    if (
+        dst_index is None or not 0 <= dst_index < len(dst_dims)
+        or mamba_index >= len(src_dims) or not src_dims[mamba_index]
+        or not dst_dims[dst_index]
+    ):
         raise ValueError("GLM CP PD requires linear state slice metadata")
     if manager.attn_cp_rank != 0:
         retained = {StateType.MAMBA}
@@ -140,6 +146,10 @@ def register_hooks():
         around_skip_flags,
         HookType.AROUND,
     )
-    HookRegistry.register(
-        f"{target}.maybe_send_extra", around_send_extra, HookType.AROUND
-    )
+    if sglang_has_kv_storage():
+        from hcu_sglang.disagg.kv_storage import send_extra, validate_peer
+
+        HookRegistry.register(f"{target}._validate_peer_state_layout", validate_peer, HookType.AROUND)
+        HookRegistry.register(f"{target}.maybe_send_extra", send_extra, HookType.AROUND)
+    else:
+        HookRegistry.register(f"{target}.maybe_send_extra", around_send_extra, HookType.AROUND)

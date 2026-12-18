@@ -268,9 +268,13 @@ class TestPdHandlers(unittest.TestCase):
             pd_decode.alloc_for_decode_prealloc(allocator, swa_tail_len=0, **base), "alloc4")
         self.assertEqual(base["req"].kv.kv_allocated_len, 4)
         # sglang v1.0.0: a storage first, then the window tails.
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            pd_decode.alloc_for_decode_prealloc(
-                "storage", allocator, window_tails={}, tree_cache=None, **base)
+        with patch.object(pd_decode._NATIVE, "alloc_for_decode_prealloc") as allocate:
+            out = pd_decode.alloc_for_decode_prealloc(
+                "storage", allocator, window_tails={"swa": 2}, tree_cache="tree", **base)
+            self.assertIs(out, allocate.return_value)
+            allocate.assert_called_once_with(
+                "storage", allocator, window_tails={"swa": 2}, tree_cache="tree",
+                req_to_token_pool=None, **base)
 
     def test_layer_ids_and_state_registration(self):
         pool = types.SimpleNamespace(
@@ -280,10 +284,12 @@ class TestPdHandlers(unittest.TestCase):
                 token_to_kv_pool=pool, draft_token_to_kv_pool=None,
                 num_draft_entries=0, num_hidden_layers=2),
             [0, 1])
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            pd_utils.build_kv_layer_ids(
+        with patch.object(pd_utils._NATIVE, "build_kv_layer_ids", return_value=[1]) as build:
+            out = pd_utils.build_kv_layer_ids(
                 token_to_kv_pool=pool, draft_token_to_kv_pool=None,
-                num_draft_entries=0, num_hidden_layers=2, storage=object())
+                num_draft_entries=0, num_hidden_layers=2, storage="storage")
+            self.assertEqual(out, [1])
+            self.assertEqual(build.call_args.kwargs["storage"], "storage")
 
         kv_args = types.SimpleNamespace(**{name: [] for name in (
             "state_types", "state_data_ptrs", "state_data_lens", "state_item_lens",
@@ -292,14 +298,15 @@ class TestPdHandlers(unittest.TestCase):
         pd_utils.append_state_component(kv_args, "k", [1], [2], [3], data_format="nhwc")
         self.assertEqual(kv_args.state_types, ["k"])
         self.assertEqual(kv_args.state_data_formats, ["nhwc"])
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
+        with patch.object(pd_utils._NATIVE, "append_state_component") as append:
             pd_utils.append_state_component(
                 kv_args, "k", [1], [2], [3], sub_pool="kv", wire_key="x")
-        with self.assertRaisesRegex(RuntimeError, "v0.5.22/v0.5.23"):
-            # a positional sub_pool must not be read as the data format
+            self.assertEqual(append.call_args.kwargs, {"sub_pool": "kv", "wire_key": "x"})
             pd_utils.append_state_component(kv_args, "k", [1], [2], [3], None, None, None, None, "kv")
+            self.assertEqual(append.call_args.kwargs, {"sub_pool": "kv", "wire_key": None})
 
     def test_v41_mooncake_uses_native_pd_resolution(self):
+        from unittest.mock import Mock
         from hcu_sglang.disagg import glm53_decode_radix as pd
         from sglang.srt.arg_groups import model_override_base, overrides
 
@@ -310,19 +317,12 @@ class TestPdHandlers(unittest.TestCase):
                 patch.object(model_override_base, "model_config_of", return_value=model):
             for view.disaggregation_mode in ("prefill", "decode"):
                 self.assertIs(pd.resolve_pd_disaggregation(view, lambda value: value), view)
-            model.hf_config.model_type = "other"
-            with self.assertRaisesRegex(ValueError, "KVStorage"):
-                pd.resolve_pd_disaggregation(view, lambda _: None)
-
-    def test_legacy_pd_is_refused_on_the_kv_storage_release(self):
-        from hcu_sglang.disagg.glm53_decode_radix import _refuse_pd_on_kv_storage_release
-
-        _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="null"))
-        with patch("hcu_sglang.disagg.glm53_decode_radix.sglang_has_kv_storage", lambda: False):
-            _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="decode"))
-        with patch("hcu_sglang.disagg.glm53_decode_radix.sglang_has_kv_storage", lambda: True):
-            with self.assertRaisesRegex(ValueError, "v0.5.22/v0.5.23"):
-                _refuse_pd_on_kv_storage_release(types.SimpleNamespace(disaggregation_mode="prefill"))
+            for model.hf_config.model_type in ("glm_moe_dsa", "glm5_next", "other"):
+                for view.disaggregation_mode in ("prefill", "decode"):
+                    with self.subTest(model=model.hf_config.model_type, mode=view.disaggregation_mode):
+                        previous = Mock()
+                        self.assertIs(pd.resolve_pd_disaggregation(view, previous), previous.return_value)
+                        previous.assert_called_once_with(view)
 
 
 class TestHostPoolFactories(unittest.TestCase):

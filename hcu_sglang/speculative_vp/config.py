@@ -42,6 +42,8 @@ def validate(view):
         raise ValueError("Draft LM-head VP requires attention DP and DP LM-head")
     if view.tp_size != view.attn_dp_size or view.attn_cp_size != 1 or view.pp_size != 1:
         raise ValueError("Draft LM-head VP requires TP=attention DP, CP=1 and PP=1")
+    if getattr(view, "dcp_size", 1) != 1:
+        raise ValueError("Draft LM-head VP requires DCP=1")
     if view.tp_size % (view.nnodes * size):
         raise ValueError("Draft LM-head VP groups must fit within each node")
     if view.speculative_token_map is not None:

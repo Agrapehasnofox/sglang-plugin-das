@@ -158,12 +158,16 @@ def refresh_deep_gemm_layout_memory_budget(
         set_masked_standard_layout_memory_budget,
     )
 
+    from hcu_sglang.disagg.pp_nextn import _draft_group
+
     parallel = N.get_parallel()
-    if parallel.pp_size > 1:
+    memory_group = _draft_group.get()
+    if memory_group is None and parallel.pp_size > 1:
         # The speculative draft runner exists only on the last PP stage, so a
         # world-group all-reduce here would deadlock against the collectives
         # the other stages enter. Every rank of this TP group runs this branch.
         memory_group = parallel.tp_group
+    if memory_group is not None:
         distributed = memory_group.world_size > 1
     else:
         memory_group = parallel.world_group

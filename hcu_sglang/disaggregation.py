@@ -330,6 +330,11 @@ def around_skip_replicated_state(original, manager):
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    from hcu_sglang.disagg.integration import register_hooks as register_pd
+    register_pd()
+    from hcu_sglang.disaggregation_glm5 import register_hooks as register_glm5_pd
+    register_glm5_pd()
+
     if sglang_has_kv_storage():
         HookRegistry.register(
             "sglang.srt.disaggregation.utils.setup_state_kv_args",
@@ -344,11 +349,6 @@ def register_hooks() -> None:
             around_skip_replicated_state, HookType.AROUND,
         )
         return
-
-    from hcu_sglang.disagg.integration import register_hooks as register_pd
-    register_pd()
-    from hcu_sglang.disaggregation_glm5 import register_hooks as register_glm5_pd
-    register_glm5_pd()
 
     HookRegistry.register(
         "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue.__init__",
