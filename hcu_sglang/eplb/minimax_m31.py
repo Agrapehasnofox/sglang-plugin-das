@@ -93,7 +93,10 @@ def _record_prefill(_original, forward_batch):
 
     return (
         not _is_model_capture_mode()
-        and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.SPLIT_PREFILL)
+        and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            getattr(ForwardMode, "SPLIT_PREFILL", ForwardMode.EXTEND),
+        )
         and int(forward_batch.extend_num_tokens or 0) > 0
     )
 
