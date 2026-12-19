@@ -80,6 +80,8 @@
 
 - [2026-12-18 DSA backend mixed_chunk_enabled 1.0.0 兼容](#2026-12-18-dsa-backend-mixed_chunk_enabled-100-兼容)
 
+- [2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容](#2026-12-18-dsa-backend-q8kv8-env-100-兼容)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7495,3 +7497,13 @@ Adapter 和其他模型的启动默认值保持不变。
 - 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_flashmla_q8_validation_drops_removed_mixed_chunk_arg`，AST 检查该调用不再传 `mixed_chunk_enabled`。
 - 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
 - 未验证：DSA backend 构造全链路及 GLM-5.2 INT4 全链路精度。
+
+## 2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容
+
+承接 GLM-5.2-Channel-INT4-w4a8 起服。现象：DSA backend 构造阶段报 `AttributeError: 'Envs' object has no attribute 'SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH'`。
+
+- 原因：`current_dsa/backend.py` 读取 `SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH` 与 `SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION` 两个 Q8KV8 开关，但这两个 HCU 专用 env 未在 sglang 1.0.0 的 `envs` 注册（插件只在 backend 引用、未在 `environ.py` 注册）。
+- 修改：`hcu_sglang/environ.py` 的 `_ENV_SPECS` 增补 `SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH`、`SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION`（均为 `EnvBool` 默认 `False`），由 `register_envs()` 安装到 `Envs`。
+- 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_q8kv8_env_fields_are_registered`，校验两个字段注册且默认 False。
+- 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
+- 未验证：Q8KV8 prefill 实际命中及 GLM-5.2 INT4 全链路精度。

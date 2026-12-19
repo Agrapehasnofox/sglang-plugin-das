@@ -57,6 +57,15 @@ class FlashMlaCurrentTests(unittest.TestCase):
                 self.assertNotIn("mixed_chunk_enabled", {kw.arg for kw in node.keywords})
         self.assertTrue(found, "_validate_flashmla_sparse_q8_backend call not found")
 
+    def test_q8kv8_env_fields_are_registered(self):
+        from hcu_sglang.environ import register_envs
+        register_envs()
+        from sglang.srt.environ import envs
+        self.assertTrue(hasattr(envs, "SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH"))
+        self.assertTrue(hasattr(envs, "SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION"))
+        self.assertFalse(envs.SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH.get())
+        self.assertFalse(envs.SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION.get())
+
 
 class DsaTopkCurrentTests(unittest.TestCase):
     def test_hcu_paged_v2_opt_in_reaches_graph_metadata_producer(self):
