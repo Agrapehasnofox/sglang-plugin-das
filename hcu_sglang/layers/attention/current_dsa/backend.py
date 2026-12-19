@@ -90,6 +90,8 @@ dequantize_k_cache_paged = getattr(native, "dequantize_k_cache_paged", None) or 
 flash_attn_varlen_func = getattr(native, "flash_attn_varlen_func", None)
 gather_dequant_requant_fp8_paged = getattr(native, "gather_dequant_requant_fp8_paged", None)
 get_schedule = getattr(native, "get_schedule", None)
+if get_schedule is None:
+    from sglang.srt.runtime_context import get_schedule
 from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
 from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype

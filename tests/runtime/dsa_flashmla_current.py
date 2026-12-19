@@ -45,6 +45,9 @@ class FlashMlaCurrentTests(unittest.TestCase):
         self.assertTrue(F.can_fuse_flashmla_metadata(dest,src))
         self.assertFalse(F.can_fuse_flashmla_metadata(F.DSAFlashMLAMetadata(object(),None)))
 
+    def test_get_schedule_compat_symbol_resolves(self):
+        self.assertTrue(callable(B.get_schedule))
+
 
 class DsaTopkCurrentTests(unittest.TestCase):
     def test_hcu_paged_v2_opt_in_reaches_graph_metadata_producer(self):
