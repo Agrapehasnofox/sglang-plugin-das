@@ -274,6 +274,7 @@ def test_qwen38_v1_pd_uses_native_storage(name):
 
 
 def test_qwen4_35b_bf16_and_slimquant_release(tmp_path):
+    decode_impl = "SGLANG_HCU_QSA_DECODE_IMPL"
     cfg = _bf16_config()
     cfg["text_config"].update(hidden_size=2048, num_experts=256)
     for model_type in ["qwen4_exp", "qwen4_moe"]:
@@ -283,8 +284,13 @@ def test_qwen4_35b_bf16_and_slimquant_release(tmp_path):
         name, recipe = recipes.select_recipe(str(tmp_path), args)
         assert name == "qwen4-35b-a3b-bf16.yaml"
         assert recipe["env"]["SGLANG_ROCM_USE_AITER_MOE"] == "1"
+        env, sources = recipes.resolve(recipe, args, inherited={})
+        assert (env[decode_impl], sources[decode_impl]) == ("native-paged", "default")
+        env, sources = recipes.resolve(recipe, args, inherited={decode_impl: "triton"})
+        assert (env[decode_impl], sources[decode_impl]) == ("triton", "explicit")
     cfg["compression_config"] = {"quant_method": "slimquant_w8a8"}
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     name, recipe = recipes.select_recipe(str(tmp_path), args)
     assert name == "qwen38-flash-next-channel-int8.yaml"
     assert recipe["env"]["W8A8_SUPPORT_METHODS"] == "3"
+    assert decode_impl not in recipe["env"]
