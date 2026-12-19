@@ -76,6 +76,8 @@
 - [2026-12-17 SGLang 1.0.0 的 GLM 分离与 KVStorage](#2026-12-17-sglang-100-的-glm-分离与-kvstorage)
 - [2026-12-18 Qwen4-35B BF16 PLE 启动默认值](#2026-12-18-qwen4-35b-bf16-ple-启动默认值)
 
+- [2026-12-18 DSA backend get_schedule 1.0.0 兼容](#2026-12-18-dsa-backend-get_schedule-100-兼容)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7473,3 +7475,13 @@ Adapter 和其他模型的启动默认值保持不变。
 单卡 gfx938 的 FLUX.2-klein-9B 启用残差门控、带或不带残差的 AdaLN、单流 Q/K RMSNorm 和 VAE ResNet GroupNorm + SiLU。融合入口保持 BF16 中间舍入，并按布局和形状逐位比较后启用。AdaLN 在至少 1024 行且所有指针满足 16 B 对齐时使用 `dwordx4`，小形状和仅 8 B 对齐的输入使用 `dwordx2`。VAE 非连续布局回到原生。HIP 源码随 wheel 打包，运行时由现有容器中的 `hipcc` 编译，失败时沿原调用链回退。
 
 早期隔离实验使用社区 SGLang 1.0.0、BW1101 gfx938、BF16、单卡 eager、1024×1024、4 步。各配置 15 次，基线、联合 8 B 和联合 16 B 混合版 HTTP 中位数分别为 1750.91、1686.94、1684.31 ms，同提示词和轮次的 JPEG SHA-256 一致。16 B 算子对拍覆盖五种行数、四种输入种子和有无残差。该性能数据来自隔离实验，验证范围集中于单卡 eager。
+
+## 2026-12-18 DSA backend get_schedule 1.0.0 兼容
+
+承接 GLM-5.2-Channel-INT4-w4a8 起服。现象：DSA backend 构造阶段报 `TypeError: 'NoneType' object is not callable`，堆栈为 `current_dsa/backend.py` 的 `_validate_flashmla_sparse_q8_backend(mixed_chunk_enabled=get_schedule().enable_mixed_chunk, ...)`。
+
+- 原因：`current_dsa/backend.py` 用 `get_schedule = getattr(native, "get_schedule", None)` 从 `dsa_backend` 取跨版本符号；SGLang 1.0.0 的 `dsa_backend` 不再 re-export `get_schedule`（该函数在 `sglang.srt.runtime_context`），取到 None 后调用即崩。
+- 修改：`hcu_sglang/layers/attention/current_dsa/backend.py` 补 fallback——`native` 无 `get_schedule` 时从 `sglang.srt.runtime_context` 导入，保证 compat 符号解析到可调用对象。
+- 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_get_schedule_compat_symbol_resolves`，断言 `B.get_schedule` 可调用。
+- 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
+- 未验证：DSA backend 构造全链路及 GLM-5.2 INT4 全链路精度。
