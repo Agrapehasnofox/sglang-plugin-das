@@ -78,6 +78,144 @@ class LayerMoeFixTests(unittest.TestCase):
         scheme.process_weights_after_loading(layer)
         self.assertIs(layer.w13_weight, original)
 
+    def _qwen4_int8_layer(self, backend, *, asm=False, eligible=True):
+        from compressed_tensors.quantization import QuantizationStrategy as S
+        scheme = C.CompressedTensorsW8A8Int8MoE(
+            SimpleNamespace(strategy=S.CHANNEL), SimpleNamespace(strategy=S.TOKEN, dynamic=True)
+        )
+        self.assertFalse(scheme._qwen4_moe_c)
+        layer = torch.nn.Module()
+        layer.top_k = layer.num_experts = 2
+        layer.moe_runner_config = SimpleNamespace(
+            top_k=2, apply_router_weight_on_input=False, activation="silu", is_gated=True
+        )
+        scheme.create_weights(layer, 2, 2048, 256, torch.bfloat16, weight_loader=Mock())
+        scheme._probe_hcu_aiter_int8_noshuffle = Mock(return_value=asm)
+        with (
+            patch.object(scheme, "_can_use_qwen4_moe_c", return_value=eligible),
+            patch.object(C, "get_moe_runner_backend", return_value=backend),
+            patch.object(C, "MoeRunner", side_effect=lambda kind, cfg: SimpleNamespace(runner_backend=kind, run=Mock())),
+        ):
+            scheme.create_moe_runner(layer, layer.moe_runner_config)
+        return scheme, layer
+
+    def test_qwen4_int8_moe_c_requires_explicit_aiter_without_asm(self):
+        B = C.MoeRunnerBackend
+        for backend, asm, eligible, chosen, packed in (
+            (B.AITER, False, True, B.AITER, True),
+            (B.AITER, True, True, B.AITER, False),
+            (B.AITER, False, False, B.TRITON, False),
+            (B.AUTO, False, True, B.TRITON, False),
+            (B.TRITON, False, True, B.TRITON, False),
+        ):
+            with self.subTest(backend=backend, asm=asm, eligible=eligible):
+                scheme, _ = self._qwen4_int8_layer(backend, asm=asm, eligible=eligible)
+                self.assertEqual(scheme.runner.runner_backend, chosen)
+                self.assertIs(scheme._qwen4_moe_c, packed)
+
+    def test_qwen4_int8_moe_c_in_place_postload_restore_and_reload(self):
+        scheme, layer = self._qwen4_int8_layer(C.MoeRunnerBackend.AITER)
+        names = ("w13_weight", "w2_weight")
+        params = [getattr(layer, name) for name in names]
+        pointers = [w.data_ptr() for w in params]
+        loaders = [w.weight_loader for w in params]
+
+        def check_storage(packed):
+            self.assertIs(layer._aiter_w8a8_int8_moe_c_weight_layout, packed)
+            for name, param, pointer, loader in zip(names, params, pointers, loaders):
+                self.assertIs(getattr(layer, name), param)
+                self.assertEqual(param.data_ptr(), pointer)
+                self.assertIs(param.weight_loader, loader)
+                self.assertFalse(hasattr(param, "_hcu_aiter_moe_c_shuffled"))
+
+        generator = torch.Generator().manual_seed(142)
+        for _ in range(2):
+            originals = [torch.randint(-128, 128, w.shape, dtype=torch.int8, generator=generator) for w in params]
+            for w, original in zip(params, originals):
+                w.copy_(original)
+            scheme.process_weights_after_loading(layer)
+            check_storage(True)
+            packed = [w.clone() for w in params]
+            scheme.process_weights_after_loading(layer)
+            check_storage(True)
+            for w, expected, original in zip(params, packed, originals):
+                self.assertFalse(torch.equal(w, original))
+                torch.testing.assert_close(w, expected)
+            for _ in range(2):
+                scheme.restore_weights_before_loading(layer)
+                check_storage(False)
+                for w, original in zip(params, originals):
+                    torch.testing.assert_close(w, original)
+
+    def test_qwen4_int8_moe_c_dispatch_uses_loaded_weights(self):
+        scheme, layer = self._qwen4_int8_layer(C.MoeRunnerBackend.AITER)
+        dispatch = SimpleNamespace(
+            hidden_states=torch.ones(1, 2048, dtype=torch.bfloat16),
+            topk_output=(torch.tensor([[0.75, 0.25]]), torch.tensor([[0, 1]], dtype=torch.int32), None),
+        )
+        with self.assertRaisesRegex(RuntimeError, "weights are not ready"):
+            scheme.apply_weights(layer, dispatch)
+        scheme.runner.run.assert_not_called()
+        scheme.process_weights_after_loading(layer)
+        output = scheme.apply_weights(layer, dispatch)
+        self.assertIs(output, scheme.runner.run.return_value)
+        scheme.runner.run.assert_called_once()
+        request, info = scheme.runner.run.call_args.args
+        self.assertIs(request, dispatch)
+        self.assertIs(info.layer, layer)
+        self.assertTrue(info.moe_c_weight_layout)
+        self.assertTrue(info.require_moe_c)
+        self.assertIs(info.w13_weight, layer.w13_weight)
+        self.assertIs(info.w2_weight, layer.w2_weight)
+        self.assertIs(info.w13_scale, layer.w13_weight_scale)
+        self.assertIs(info.w2_scale, layer.w2_weight_scale)
+        self.assertIsNone(info.a13_scale)
+        self.assertIsNone(info.a2_scale)
+        scheme.restore_weights_before_loading(layer)
+        with self.assertRaisesRegex(RuntimeError, "weights are not ready"):
+            scheme.apply_weights(layer, dispatch)
+        scheme.runner.run.assert_called_once()
+
+    def test_qwen4_int8_moe_c_does_not_consume_an_unshuffled_config(self):
+        from aiter import moe
+        from hcu_sglang.layers.moe import aiter_w4a8 as runner
+
+        scheme, layer = self._qwen4_int8_layer(C.MoeRunnerBackend.AITER)
+        scheme.process_weights_after_loading(layer)
+        info = runner.get_aiter_w8a8_int8_quant_info(layer)
+        inp = SimpleNamespace(
+            hidden_states=torch.ones(4, 2048, dtype=torch.bfloat16),
+            topk_ids=torch.zeros(4, 2, dtype=torch.int32),
+        )
+        asm = SimpleNamespace(
+            solution_type=moe.MoeSolutionType.ASM,
+            quant_type=moe.MoeQuantType.W8A8,
+            need_shuffle=False,
+        )
+        with patch.object(moe, "get_aiter_moe_config", return_value=(True, asm)) as select:
+            self.assertIs(runner._get_w8a8_moe_config(inp, info, layer.moe_runner_config), asm)
+            info.require_moe_c = True
+            with self.assertRaisesRegex(RuntimeError, "shuffled AITER moe_c"):
+                runner._get_w8a8_moe_config(inp, info, layer.moe_runner_config)
+            self.assertEqual(select.call_args.kwargs["spec_sol_type"], moe.MoeSolutionType.MOE_C)
+
+    def test_qwen4_int8_moe_c_matches_aiter_layout(self):
+        try:
+            from aiter.ops.shuffle import moe_layout_shuffle_gemm2
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"aiter", "aiter.ops", "aiter.ops.shuffle"}:
+                raise
+            self.skipTest("requires the AITER reference shuffle")
+        scheme, layer = self._qwen4_int8_layer(C.MoeRunnerBackend.AITER)
+        generator = torch.Generator().manual_seed(143)
+        params = (layer.w13_weight, layer.w2_weight)
+        for w in params:
+            w.random_(-128, 128, generator=generator)
+        expected = [moe_layout_shuffle_gemm2(w.clone()).view_as(w) for w in params]
+        scheme.process_weights_after_loading(layer)
+        for w, reference in zip(params, expected):
+            torch.testing.assert_close(w, reference)
+
     def test_int8_deepgemm_postload_produces_both_layouts_for_real_dispatch_consumer(self):
         from hcu_sglang.layers.moe import deepep_int8 as I, deepep_fp8 as F, deepep_current as D
         from hcu_sglang.layers.quantization import hcu_deepgemm_w8a8_utils as W

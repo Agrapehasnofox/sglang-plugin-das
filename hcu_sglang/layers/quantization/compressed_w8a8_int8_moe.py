@@ -51,6 +51,7 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
     def __init__(self, weight_quant, input_quant):
         self.weight_quant = weight_quant
         self.input_quant = input_quant
+        self._qwen4_moe_c = False
 
         per_channel = (
             self.weight_quant.strategy == QuantizationStrategy.CHANNEL
@@ -285,7 +286,7 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
             else:
                 logger.info(
                     "No matching HCU AITER INT8 no-shuffle ASM config for "
-                    "E=%s N1=%s N2=%s K=%s topk=%s; using legacy INT8 MoE path",
+                    "E=%s N1=%s N2=%s K=%s topk=%s",
                     E,
                     N1,
                     N2,
@@ -308,6 +309,78 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
             setattr(layer, _HCU_AITER_INT8_NOSHUFFLE_ATTR, False)
         return False
 
+    def _can_use_qwen4_moe_c(self, layer: torch.nn.Module) -> bool:
+        shape = self._int8_moe_lookup_shape(layer)
+        if (
+            not _is_hcu
+            or shape != (256, 512, 2048, 2048, 8)
+            or not get_moe_a2a_backend().is_none()
+            or getattr(layer, "use_int8_w8a8_deepgemm", False)
+        ):
+            return False
+        from sglang.srt.runtime_context import get_lora, get_parallel, process_model_config
+        from hcu_sglang.utils.detection import get_gcn_arch
+
+        parallel = get_parallel()
+        cfg = self.moe_runner_config
+        if (
+            (parallel.tp_size, parallel.moe_tp_size, parallel.moe_ep_size) != (2, 2, 1)
+            or parallel.dp_size != 1
+            or get_lora().enable_lora
+            or not cfg.is_gated
+            or cfg.activation != "silu"
+            or cfg.no_combine
+            or cfg.apply_router_weight_on_input
+            or get_gcn_arch().split(":", 1)[0] not in ("gfx936", "gfx938")
+        ):
+            return False
+        model = process_model_config()
+        text = getattr(model.hf_config, "text_config", model.hf_config)
+        if (
+            getattr(text, "source_model_type", None) != "qwen4_moe"
+            or model.dtype != torch.bfloat16
+        ):
+            return False
+        from aiter.moe import MoeQuantType, MoeSolutionType, get_aiter_moe_config
+
+        experts, gate_up, down, hidden, top_k = shape
+        try:
+            ok, config = get_aiter_moe_config(
+                M=1, E=experts, N1=gate_up, N2=down, K=hidden, top_k=top_k,
+                block_size=0, dtype=torch.bfloat16, quant_type=MoeQuantType.W8A8,
+                activation="silu", spec_sol_type=MoeSolutionType.MOE_C,
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            return False
+        return bool(
+            ok and config is not None
+            and config.solution_type == MoeSolutionType.MOE_C
+            and config.quant_type == MoeQuantType.W8A8
+            and config.need_shuffle
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def _set_moe_c_layout(layer: torch.nn.Module, packed: bool) -> None:
+        if getattr(layer, "_aiter_w8a8_int8_moe_c_weight_layout", False) == packed:
+            return
+        for w in (layer.w13_weight, layer.w2_weight):
+            e, n, k = w.shape
+            if packed:
+                tiles = w.view(e, n // 16, 16, k // 64, 4, 16)
+                ordered = tiles.permute(0, 3, 1, 4, 2, 5)
+            else:
+                tiles = w.view(e, k // 64, n // 16, 4, 16, 16)
+                ordered = tiles.permute(0, 2, 4, 1, 3, 5)
+            w.copy_(ordered.contiguous().view_as(w))
+        layer._aiter_w8a8_int8_moe_c_weight_layout = packed
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._qwen4_moe_c:
+            self._set_moe_c_layout(layer, False)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "use_int8_w8a8_deepgemm", False):
             from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import (
@@ -318,12 +391,14 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
             return
 
         self._normalize_weight_scales(layer)
-        if self._should_use_hcu_aiter_int8_noshuffle(layer):
+        if self._qwen4_moe_c or self._should_use_hcu_aiter_int8_noshuffle(layer):
             from hcu_sglang.layers.moe.aiter_w4a8 import (
                 process_weights_after_loading_aiter_w8a8_int8,
             )
 
             process_weights_after_loading_aiter_w8a8_int8(layer)
+            if self._qwen4_moe_c:
+                self._set_moe_c_layout(layer, True)
             return
         # HCU DeepSeek channel W8A8 has no matching no-shuffle ASM table.
         # The shuffled aiter_moe fallback is numerically wrong; Triton uses
@@ -345,11 +420,17 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         self.moe_runner_config = moe_runner_config
         moe_runner_backend = get_moe_runner_backend()
         use_noshuffle = self._should_use_hcu_aiter_int8_noshuffle(layer)
+        self._qwen4_moe_c = (
+            moe_runner_backend.is_aiter() and not use_noshuffle
+            and self._can_use_qwen4_moe_c(layer)
+        )
+        if self._qwen4_moe_c and getattr(layer, "layer_id", None) == 0:
+            logger.info("Using Qwen4 TP2 INT8 AITER moe_c with a single weight layout")
         if moe_runner_backend.is_auto():
             moe_runner_backend = (
                 MoeRunnerBackend.AITER if use_noshuffle else MoeRunnerBackend.TRITON
             )
-        elif moe_runner_backend.is_aiter() and not use_noshuffle:
+        elif moe_runner_backend.is_aiter() and not (use_noshuffle or self._qwen4_moe_c):
             # Explicit aiter without a matching no-shuffle table: keep the
             # legacy apply path (aiter_moe + shuffled weights), which uses a
             # Triton MoeRunner placeholder like the pre-Flash-Next INT8 code.
@@ -374,7 +455,7 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         topk_weights, topk_ids, router_logits = dispatch_output.topk_output
 
         if (
-            self._should_use_hcu_aiter_int8_noshuffle(layer)
+            (self._qwen4_moe_c or self._should_use_hcu_aiter_int8_noshuffle(layer))
             and self.runner.runner_backend.is_aiter()
         ):
             from hcu_sglang.layers.moe.aiter_w4a8 import (
@@ -382,6 +463,10 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
             )
 
             quant_info = get_aiter_w8a8_int8_quant_info(layer)
+            if self._qwen4_moe_c:
+                if not quant_info.moe_c_weight_layout:
+                    raise RuntimeError("Qwen4 INT8 moe_c weights are not ready")
+                quant_info.require_moe_c = True
             combine_input = self.runner.run(dispatch_output, quant_info)
             if bias is not None:
                 return StandardCombineInput(

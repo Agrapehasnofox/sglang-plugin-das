@@ -7507,3 +7507,11 @@ Adapter 和其他模型的启动默认值保持不变。
 - 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_q8kv8_env_fields_are_registered`，校验两个字段注册且默认 False。
 - 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
 - 未验证：Q8KV8 prefill 实际命中及 GLM-5.2 INT4 全链路精度。
+
+## 2026-12-19 Qwen4-35B-A3B SlimQuant INT8 TP2 专家权重
+
+SGLang 1.0.0 在 gfx936 和 gfx938 上显式选择 AITER，使用 BF16 激活、动态逐 token 量化、标准 TP2 分发、EP1、DP1、SiLU 且关闭 LoRA 时，优先匹配免重排 ASM。未命中 ASM 后，仅对 Qwen4 的 256 个专家、每卡中间维度 256、隐藏维度 2048、top-k 8 探测 AITER `moe_c`。其他形状及后端沿用原有选择。
+
+旧路径在首次前向时给每层 W13 和 W2 分别附加 256 和 128 MiB 的重排缓存。新路径在加载后逐矩阵重排并写回原存储，保留参数对象、地址和加载器。重新加载前恢复原布局。各批次固定使用同一布局，缺少匹配配置时明确报错，避免其他内核误读权重。
+
+使用海光 Qwen4-35B-A3B-channel-w8a8-slimquant 验证。两种卡型的单层同输入对比覆盖 1、4、48、192、2048 和 4096 行，输出与原 AITER 路径逐元素一致，恢复后的权重与原始字节一致。BW1000 64G 和 BW1100 96G 均以 `--mem-fraction-static 0.90` 完成图捕获和文本生成，保留 EAGLE 3/1/4。测试覆盖参数恢复和重复加载，未验证在线热更新、144G、全量精度或吞吐。

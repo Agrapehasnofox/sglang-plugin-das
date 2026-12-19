@@ -240,7 +240,10 @@ def _get_w8a8_moe_config(runner_input, quant_info, runner_config):
     )
     top_k = runner_input.topk_ids.shape[1]
     activation = str(runner_config.activation)
+    require_moe_c = getattr(quant_info, "require_moe_c", False)
     cache_key = (hidden_states.shape[0], top_k, hidden_states.dtype, activation)
+    if require_moe_c:
+        cache_key += ("moe_c",)
     cached = quant_info.moe_config_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -267,11 +270,23 @@ def _get_w8a8_moe_config(runner_input, quant_info, runner_config):
         "quant_type": quant_type,
         "activation": activation,
     }
-    try:
-        status, moe_config = get_aiter_moe_config(**config_kwargs)
-    except TypeError:
-        config_kwargs.pop("activation")
-        status, moe_config = get_aiter_moe_config(**config_kwargs)
+    if require_moe_c:
+        status, moe_config = get_aiter_moe_config(
+            **config_kwargs, spec_sol_type=MoeSolutionType.MOE_C
+        )
+        if (
+            not status
+            or moe_config is None
+            or moe_config.solution_type != MoeSolutionType.MOE_C
+            or not moe_config.need_shuffle
+        ):
+            raise RuntimeError(f"Qwen4 INT8 needs a shuffled AITER moe_c config: {config_kwargs}")
+    else:
+        try:
+            status, moe_config = get_aiter_moe_config(**config_kwargs)
+        except TypeError:
+            config_kwargs.pop("activation")
+            status, moe_config = get_aiter_moe_config(**config_kwargs)
     if os.environ.get("PRINT_MOE_ARGS", "0") == "1":
         print(f"AITER W8A8 MoE args: moe_config={moe_config}, {config_kwargs}", flush=True)
     if not status:
