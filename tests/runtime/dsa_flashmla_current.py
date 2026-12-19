@@ -48,6 +48,15 @@ class FlashMlaCurrentTests(unittest.TestCase):
     def test_get_schedule_compat_symbol_resolves(self):
         self.assertTrue(callable(B.get_schedule))
 
+    def test_flashmla_q8_validation_drops_removed_mixed_chunk_arg(self):
+        tree = ast.parse(Path(B.__file__).read_text(encoding="utf-8"))
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_validate_flashmla_sparse_q8_backend":
+                found = True
+                self.assertNotIn("mixed_chunk_enabled", {kw.arg for kw in node.keywords})
+        self.assertTrue(found, "_validate_flashmla_sparse_q8_backend call not found")
+
 
 class DsaTopkCurrentTests(unittest.TestCase):
     def test_hcu_paged_v2_opt_in_reaches_graph_metadata_producer(self):

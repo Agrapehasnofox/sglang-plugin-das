@@ -78,6 +78,8 @@
 
 - [2026-12-18 DSA backend get_schedule 1.0.0 兼容](#2026-12-18-dsa-backend-get_schedule-100-兼容)
 
+- [2026-12-18 DSA backend mixed_chunk_enabled 1.0.0 兼容](#2026-12-18-dsa-backend-mixed_chunk_enabled-100-兼容)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7483,5 +7485,13 @@ Adapter 和其他模型的启动默认值保持不变。
 - 原因：`current_dsa/backend.py` 用 `get_schedule = getattr(native, "get_schedule", None)` 从 `dsa_backend` 取跨版本符号；SGLang 1.0.0 的 `dsa_backend` 不再 re-export `get_schedule`（该函数在 `sglang.srt.runtime_context`），取到 None 后调用即崩。
 - 修改：`hcu_sglang/layers/attention/current_dsa/backend.py` 补 fallback——`native` 无 `get_schedule` 时从 `sglang.srt.runtime_context` 导入，保证 compat 符号解析到可调用对象。
 - 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_get_schedule_compat_symbol_resolves`，断言 `B.get_schedule` 可调用。
+
+## 2026-12-18 DSA backend mixed_chunk_enabled 1.0.0 兼容
+
+承接 GLM-5.2-Channel-INT4-w4a8 起服。现象：DSA backend 构造阶段报 `TypeError: _validate_flashmla_sparse_q8_backend() got an unexpected keyword argument 'mixed_chunk_enabled'`。
+
+- 原因：SGLang 1.0.0 的 `_validate_flashmla_sparse_q8_backend`（`dsa_backend.py:595`）已移除 `mixed_chunk_enabled` 参数；`enable_mixed_chunk` 相关校验在 1.0.0 的 `dsa_backend` 中已整体移除（无等价替代）。
+- 修改：`hcu_sglang/layers/attention/current_dsa/backend.py` 删除 `_validate_flashmla_sparse_q8_backend` 调用里的 `mixed_chunk_enabled` 实参。
+- 回归：`tests/runtime/dsa_flashmla_current.py` 新增 `test_flashmla_q8_validation_drops_removed_mixed_chunk_arg`，AST 检查该调用不再传 `mixed_chunk_enabled`。
 - 验证：`py_compile` 通过；S5 上 GLM-5.2 INT4 起服到 ready。
 - 未验证：DSA backend 构造全链路及 GLM-5.2 INT4 全链路精度。
