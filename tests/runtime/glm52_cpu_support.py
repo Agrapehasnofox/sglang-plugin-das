@@ -48,6 +48,12 @@ def isolated_runtime():
     # __path__=[] so the real modules cannot resolve. Both stay False so the
     # fp8 CP-router gate stays off exactly as before d8fe17f.
     detection.is_hcu_native_fp8_supported = lambda: False
+    # deepseek_gate (since 869c98c0) imports the GLM-5 next policy too; the same stub
+    # package cannot resolve it. The tests' models are not GLM-5.3 Flash channel-FP8.
+    module('hcu_sglang.glm5_next_policy').is_glm5_flash_channel_fp8 = lambda config, quant_config: False
+    # deepseek_nextn.methods.model asks the same policy whether a model is a GLM-5 next one
+    # before its eh-norm scope; these tests' models are glm_moe_dsa / deepseek_v3.
+    module('hcu_sglang.glm5_next_policy').is_glm5_next_hcu = lambda config: False
     module('hcu_sglang.layers.rotary')._glm53_fp8_model = lambda config: False
     compat = module('hcu_sglang.models.deepseek.current_v4.hcu_backend.compat')
     compat.is_hcu = lambda: True

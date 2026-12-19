@@ -9,6 +9,8 @@ from pathlib import Path
 from hcu_sglang.models.deepseek.deepseek_common import constants as C
 from hcu_sglang.models.deepseek.deepseek_common.methods._runtime import *  # noqa: F403
 
+from sglang.srt.models.deepseek_common import deepseek_weight_loader as _upstream_loader
+
 
 @lru_cache(maxsize=8)
 def _glm53_fp8_config_matches(path, size, mtime_ns):
@@ -107,6 +109,42 @@ def _glm53_fp8_channel_kv_weight(owner, self_attn, weight, weight_scale, is_next
     except (AttributeError, OSError, TypeError, ValueError):
         return False
     return _glm53_fp8_config_matches(str(config_path), stat.st_size, stat.st_mtime_ns)
+
+
+def load_fused_indexer_wk(name, loaded_weight, params_dict, pending, quant_config):
+    """Upstream's fused indexer loader, which dequantizes a block-scaled fp8 wk only.
+
+    A channel-quantized checkpoint (the GLM-5.x Channel-FP8 ones) keeps wk with one scale per
+    output row, ``[out, 1]``. That pair is dequantized row by row here and written into the top
+    rows of the fused parameter, the way upstream writes a bf16 wk; every other tensor stays
+    upstream's.
+    """
+    if ".indexer.wk." in name:
+        fused_name = name.rsplit(".indexer.", 1)[0] + ".indexer.wk_weights_proj.weight"
+        entry = pending.get(fused_name)
+        is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
+        if entry is not None and len(entry) == 1:
+            weight, scale = (
+                (entry.get("weight"), loaded_weight)
+                if is_scale
+                else (loaded_weight, entry.get("scale"))
+            )
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.dtype == torch.float8_e4m3fn
+                and isinstance(scale, torch.Tensor)
+                and scale.dim() == 2
+                and tuple(scale.shape) == (weight.shape[0], 1)
+            ):
+                pending.pop(fused_name)
+                wk_bf16 = (weight.to(torch.float32) * scale.to(torch.float32)).to(
+                    params_dict[fused_name].dtype
+                )
+                params_dict[fused_name].data[: wk_bf16.shape[0]].copy_(wk_bf16)
+                return True
+    return _upstream_loader._load_fused_indexer_wk(
+        name, loaded_weight, params_dict, pending, quant_config
+    )
 
 
 def do_load_weights(
@@ -221,7 +259,7 @@ def do_load_weights(
                 # helper returns True once it has consumed the shard.
                 if (
                     ".indexer.wk." in name or ".indexer.weights_proj." in name
-                ) and _load_fused_indexer_wk(
+                ) and load_fused_indexer_wk(
                     name,
                     loaded_weight,
                     params_dict,

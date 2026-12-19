@@ -14,6 +14,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 class FlashMlaCurrentTests(unittest.TestCase):
     def test_scheduler_object_from_live_metadata_reaches_attention(self):
         backend=object.__new__(B.DeepseekSparseAttnBackend)
+        # What __init__ leaves on a backend without the HCU kpool FP8 decode gather.
+        backend._hcu_kpool_decode_gather=None
         backend.flashmla_kv_num_q_heads=64;backend.dsa_index_topk=2;backend.physical_page_size=64;backend.kv_cache_dim=4;backend.dsa_kv_cache_store_fp8=True;backend._hcu_flashmla_decode_h16_enabled=False
         made=[];calls=[]
         def metadata(**kwargs):

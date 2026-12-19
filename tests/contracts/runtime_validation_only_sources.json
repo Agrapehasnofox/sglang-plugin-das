@@ -282,11 +282,11 @@
       "source": "python/sglang/srt/layers/attention/hcu_mla_backend.py",
       "owned": "hcu_sglang/layers/attention/hcu_mla_backend.py",
       "source_ast_sha256": "3443ae01c2e8e10c5cf54da695467192e80d38255b259312ab8f94d12e1dabcd",
-      "owned_ast_sha256": "7cec621ce5143f0d3abd7852656db0059f59dca8a99f16452c736efa9d216f73",
+      "owned_ast_sha256": "598d8c65034396189852d95354e7e8f1a0a3e88d420ba637749bc99ee1293cc6",
       "callers": [
         "hcu_sglang/layers/attention/hcu_mla_registry.py"
       ],
-      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
+      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: read the page size from the runner, where the host resolves it."
     },
     {
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",

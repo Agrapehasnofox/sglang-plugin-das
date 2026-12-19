@@ -19,9 +19,10 @@ class GlmAttentionRegistryTests(unittest.TestCase):
             )
         )
         selected = object()
+        # The registry asks the GLM-5 next policy (since 869c98c0); the device and the model
+        # type it used to ask are no longer consulted here.
         with (
-            patch.object(registry, "is_hcu", return_value=True),
-            patch.object(registry, "is_glm5_next_hcu", return_value=True),
+            patch.object(registry, "use_glm5_native_dsa", return_value=True),
             patch(
                 "hcu_sglang.layers.attention.glm5_next.dsa_backend.NativeSparseAttnBackend",
                 return_value=selected,
@@ -30,10 +31,7 @@ class GlmAttentionRegistryTests(unittest.TestCase):
             self.assertIs(registry.around_create_dsa_backend(Mock(), runner), selected)
             backend.assert_called_once_with(runner)
         original = Mock(return_value="native")
-        with (
-            patch.object(registry, "is_hcu", return_value=True),
-            patch.object(registry, "is_glm5_next_hcu", return_value=False),
-        ):
+        with patch.object(registry, "use_glm5_native_dsa", return_value=False):
             self.assertEqual(registry.around_create_dsa_backend(original, runner), "native")
         original.assert_called_once_with(runner)
 

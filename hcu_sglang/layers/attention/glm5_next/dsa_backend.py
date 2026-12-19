@@ -3555,12 +3555,8 @@ class NativeSparseAttnBackend(
             # disable for MTP
             self.dsa_kv_cache_store_fp8
             and self.dsa_prefill_impl == "flashmla_sparse"
-            and forward_mode
-            in (
-                ForwardMode.EXTEND,
-                ForwardMode.MIXED,
-                ForwardMode.SPLIT_PREFILL,
-            )
+            # SGLang 1.0 has no SPLIT_PREFILL: a prefill batch is EXTEND or MIXED.
+            and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
         else:

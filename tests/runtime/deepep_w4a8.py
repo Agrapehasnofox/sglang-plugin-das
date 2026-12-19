@@ -351,6 +351,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
         normal = object.__new__(d._DeepEPDispatcherImplNormal)
         normal.num_experts = 16
         normal.async_finish = False
+        # Constructor state since #312: None keeps whatever runner backend the model runs with.
+        normal.runner_backend = None
         normal.set_deepep_dispatcher_dtype = Mock()
         dispatcher._normal_dispatcher = normal
         layer = SimpleNamespace(

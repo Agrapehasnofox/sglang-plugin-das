@@ -40,7 +40,8 @@ class DsaDsparkCurrentTests(unittest.TestCase):
             stack.enter_context(patch.object(K,'is_hcu_gfx936',return_value=False))
             stack.enter_context(patch.object(K,'is_hcu_native_fp8_supported',return_value=fp8))
             stack.enter_context(patch.dict(os.environ,{'SGLANG_DSA_HCU_INT8_INDEX_K_CACHE':'0'}))
-            pool=N.DSATokenToKVPool(size=128,page_size=64,kv_lora_rank=4,dtype=torch.float8_e4m3fn,qk_rope_head_dim=4,layer_num=3,device='cpu',index_head_dim=128,enable_memory_saver=False,kv_cache_dim=8,start_layer=4,end_layer=7,index_buf_size=128,index_kpool=2 if compress else 1,index_kpool_compress=compress,tail_extra_slots=1,max_running_requests=2,indexer_layer_ids=[6,4],dcp_replicated=True)
+            # Since #301 an HCU DSA pool pages 64 * index_kpool tokens: a compressed pool (kpool 2) takes 128.
+            pool=N.DSATokenToKVPool(size=128,page_size=128 if compress else 64,kv_lora_rank=4,dtype=torch.float8_e4m3fn,qk_rope_head_dim=4,layer_num=3,device='cpu',index_head_dim=128,enable_memory_saver=False,kv_cache_dim=8,start_layer=4,end_layer=7,index_buf_size=128,index_kpool=2 if compress else 1,index_kpool_compress=compress,tail_extra_slots=1,max_running_requests=2,indexer_layer_ids=[6,4],dcp_replicated=True)
         return pool
 
     def test_current_constructor_owns_compact_layers_pages_and_compress_tails(self):

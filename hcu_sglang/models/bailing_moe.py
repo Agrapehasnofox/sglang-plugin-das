@@ -147,6 +147,11 @@ def replacement_sparse_moe_init(original_fn, self, *args, **kwargs):
         routed_scaling_factor=self.routed_scaling_factor,
         prefix=add_prefix("experts", prefix),
     )
+    # The rebuilt TopK and experts are bound again, as the host's own init does.
+    self.topk.bind_runner_backend(
+        self.experts.runner_backend,
+        routing_method_type=self.experts.routing_method_type,
+    )
     if hasattr(self, "shared_experts"):
         delattr(self, "shared_experts")
     self.num_shared_experts = 0

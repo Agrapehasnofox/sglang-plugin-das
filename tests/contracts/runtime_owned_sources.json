@@ -363,7 +363,7 @@
       "target": "hcu_sglang/layers/attention/glm5_next/dsa_backend.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/dsa_backend.py",
       "source_sha256": "9cbf93216b537f00cbe5a01e58c979ae0df6f04d94db68bd4eee3e7fce58cd04",
-      "target_sha256": "f6a166299adc67966be5cf3163f10a29469011c4da845450400ca008f815702d",
+      "target_sha256": "03bcef7d5cff6f2bbe91c4e37dee821b7914bb48fdc63737bd77d14a2e910500",
       "reverse_replacements": [
         [
           "        from hcu_sglang.layers.attention.dsa_page import physical_page_size\n\n        config = model_runner.model_config.hf_config\n        self.dsa_index_kpool = get_dsa_index_kpool(getattr(config, \"text_config\", None) or config)\n        self.real_page_size = physical_page_size(model_runner.page_size, self.dsa_index_kpool)",
@@ -535,6 +535,11 @@
           "@torch.compile\ndef _compiled_cat(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:\n",
           "class TopkTransformMethod(IntEnum):\n    # Transform topk indices to indices to the page table (page_size = 1)\n    PAGED = auto()\n    # Transform topk indices to indices to ragged kv (non-paged)\n    RAGGED = auto()\n\n\n@torch.compile\ndef _compiled_cat(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:\n",
           "once"
+        ],
+        [
+          "            # SGLang 1.0 has no SPLIT_PREFILL: a prefill batch is EXTEND or MIXED.\n            and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)\n",
+          "            and forward_mode\n            in (\n                ForwardMode.EXTEND,\n                ForwardMode.MIXED,\n                ForwardMode.SPLIT_PREFILL,\n            )\n",
+          "once"
         ]
       ],
       "source_header_lines": [],
@@ -645,7 +650,7 @@
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/indexer.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/kpool/indexer.py",
       "source_sha256": "11b95842a038ae37ae260566f82ef7ab7db67c87cd98d6382a96e32116b87368",
-      "target_sha256": "81d4fd11c0c0bb8885cc112c1dc40ef3679d4d4d34a67fd022b318776469e8a2",
+      "target_sha256": "909e2d6557a077d906e4a2b8c3730b210b6e17bd9b1217d26f80fd339d7ebe24",
       "reverse_replacements": [
         [
           "from sglang.srt.environ import envs\nfrom sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64\nfrom sglang.srt.layers import deep_gemm_wrapper\n",
@@ -750,6 +755,31 @@
         [
           "            from hcu_sglang.layers.attention.glm5_next.triton_kernel import act_quant\n",
           "            from sglang.srt.layers.attention.glm5_next.triton_kernel import act_quant\n",
+          "once"
+        ],
+        [
+          "        # (2) Run tail/compress on the alt stream while the current stream\n        # prepares the platform-specific query representation and head-gate\n        # weights for paged top-k (INT8 on HCU, FP8 elsewhere). The compressed\n        # index-K cache is INT8 with an FP32 scale on HCU (the kpool kernels\n        # quantize to int8), and lightop's paged logits takes an int8 query for\n        # it whichever of the two schedulings runs; a bf16 query is refused.\n        if enable_dual_stream:\n            current_stream = torch.cuda.current_stream()\n            self.alt_stream.wait_stream(current_stream)\n            if return_indices:\n                if is_hcu():\n                    q_index, q_scale = per_token_quant_int8(query)\n                    weights = self._get_logits_head_gate(x, q_scale)\n                else:\n                    q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "        # (2) Run tail/compress on the alt stream while the current stream\n        # prepares the platform-specific query representation and head-gate\n        # weights for paged top-k (BF16 on HCU, FP8 elsewhere).\n        if enable_dual_stream:\n            current_stream = torch.cuda.current_stream()\n            self.alt_stream.wait_stream(current_stream)\n            if return_indices:\n                if is_hcu():\n                    q_index = query\n                    weights = self._get_bf16_logits_head_gate(x)\n                else:\n                    q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "once"
+        ],
+        [
+          "            if is_hcu():\n                if overlap_prefill:\n                    q_index, weights = self._prepare_hcu_prefill_q_and_logits_head_gate(\n                        query, x\n                    )\n                else:\n                    # INT8 for the paged logits, as in the sequential branch below.\n                    q_index, q_scale = per_token_quant_int8(query)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "            if is_hcu():\n                q_index = query\n                weights = self._get_bf16_logits_head_gate(x)\n                if overlap_prefill:\n                    q_index, weights = self._prepare_hcu_prefill_q_and_logits_head_gate(\n                        query, x\n                    )\n",
+          "once"
+        ],
+        [
+          "from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (\n    eager_on_graph,\n    is_in_breakable_cuda_graph,\n)\n",
+          "",
+          "once"
+        ],
+        [
+          "@eager_on_graph(True)\ndef _bcg_indexer_prefill(\n    indexer: \"IndexerKPool\",\n    x: torch.Tensor,\n    q_lora: torch.Tensor,\n    positions: torch.Tensor,\n    output: torch.Tensor,\n    layer_id: int,\n) -> None:\n    \"\"\"The prefill indexer between two captured segments of the breakable prefill graph.\n\n    The plan of a prefill batch, its page tables and its cache destinations change with every batch,\n    and a captured segment keeps the tensors of the batch it was captured with. So only the activations\n    come from the capture arguments: the batch is read from the forward context when this runs,\n    eagerly, and the result is written into ``output``, which the next captured segment reads.\n    \"\"\"\n    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch\n\n    forward_batch = get_forward_batch()\n    n = forward_batch.extend_num_tokens\n    num_logical = sum(forward_batch.extend_seq_lens_cpu)\n    if n is None or not 0 <= n <= x.shape[0]:\n        raise ValueError(f\"Invalid kpool indexer prefill token count: {n}\")\n    if n > q_lora.shape[0] or n > positions.shape[0]:\n        raise ValueError(\"Kpool indexer prefill inputs have inconsistent rows\")\n    return_indices = output.shape[0] != 0\n    result = indexer._forward_cuda_impl(\n        x=x[:n],\n        q_lora=q_lora[:n],\n        positions=positions[:n],\n        forward_batch=forward_batch,\n        layer_id=layer_id,\n        return_indices=return_indices,\n    )\n    if not return_indices:\n        return\n    if (\n        result is None\n        or result.ndim != 2\n        or not num_logical <= result.shape[0] <= n\n        or result.shape[1] != output.shape[1]\n    ):\n        raise ValueError(\n            \"The prefill indexer of the breakable prefill graph returned an unexpected shape: got \"\n            f\"{None if result is None else tuple(result.shape)}, expected between {num_logical} \"\n            f\"and {n} rows of width {output.shape[1]}\"\n        )\n    # The following captured attention segment reads this stable padded buffer.\n    output[:num_logical].copy_(result[:num_logical])\n    output[num_logical:].fill_(-1)\n\n\n",
+          "",
+          "once"
+        ],
+        [
+          "    def forward_cuda(\n        self,\n        x: torch.Tensor,\n        q_lora: torch.Tensor,\n        positions: torch.Tensor,\n        forward_batch: ForwardBatch,\n        layer_id: int,\n        return_indices: bool = True,\n    ) -> Optional[torch.Tensor]:\n        # Prefill under the breakable prefill graph runs as an eager break. The\n        # plan and the page tables of a prefill batch change with every request,\n        # and a captured segment keeps the ones of its capture-time batch: on\n        # SGLang 1.0.0 the first replay of GLM-5.3-Flash died in the\n        # short-sequence gather, still on the capture batch's one-row page\n        # table. Like the host's own kpool indexer, run it eagerly between the\n        # segments and bridge the result into a stable buffer for the captured\n        # attention.\n        if is_in_breakable_cuda_graph() and effective_forward_mode(\n            forward_batch\n        ).is_extend_without_speculative():\n            output = torch.empty(\n                (\n                    x.shape[0] if return_indices else 0,\n                    self.index_topk + self.index_kpool - 1,\n                ),\n                dtype=torch.int32,\n                device=x.device,\n            )\n            _bcg_indexer_prefill(self, x, q_lora, positions, output, layer_id)\n            return output if return_indices else None\n        return self._forward_cuda_impl(\n            x, q_lora, positions, forward_batch, layer_id, return_indices\n        )\n\n    def _forward_cuda_impl(\n",
+          "    def forward_cuda(\n",
           "once"
         ]
       ],

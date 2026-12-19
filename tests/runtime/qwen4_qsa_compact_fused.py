@@ -5,6 +5,10 @@ from unittest.mock import patch
 
 import torch
 
+from hcu_sglang.environ import register_envs
+# The decode impl switch (since 14827e08) is read off the host's envs, which carry it only once
+# the plugin's declarations are registered.
+register_envs()
 from hcu_sglang.models.qwen import qsa_kv
 
 

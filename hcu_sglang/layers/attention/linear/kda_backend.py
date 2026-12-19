@@ -774,6 +774,26 @@ class _KdaMethods:
 
         return core_attn_out
 
+    def supports_prefill_graph_extend(self) -> bool:
+        # HCU KDA dispatches through its own kernel: there is no extend kernel
+        # to ask, and its extend never runs on the prefill graph tables.
+        if self.kernel_dispatcher is None:
+            return False
+        return (
+            not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
+            and (
+                isinstance(self.kernel_dispatcher.extend_kernel, TritonKDAKernel)
+                or getattr(
+                    self.kernel_dispatcher.extend_kernel,
+                    "prefill_graph_wrapper_cls",
+                    None,
+                )
+                is not None
+            )
+            # Fused-accept staging (flashinfer verify) writes per extend.
+            and self.accept_lens_pool is None
+        )
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -2333,7 +2353,7 @@ def register_hooks():
     K.causal_conv1d_update = _run_causal_conv1d_update
     for name, decorators in [('__init__', [])]:
         setattr(K.KDAKernelDispatcher, name, _bind(vars(_DispatcherMethods)[name], K, K.KDAKernelDispatcher, name, decorators))
-    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('init_cuda_graph_state', []), ('_precompile_tilelang_verify', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('init_cuda_graph_state', []), ('_precompile_tilelang_verify', []), ('supports_prefill_graph_extend', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
         if not routed and name in ("init_cuda_graph_state", "_precompile_tilelang_verify"):
             continue
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))

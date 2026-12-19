@@ -29,7 +29,17 @@ def model_matches(config):
 def hcu_gemm():
     if not is_hcu() or not envs.SGLANG_GLM_HCU_GEMM.get():
         return None
-    import hcu_ops
+    try:
+        import hcu_ops
+    except ImportError as exc:
+        # An optional extra: without it the callers take the paths they take with the
+        # switch off, and the plugin keeps registering.
+        logger.warning(
+            "SGLANG_GLM_HCU_GEMM is on but hcu_ops is not importable (%s); "
+            "the HCU GEMM paths stay off in this process.",
+            exc,
+        )
+        return None
 
     return hcu_ops
 

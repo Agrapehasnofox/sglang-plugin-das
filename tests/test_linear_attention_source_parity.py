@@ -36,6 +36,8 @@ COPIES = {
     (KDA, "_KdaMethods.init_forward_metadata"): (KDA_MODULE, "KDAAttnBackend.init_forward_metadata"),
     (KDA, "_KdaMethods.forward_decode"): (KDA_MODULE, "KDAAttnBackend.forward_decode"),
     (KDA, "_KdaMethods.forward_extend"): (KDA_MODULE, "KDAAttnBackend.forward_extend"),
+    (KDA, "_KdaMethods.supports_prefill_graph_extend"):
+        (KDA_MODULE, "KDAAttnBackend.supports_prefill_graph_extend"),
     (KDA, "_BaseMethods.__init__"): (HYB_MODULE, "MambaAttnBackendBase.__init__"),
     (KDA, "_BaseMethods._forward_metadata"): (HYB_MODULE, "MambaAttnBackendBase._forward_metadata"),
     (KDA, "_BaseMethods.init_forward_metadata_capture_cpu_graph"):
@@ -154,6 +156,11 @@ HCU_LINES = {
         "empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)",
         "if empty_output is not None:",
         "return empty_output",
+    ],
+    "_KdaMethods.supports_prefill_graph_extend": [
+        # the HCU path runs its own kernel without a dispatcher
+        "if self.kernel_dispatcher is None:",
+        "return False",
     ],
     "_HybridMethods.forward": [
         # #301: GLM-5.3 may hand the linear branch a tuple on an idle batch
@@ -337,6 +344,7 @@ HOST_LINES_DROPPED = {
         "qkv = causal_conv1d_update(",
     ],
     "_KdaMethods.forward_extend": [],
+    "_KdaMethods.supports_prefill_graph_extend": [],
     "_BaseMethods.__init__": [
         "super().__init__()",
     ],

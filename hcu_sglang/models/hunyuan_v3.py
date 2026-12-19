@@ -280,6 +280,8 @@ class HYV3MoEFused(nn.Module):
                 self.experts.should_fuse_routed_scaling_factor_in_topk or _use_lightop
             ),
         )
+        # SGLang 1.0 has the owning experts tell TopK their runner backend.
+        self.topk.bind_runner_backend(self.experts.runner_backend)
 
         if getattr(config, "num_shared_experts", 0) > 0:
             self.shared_mlp = native_hunyuan_v3.HYV3FeedForward(

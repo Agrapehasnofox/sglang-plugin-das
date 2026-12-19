@@ -198,6 +198,15 @@ class HunyuanMethodHooksTests(unittest.TestCase):
         def component(*args, **kwargs):
             return types.SimpleNamespace(args=args, kwargs=kwargs, weight="weight")
 
+        bound = []
+
+        def topk(*args, **kwargs):
+            # The host's TopK is told its owning experts' runner backend once it is built.
+            return types.SimpleNamespace(
+                args=args, kwargs=kwargs, weight="weight",
+                bind_runner_backend=lambda backend: bound.append(backend),
+            )
+
         def make_layers(count, factory, prefix, **kwargs):
             return [factory(index, f"{prefix}.{index}") for index in range(count)], 0, count
 
@@ -216,6 +225,7 @@ class HunyuanMethodHooksTests(unittest.TestCase):
                     "get_moe_a2a_backend": lambda: types.SimpleNamespace(is_deepep=lambda: False),
                     "get_moe_impl_class": lambda config: lambda **kwargs: types.SimpleNamespace(
                         should_fuse_routed_scaling_factor_in_topk=True,
+                        runner_backend="runner",
                     ),
                     "is_cuda": lambda: False,
                     "is_dp_attention_enabled": lambda: False,
@@ -236,8 +246,9 @@ class HunyuanMethodHooksTests(unittest.TestCase):
                 module.torch.bfloat16 = "bfloat16"
                 for name in ["MergedColumnParallelLinear", "RowParallelLinear", "ReplicatedLinear",
                              "QKVParallelLinear", "VocabParallelEmbedding", "RMSNorm",
-                             "RadixAttention", "TopK", "SiluAndMul"]:
+                             "RadixAttention", "SiluAndMul"]:
                     setattr(module, name, component)
+                module.TopK = topk
             config = types.SimpleNamespace(
                 vocab_size=8, hidden_size=4, intermediate_size=8,
                 hidden_act="silu", num_hidden_layers=2, first_k_dense_replace=1,
@@ -256,6 +267,7 @@ class HunyuanMethodHooksTests(unittest.TestCase):
             self.assertIs(type(dense.mlp), self.cached["HYV3FeedForward"])
             self.assertEqual(dense.mlp.down_proj.kwargs["reduce_results"], sp)
             self.assertIs(type(moe.mlp), self.cached["HYV3MoEFused"])
+            self.assertEqual(bound[-1], "runner")
             self.assertIs(type(moe.mlp.shared_mlp), self.cached["HYV3FeedForward"])
             nextn = self.cached["HYV3ForCausalLMNextN"](config)
             self.assertIs(type(nextn.model), self.cached["HYV3ModelNextN"])

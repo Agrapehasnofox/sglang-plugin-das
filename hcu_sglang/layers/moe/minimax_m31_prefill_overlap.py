@@ -91,7 +91,9 @@ def _forward_deepep(original, moe, hidden_states, forward_batch, *, method, use_
     dispatcher = resolve_single_dispatcher(moe.experts.dispatcher)
     if (
         not torch.version.hip
-        or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.SPLIT_PREFILL)
+        # SGLang 1.0 has no SPLIT_PREFILL; where the host has it, it is a prefill batch too.
+        or forward_batch.forward_mode
+        not in (ForwardMode.EXTEND, getattr(ForwardMode, "SPLIT_PREFILL", ForwardMode.EXTEND))
         or hidden_states.shape[0] == 0
         or moe.shared_experts is None
         or moe.num_fused_shared_experts

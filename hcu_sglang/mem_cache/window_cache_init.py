@@ -71,11 +71,18 @@ def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None
             storage_extra_config.setdefault(
                 "file_storage_path", server_args.file_storage_path
             )
-    storage_prefetch_threshold = (
-        self._storage_attachment.resolve_prefetch_threshold(
-            storage_prefetch_threshold
-        )
-    )
+    # A buffer-mode anchor prefetches a whole window from storage. The window
+    # pipeline of this copy still takes that minimum here: the host used to take
+    # it in StorageAttachment.resolve_prefetch_threshold, which went with
+    # upstream #46934 and is not on SGLang 1.0.0.
+    if self.host_memory_mode == "buffer_only":
+        for component_type in (N.ComponentType.SWA, N.ComponentType.AUXILIARY_SWA):
+            component = self.components.get(component_type)
+            if component is not None:
+                storage_prefetch_threshold = max(
+                    storage_prefetch_threshold,
+                    component.full_window_pages * self.page_size,
+                )
 
     attach_hybrid_pool_to_unified_cache(
         self,

@@ -174,10 +174,13 @@ class HCUMLABackend(AttentionBackend):
     ):
         super().__init__()
 
-        if model_runner.server_args.page_size != PAGE_SIZE:
+        # SGLang 1.0 keeps server_args.page_size as given (None unless the launch
+        # names it) and resolves the effective page size on the runner.
+        page_size = model_runner.page_size
+        if page_size != PAGE_SIZE:
             raise ValueError(
                 f"hcu_mla backend requires page_size={PAGE_SIZE}, "
-                f"but got the {model_runner.server_args.page_size}"
+                f"but got the {page_size}"
             )
 
         self.num_q_heads = (
