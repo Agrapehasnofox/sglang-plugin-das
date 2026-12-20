@@ -58,6 +58,21 @@ def _w8a8_smooth_asm_supported(device: torch.device) -> bool:
     return bool(arch) and arch not in _W8A8_SMOOTH_ASM_UNSUPPORTED_ARCHS
 
 
+@functools.lru_cache(maxsize=1)
+def _lightop_triton_int8_mm():
+    """lightop's Triton INT8 GEMM, or None when the installed lightop does not
+    ship it.
+
+    It is the kernel lightop's own `triton_scaled_mm` falls back to whenever its
+    dispatcher declines a shape (`lightop._lmslim_native.layers.gemm.int8_utils`).
+    """
+    try:
+        from lightop._lmslim_native.layers.gemm.int8_utils import matmul_int8
+    except Exception:
+        return None
+    return matmul_int8
+
+
 def triton_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -118,6 +133,32 @@ def triton_scaled_mm(
                 )
             except Exception:
                 pass
+
+    # For a batch wider than 16 tokens lightop's dispatcher hands the product to
+    # the same smooth ASM kernel whatever K is (lightop gemmopt.gemm_w8a8_smooth,
+    # its m > 16 branch). The kernel is wrong there whenever K does not make
+    # complete 256-wide tiles, over a range of batch widths that depends on N:
+    # in CI image sglang:1.0.0-...-20261218-2204 (lightop 0.6.0), at N = 4096
+    # and K = 192 a batch of 17..32 tokens comes back not finite; N = 2048 goes
+    # wrong up to 64 tokens, N = 1024 up to 128, and K = 384 (one tile and a
+    # half) is wrong up to N = 2048. Hy3 at TP8 meets the first case on every
+    # request of 17..32 tokens -- the shared expert's down projection is
+    # K = 192 (1536 / 8) -- and answers with garbage. So hold the dispatcher to
+    # the rule of the plugin's own call above, complete K tiles, and give the
+    # rest the Triton kernel lightop itself falls back to. Batches of at most 16
+    # tokens never reach the ASM kernel and keep their way.
+    triton_int8_mm = _lightop_triton_int8_mm() if _is_hcu else None
+    if (
+        triton_int8_mm is not None
+        and a.dim() == 2
+        and b.dim() == 2
+        and a.shape[0] > 16
+        and b.shape[0] % 256 != 0
+    ):
+        out = triton_int8_mm(a, scale_a, b, scale_b, out_dtype, best_config)
+        if bias is not None:
+            out += bias
+        return out
 
     return quant_ops.triton_scaled_mm(
         a, b, scale_a, scale_b, out_dtype, bias, best_config
