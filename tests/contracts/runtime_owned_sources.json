@@ -1275,7 +1275,7 @@
       "target": "hcu_sglang/layers/quantization/quant_ops.py",
       "source": "python/sglang/srt/layers/quantization/compressed_tensors/quant_ops.py",
       "source_sha256": "3bca0050f22b43b6cc084f6f2f6ff1a9e73fc094e2247307463d0b5d796e23da",
-      "target_sha256": "2632ebbc8971f826adaaccfa227183435c1eac59df0852c5069746e971c9638f",
+      "target_sha256": "bf21eef65158ea6abc11248b44cb84a0329b0dec241ef8dd5d16a83eb0689ac4",
       "reverse_replacements": [
         [
           "import os\n",
@@ -1292,6 +1292,16 @@
         [
           "    if dsv41_prefill:\n        output = _dsv41_prefill_scaled_mm(\n            a, b, scale_a, scale_b, out_dtype, bias, best_config\n        )\n        if output is not None:\n            return output\n",
           ""
+        ],
+        [
+          "    return matmul_int8\n\ndef triton_scaled_mm(",
+          "    return matmul_int8\n\n\ndef triton_scaled_mm(",
+          "once"
+        ],
+        [
+          "                pass\n\n\n    # For a batch wider than 16 tokens",
+          "                pass\n\n    # For a batch wider than 16 tokens",
+          "once"
         ],
         [
           "import torch\nfrom sglang.srt.environ import envs\n",
@@ -1317,6 +1327,14 @@
           "    _, out = quant_ops.hipblaslt_w8a8_gemm(\n        a, b, scale_a, scale_b, m, n, k, \"NT\", out_dtype\n    )\n    if bias is not None:\n        out.add_(bias)\n    return out\n",
           "    _, out = quant_ops.hipblaslt_w8a8_gemm(\n        a, b, scale_a, scale_b, m, n, k, \"NT\", out_dtype\n    )\n    return out\n",
           "once"
+        ],
+        [
+          "\n\n@functools.lru_cache(maxsize=1)\ndef _lightop_triton_int8_mm():\n    \"\"\"lightop's Triton INT8 GEMM, or None when the installed lightop does not\n    ship it.\n\n    It is the kernel lightop's own `triton_scaled_mm` falls back to whenever its\n    dispatcher declines a shape (`lightop._lmslim_native.layers.gemm.int8_utils`).\n    \"\"\"\n    try:\n        from lightop._lmslim_native.layers.gemm.int8_utils import matmul_int8\n    except Exception:\n        return None\n    return matmul_int8\n",
+          ""
+        ],
+        [
+          "\n    # For a batch wider than 16 tokens lightop's dispatcher hands the product to\n    # the same smooth ASM kernel whatever K is (lightop gemmopt.gemm_w8a8_smooth,\n    # its m > 16 branch). The kernel is wrong there whenever K does not make\n    # complete 256-wide tiles, over a range of batch widths that depends on N:\n    # in CI image sglang:1.0.0-...-20261218-2204 (lightop 0.6.0), at N = 4096\n    # and K = 192 a batch of 17..32 tokens comes back not finite; N = 2048 goes\n    # wrong up to 64 tokens, N = 1024 up to 128, and K = 384 (one tile and a\n    # half) is wrong up to N = 2048. Hy3 at TP8 meets the first case on every\n    # request of 17..32 tokens -- the shared expert's down projection is\n    # K = 192 (1536 / 8) -- and answers with garbage. So hold the dispatcher to\n    # the rule of the plugin's own call above, complete K tiles, and give the\n    # rest the Triton kernel lightop itself falls back to. Batches of at most 16\n    # tokens never reach the ASM kernel and keep their way.\n    triton_int8_mm = _lightop_triton_int8_mm() if _is_hcu else None\n    if (\n        triton_int8_mm is not None\n        and a.dim() == 2\n        and b.dim() == 2\n        and a.shape[0] > 16\n        and b.shape[0] % 256 != 0\n    ):\n        out = triton_int8_mm(a, scale_a, b, scale_b, out_dtype, best_config)\n        if bias is not None:\n            out += bias\n        return out\n",
+          ""
         ]
       ],
       "source_header_lines": [
