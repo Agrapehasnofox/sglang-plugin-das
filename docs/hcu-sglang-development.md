@@ -7663,3 +7663,13 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 - `dp_reduce_scatter_etp` 在小消息和布局不匹配时都将 all-reduce 的返回值传给 `dp_scatter`。当通信后端返回新张量时，原输入仍是当前分片。保留原有阈值和两条 reduce-scatter 路径。
 - 在 gfx938 上运行配方、PLE 和 QSA 原生解码测试，58 项通过。新增用例覆盖默认值、显式覆盖、原地归约和返回新张量的归约。另以 BF16 TP8 单卡形状和 E4M3 KV 验证 decode、target verify 捕图及重放，结果与参考计算一致。
 - 此前在 SGLang 1.0.0 镜像上显式选择 native-paged 后，FP8 和 INT8 的 TP4 服务均完成捕图。W4A8 在四个 DP rank 各运行三次相同的中等上下文请求，仅应用两处归约修复后通过数从 6/12 提高到 12/12。当前分支未重跑整模，未验证 BF16 八卡服务、BW1000 上的 hipBLAS 分配失败、数据集精度或性能。
+
+## 2026-12-21 CP 前缀共识兼容 SGLang 1.0.0 MatchResult
+
+SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `window_host_hit_lengths`。`hcu_sglang/mem_cache/cp_prefix_consensus.py` 仍在 `around_core_match` 中直接读取 `swa_host_hit_length`，导致混合模型启用 CP 和前缀缓存时在预热或首次请求阶段抛出 `AttributeError`。
+
+改动将 `_MATCH_FIELDS` 拆出 `swa_host_hit_length`，新增 `_match_values`：存在 `swa_host_hit_length` 时保留原字段路径；不存在时按 `cache.window_slots()` 固定槽位顺序读取 `window_host_hit_lengths`（无窗口槽位时取最大值或 0），保证跨 rank 集合通信张量长度一致。
+
+`tests/test_cp_prefix_consensus.py` 保留原有旧版字段用例，新增 SGLang 1.0.0 空窗口槽位及多窗口分歧回退用例。
+
+2026-12-21 在双机 16 卡环境下，Flash FP8 CP8 实机预热通过，未再触发读取 `swa_host_hit_length` 时的崩溃。正文推理暴露的 `current_dsa` CP8 topk 布局失配将另案跟踪。
