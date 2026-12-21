@@ -27,6 +27,14 @@ def _register() -> None:
     apply_qwen36_serve_defaults()
     register_envs()
 
+    from hcu_sglang.utils.detection import has_visible_device
+
+    # A process that reaches no card (SGLang's CPU-only workers with the cards
+    # hidden) has nothing to bind the registrations to.
+    if not has_visible_device():
+        logger.info("[hcu_sglang] no card is visible in this process: nothing to register")
+        return
+
     if os.environ.get("HCU_KIMI31_DAY0") == "1":
         from hcu_sglang.kimi31_day0 import register_hooks
         register_hooks()
