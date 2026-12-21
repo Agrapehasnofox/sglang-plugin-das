@@ -7673,3 +7673,13 @@ SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `win
 `tests/test_cp_prefix_consensus.py` 保留原有旧版字段用例，新增 SGLang 1.0.0 空窗口槽位及多窗口分歧回退用例。
 
 2026-12-21 在双机 16 卡环境下，Flash FP8 CP8 实机预热通过，未再触发读取 `swa_host_hit_length` 时的崩溃。正文推理暴露的 `current_dsa` CP8 topk 布局失配将另案跟踪。
+
+## 2026-12-21 GLM-5.3-Flash 旧式 Prefill CP 的交错切分
+
+- SGLang 1.0.0 在模型创建旧式 `attn_cp_metadata` 前初始化 `current_dsa`。原版 CP8 下，31 个真实 token 补齐为 32，每个 rank 只有 4 行 Q，短序列 KPool 却返回了 `[31, 2051]`。本地在原版复现了行数断言。
+- `cp_helpers.py` 和 `dsa_utils.py` 共用切分判断。`current_dsa` 用 `is_glm5_next_hcu` 识别模型，仅为这类模型打开 `allow_legacy_uneven`。旧式交错切分排除草稿输入，用真实总长度检查下限，用补齐后的物理长度计算本地行数。其他模型保留真实总长度整除条件。无 KPool 的 `GlmMoeDsaForCausalLM` 在 31 个 token 时保留 31 行有效查询。保留 TopK 行数断言和末尾补 `-1` 的行为。
+- CP-v2 策略激活时由策略切分查询。未激活时，Glm5Next 按模型入口的物理长度判断是否切分。模型可能在计划生成后将元数据换成旧式 `ContextParallelMetadata`，因此 KPool 和 MLA 按实际元数据类型选择收集方式。旧式路径直接收集并恢复交错顺序，原生 CP-v2 沿用策略。
+- `current_dsa/backend.py` 给 KPool 保留全局压缩计划，用当前 rank 的请求、页表和有效行生成查询计划。`kpool_indexer.py` 在压缩前一起收集 K 和门控分数，恢复全局顺序并去掉补齐行。DeepseekV2 的 `attention.py` 在普通 MLA 路径恢复全局 KV，保留与缓存位置对应的物理行。延迟处理旋转位置编码的路径沿用原逻辑。
+- 将仓库根目录和含 `sglang/` 的 1.0.0 源码目录加入 `PYTHONPATH`，用 Python 3.12 和 CPU PyTorch 运行 `python3.12 tests/runtime/test_dsa_cp_interleave.py -v`，10 项通过。覆盖 CP8 的 1、4、7、8、9、30、31、32、33 个 token、多请求 `[3, 5, 23]`、草稿、解码、目标验证、CP-v2，以及超过 2048 行的压缩、查询计划和 MLA。31 个 token 时，rank 0 得到 `[1, 9, 17, 25]`，rank 7 得到 `[8, 16, 24]`，末行补齐为 `-1`。
+- 使用官方 CP-v2 补齐函数验证 31 个 token 时每个 rank 有 8 行物理输入。修补前在 32 个 token 时复现了压缩计划访问第 32 行、K 和门控分数仅有 4 行的越界。修补后开启 `SGLANG_DSA_KPOOL_DEBUG_BOUNDS=1`，在 32 和 2056 个 token 下分别验证策略未激活和模型覆盖策略元数据两条路径，压缩输入均只收集一次，写入边界检查通过。
+- L0 和 `git diff --check` 通过。隔离设备相关的导入后，既有测试通过 100 项，跳过 2 项多卡测试。额外的全仓测试有 35 项环境依赖错误，和干净基线的报错用例一致。本地用模拟集合通信和设备算子检查分支命中、数据顺序与行数，尚未验证双机实卡通信、缓存写回、整模精度、图重放和性能。
