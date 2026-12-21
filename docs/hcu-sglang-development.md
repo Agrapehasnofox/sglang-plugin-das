@@ -7588,3 +7588,9 @@ SGLang 1.0.0 的原生 `StateType` 没有 `DSV41_SWA_WINDOW`。DSPARK 握手和�
 识别复用 `serve_defaults.py` 中的主模型类型、层数、隐藏维度、专家数和 compressed-tensors 量化组检查。优先读取 `hf_config`，缺少量化信息时读取模型目录的 `config.json`。仅对 HCU 上的 GLM-5.3 Channel INT4 权重和动态 token INT8 激活启用。量化方法选择和 Triton 的 EP=1 限制均未改动。
 
 本地 CPU 回归覆盖配置来源、字符串与枚举、显式选择、设备及模型排除条件，并验证分发构造出 `HCUW4A8Int8DeepEPMoEMethod`。隔离运行官方解析和初始化函数，确认草稿默认继承及显式值保留。GLM 运行时、启动默认值、钩子与工具契约用例通过，工具契约使用本地对象准备测试引用。额外源码快照检查仍有基线已有的 `quant_ops.py` 哈希差异。未在 HCU 实机运行 F 组或验证生成精度。
+
+## 2026-12-21 DeepSeek-R1 的 FlashMLA 索引和共享专家路由
+
+基于 `release/sglang_v1.0.0` 的 `7d56ab8`，保留已有的 FA3、请求调度和 TopKConfig 适配。HCU MLA 的普通执行、图捕获和回放统一调用宿主索引内核，按输出宽度计算第二维网格。旧宿主缺少分块函数时使用一维网格。DeepSeek-V2 优先读取宿主暴露的融合专家数，带偏置的分组路由按门控实际输出宽度计数，仅在已有共享列时将其排除在路由重映射之外。
+
+CPU 用例 `tests/test_deepseek_mla_routing.py` 验证空输入、一维和二维网格、8 个路由专家加 1 个共享专家的门控入参，以及有无共享列时的重映射输入。未在此分支运行 HCU 推理或验证生成精度。本机未安装 SGLang，宿主路由源码对比跳过。

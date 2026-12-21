@@ -3378,9 +3378,7 @@ def _post_process_topk_ids(
         if expert_location_dispatch_info is not None
         else None
     )
-    lp_has_shared_cols = shared_topk_ids is None and (
-        _gate_appended or (use_per_rank_shared_slots and not _use_aiter)
-    )
+    lp_has_shared_cols = shared_topk_ids is None and router_wrote_shared_cols
     lp_routed_ids = (
         topk_ids[:, :-num_shared_topk_slots] if lp_has_shared_cols else topk_ids
     )
@@ -3445,7 +3443,7 @@ def _post_process_topk_ids(
             if lp_has_shared_cols:
                 recorder_topk_ids = dispatched_ids
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
-        elif router_wrote_shared_cols and shared_topk_ids is None:
+        elif lp_has_shared_cols:
             # Shared IDs are outside EPLB's routed-expert table for both global
             # and per-rank layouts, so remap only routed columns.
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
@@ -3573,7 +3571,7 @@ def _post_process_topk_ids(
         # second zeroing here would be redundant (zeroing is idempotent).
 
     elif not hip_fused_remap_and_pad:
-        if num_shared_topk_slots > 0:
+        if lp_has_shared_cols:
             shared_cols = topk_ids[:, -num_shared_topk_slots:]
             routed_cols = topk_ids_logical_to_physical(
                 topk_ids[:, :-num_shared_topk_slots], expert_location_dispatch_info
@@ -3876,7 +3874,7 @@ def select_experts(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
                 correction_bias=correction_bias,
-                topk=num_routed_topk,
+                topk=top_k_for_gate,
                 renormalize=renormalize,
                 num_expert_group=num_expert_group,
                 topk_group=topk_group,

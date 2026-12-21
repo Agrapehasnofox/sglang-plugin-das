@@ -70,11 +70,15 @@ def __init__(
     n_shared_experts = (
         0 if config.n_shared_experts is None else int(config.n_shared_experts)
     )
-    _fusion_disabled = is_shared_experts_fusion_disabled()
 
     # num_fused_shared_experts drives weight remapping in deepseek_weight_loader:
     # mlp.shared_experts → mlp.experts.256 when > 0.
-    self.num_fused_shared_experts = 0 if _fusion_disabled else n_shared_experts
+    if hasattr(N0, "get_num_fused_shared_experts"):
+        self.num_fused_shared_experts = N0.get_num_fused_shared_experts()
+    else:
+        self.num_fused_shared_experts = (
+            0 if is_shared_experts_fusion_disabled() else n_shared_experts
+        )
 
     # DeepEP and MegaMOE shared expert fusion: shared expert is fused into
     # the same MoE kernel as a local expert at each EP rank. Expert layout
