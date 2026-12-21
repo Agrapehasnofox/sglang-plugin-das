@@ -221,6 +221,7 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
             config, "--enable-dp-attention", "--dp-size=2", "--dcp-size", "4"
         )
         self.assertEqual(s["SGLANG_DSA_FUSE_TOPK"], "0")
+        self.assertEqual(s["SGLANG_DISABLE_DSA_INDEXER_FUSION"], "1")
         self.assertEqual(s["SGLANG_GLM_HCU_GEMM"], "1")
         for pp in (1, 2):
             with self.subTest(pp=pp), patch.dict(os.environ, clear=True):

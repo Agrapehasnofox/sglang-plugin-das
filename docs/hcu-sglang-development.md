@@ -82,6 +82,8 @@
 
 - [2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容](#2026-12-18-dsa-backend-q8kv8-env-100-兼容)
 
+- [2026-12-21 HCU current_dsa Indexer 禁用 CUDA 专属融合路径](#2026-12-21-hcu-current_dsa-indexer-禁用-cuda-专属融合路径)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7588,6 +7590,20 @@ SGLang 1.0.0 的原生 `StateType` 没有 `DSV41_SWA_WINDOW`。DSPARK 握手和�
 识别复用 `serve_defaults.py` 中的主模型类型、层数、隐藏维度、专家数和 compressed-tensors 量化组检查。优先读取 `hf_config`，缺少量化信息时读取模型目录的 `config.json`。仅对 HCU 上的 GLM-5.3 Channel INT4 权重和动态 token INT8 激活启用。量化方法选择和 Triton 的 EP=1 限制均未改动。
 
 本地 CPU 回归覆盖配置来源、字符串与枚举、显式选择、设备及模型排除条件，并验证分发构造出 `HCUW4A8Int8DeepEPMoEMethod`。隔离运行官方解析和初始化函数，确认草稿默认继承及显式值保留。GLM 运行时、启动默认值、钩子与工具契约用例通过，工具契约使用本地对象准备测试引用。额外源码快照检查仍有基线已有的 `quant_ops.py` 哈希差异。未在 HCU 实机运行 F 组或验证生成精度。
+
+## 2026-12-21 HCU current_dsa Indexer 禁用 CUDA 专属融合路径
+
+- 原因：HCU 在 `adapter` 侧将 `_is_cuda` 暴露为 `True`。`hcu_sglang/layers/attention/current_dsa/indexer.py` 中 `Indexer.__init__` 判断 `use_dsa_indexer_fusion` 时未排除 `_is_hcu`，导致构建了仅 CUDA 路径使用的 `wk_weights_proj` 而未创建 `wk` / `weights_proj`；而 `_is_hcu` 的前向分支（`_get_q_k_bf16`、`_weights_proj_bf16_in_fp32_out` 等）均直接访问 `self.wk` 与 `self.weights_proj`，在 GLM-5.3 验证图捕获时必现 `AttributeError: 'Indexer' object has no attribute 'wk'`。同时 `hcu_sglang/serve_defaults.py` 的 `_GLM53_BASE` 未补齐与 `adapter` 约定由插件接管的 `SGLANG_DISABLE_DSA_INDEXER_FUSION=1`。
+- 改动：
+  - `hcu_sglang/layers/attention/current_dsa/indexer.py`：`self.use_dsa_indexer_fusion` 条件补充 `and not _is_hcu`（与 `glm5_next/indexer.py` 保持一致），保留非 HCU CUDA 原有融合路径。
+  - `hcu_sglang/serve_defaults.py`：`_GLM53_BASE` 补充 `"SGLANG_DISABLE_DSA_INDEXER_FUSION": "1"`。
+  - `tests/contracts/runtime_reviewed_definitions.json`：刷新 `Indexer` 与 `Indexer.__init__` 的 `owned_ast_sha256` 及适配说明。
+  - `tests/test_dsa_indexer_hcu_fusion.py`、`tests/test_glm53_serve_defaults.py`：新增并补齐 HCU/非 HCU CUDA 构造与默认环境变量回归单测。
+- 实际验证：
+  - 本地 L0 门禁：`python3 ci/l0_gate.py`、`python3 tools/build_migration_plan.py --check`、`python3 tools/build_guide.py --check`、`git diff --check` 通过；`tests/test_dsa_indexer_hcu_fusion.py`、`tests/test_runtime_triage.py`、`tests/test_runtime_owned_sources.py`、`tests/test_glm53_serve_defaults.py` 全通过。
+  - 8 卡 gfx938 144G 实机（SGLang 1.0.0 容器同步本修复 + `release/sglang_v1.0.0` 最新插件/适配层 + `#335`/`#394`）：`GLM-5.3-Channel-FP8-w8a8` IFB `DP8EP8` 与 `DCP4` 两套配方均完成权重加载、CUDA Graph 捕获并正常就绪（`/v1/models` 200），算术请求（`17 * 23`）均输出正确结果 `391`。
+- 未验证：
+  - `GLM-5.3-Channel-INT4-w4a8`（TP8 / DP8EP8 / DCP4）与完整精度基准评测待实机空闲节点复验；`GLM-5.3-Flash` 实机复读与 VMFault 属独立问题，不在本笔改动范围。
 
 ## 2026-12-21 DeepSeek-R1 的 FlashMLA 索引和共享专家路由
 
