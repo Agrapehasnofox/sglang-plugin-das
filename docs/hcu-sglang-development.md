@@ -7638,3 +7638,11 @@ DSA 元数据按 `effective_forward_mode` 选转换方式，写入 seed 时传�
 ### 验证边界
 
 本地 GLM、MTP seed、`index_share_scope_cpu.py`、模型来源和运行时合约回归通过。已在 8 卡 HCU（gfx938）上按完整原版配置实机复验两套 GLM-5.3-Flash Channel FP8 配方（TP8 + HiCache + EAGLE 3 steps 与 DP8EP8 + HiCache + EAGLE 5 steps）：主模型与 NextN 草稿模型在 TP8 下均确认自动命中 HCU 独立共享专家路径，两套服务均正常就绪，算术与中文问答请求全部 HTTP 200 正常停止、零复读、零 VMFault。导览已重建，浏览器连接不可用，未验收交互和窄屏截图；全量精度评测集、并发压测与长期稳定性尚未在本轮覆盖。
+
+## 2026-12-21 EPD Encoder 媒体异常导入兼容
+
+SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_io`。插件在解析 `EncoderMetaRegistry.publish` 和处理 `_stage_errors` 时仍从旧位置导入，导致健康检查返回 503。`hcu_sglang/disagg/encoder_errors.py` 统一延迟读取新位置，仅在缺少对应模块或符号时回退到 `sglang.srt.utils`。核对了 `disagg/` 的导入、`encoder_error_methods.py` 的运行时名称和 Encoder Hook 目标，保留现有方法及合约。
+
+`tests/test_encoder_client_media_exceptions.py` 覆盖仅新位置、仅旧位置和两者共存的情况，3 项通过。`tests/runtime/dsv41_epd_cpu.py` 将固定快照中的请求类型与模态枚举映射到新版导入路径，保留旧异常来源和哈希校验。错误协议 5 项通过。该脚本全量 21 项中有 1 项仍在插件中查找已由宿主提供的 `can_replay_locally`，基线运行时代码也可复现，未调整图回放策略或断言。
+
+单卡 GLM-5.3-Flash FP8 Encoder 启动一次，约 41.4 秒开始监听。首次 `/health` 在编译期间超过 30 秒，返回 503。同一进程启动后约 104.9 秒观测到首次 HTTP 200，随后再次返回 200，两次正文均为空。服务日志未出现上述媒体异常导入错误。停服后核对了原文件哈希、显存和端口。未验证跨角色联调或生成精度。
