@@ -273,6 +273,17 @@ def test_qwen38_v1_pd_uses_native_storage(name):
     assert "SGLANG_QWEN4_ROUTED_INT8" not in env
 
 
+@pytest.mark.parametrize("name", ["bf16", "channel-fp8", "channel-int8"])
+def test_qwen38_native_paged_decode_default_and_override(name):
+    recipe = recipes.load_recipe(f"qwen38-flash-next-{name}.yaml")
+    args = recipes.parse_launch_args(["--tp-size", "8" if name == "bf16" else "4"])
+    key = "SGLANG_HCU_QSA_DECODE_IMPL"
+    env, sources = recipes.resolve(recipe, args, inherited={})
+    assert (env[key], sources[key]) == ("native-paged", "default")
+    env, sources = recipes.resolve(recipe, args, inherited={key: "triton"})
+    assert (env[key], sources[key]) == ("triton", "explicit")
+
+
 def test_qwen4_35b_bf16_and_slimquant_release(tmp_path):
     decode_impl = "SGLANG_HCU_QSA_DECODE_IMPL"
     cfg = _bf16_config()
@@ -293,4 +304,4 @@ def test_qwen4_35b_bf16_and_slimquant_release(tmp_path):
     name, recipe = recipes.select_recipe(str(tmp_path), args)
     assert name == "qwen38-flash-next-channel-int8.yaml"
     assert recipe["env"]["W8A8_SUPPORT_METHODS"] == "3"
-    assert decode_impl not in recipe["env"]
+    assert recipe["env"][decode_impl] == "native-paged"
