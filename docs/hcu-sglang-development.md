@@ -7646,3 +7646,13 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 `tests/test_encoder_client_media_exceptions.py` 覆盖仅新位置、仅旧位置和两者共存的情况，3 项通过。`tests/runtime/dsv41_epd_cpu.py` 将固定快照中的请求类型与模态枚举映射到新版导入路径，保留旧异常来源和哈希校验。错误协议 5 项通过。该脚本全量 21 项中有 1 项仍在插件中查找已由宿主提供的 `can_replay_locally`，基线运行时代码也可复现，未调整图回放策略或断言。
 
 单卡 GLM-5.3-Flash FP8 Encoder 启动一次，约 41.4 秒开始监听。首次 `/health` 在编译期间超过 30 秒，返回 503。同一进程启动后约 104.9 秒观测到首次 HTTP 200，随后再次返回 200，两次正文均为空。服务日志未出现上述媒体异常导入错误。停服后核对了原文件哈希、显存和端口。未验证跨角色联调或生成精度。
+
+## 2026-12-21：HCU KDA 支持 FlashKDA 预填充
+
+- `kda_backend.py` 将后端检查和原始 beta 激活交给 `kda_hcu.py`。在 `SGLANG_KDA_USE_HCU_OP=1` 下，指定 `--linear-attn-prefill-backend flashkda` 时仅在普通 BF16、头维 128、等形 Q/K/V、原始 beta、无快照且满足社区长度与安全门条件时进入 FlashKDA。保留按槽位读写 `[N,H,V,K]` 状态，捕获期间以及不满足条件时使用 HCU 分块实现；解码和验证仍要求 Triton。将预填充后端设回 `triton` 可回退。
+- 更新 `tests/test_linear_attention_source_parity.py` 差异清单，容器内 8 项通过。`tests/runtime/kimi_flashkda.py` 在 BW1100 上 3 项通过：后端约束、原始 beta 与回退分支、两段变长输入（96、128 token，2 头，槽位 3、1）同输入对比 HCU 分块实现的输出与写回状态（rtol 0.03、atol 0.003）。未覆盖投机解码、极限并发和数据集精度。
+
+## 2026-12-21：Kimi K3 系列 INT4 的 AITER W4A8 MoE
+
+- `slimquant_w4a8_marlin.py` 在标准 TP、INT4 W4A8 开启、LightOp Marlin MoE 关闭且后端为 `auto` 时，在权重重排前根据 `SGLANG_ROCM_USE_AITER_MOE` 选择 AITER 或 Triton。显式后端优先。AITER 选核和执行均传入模型激活类型；SiTU 使用 `gemm1_alpha` 和 `gemm1_clamp_limit`，分别对应 4 和 25。可显式设置 `SGLANG_W4A8_TPMOE_BACKEND=triton` 后重启回退。
+- `tests/runtime/fix_kimi_mixed.py` 4 项通过；单卡合成输入按 TP8 分片（896 专家、K=3584、N1=768、top-k=16）验证 M=1、128 输出非零且有限，未做逐元素精度对比。SGLang 1.0.0 配合 Adapter，双机 TP8 + PP2（60/33 层）关闭 DSpark 和 CPU Offload，Kimi-K3 INT4 和 Kimi-K3.1-Pro INT4 均命中 AITER `moe_c` 及 FlashKDA，完成捕图和四轮对话（提取、问候、记忆与计算、英译）。未验证数据集精度、性能和其他并行策略。离线导览已在仓库外重建并校验。由于整行内嵌历史内容触发术语合规检查，本次 PR 保留发布分支原快照，待单独处理导览更新；未做浏览器视觉验收。
