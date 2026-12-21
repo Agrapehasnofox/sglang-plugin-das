@@ -7683,3 +7683,14 @@ SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `win
 - 将仓库根目录和含 `sglang/` 的 1.0.0 源码目录加入 `PYTHONPATH`，用 Python 3.12 和 CPU PyTorch 运行 `python3.12 tests/runtime/test_dsa_cp_interleave.py -v`，10 项通过。覆盖 CP8 的 1、4、7、8、9、30、31、32、33 个 token、多请求 `[3, 5, 23]`、草稿、解码、目标验证、CP-v2，以及超过 2048 行的压缩、查询计划和 MLA。31 个 token 时，rank 0 得到 `[1, 9, 17, 25]`，rank 7 得到 `[8, 16, 24]`，末行补齐为 `-1`。
 - 使用官方 CP-v2 补齐函数验证 31 个 token 时每个 rank 有 8 行物理输入。修补前在 32 个 token 时复现了压缩计划访问第 32 行、K 和门控分数仅有 4 行的越界。修补后开启 `SGLANG_DSA_KPOOL_DEBUG_BOUNDS=1`，在 32 和 2056 个 token 下分别验证策略未激活和模型覆盖策略元数据两条路径，压缩输入均只收集一次，写入边界检查通过。
 - L0 和 `git diff --check` 通过。隔离设备相关的导入后，既有测试通过 100 项，跳过 2 项多卡测试。额外的全仓测试有 35 项环境依赖错误，和干净基线的报错用例一致。本地用模拟集合通信和设备算子检查分支命中、数据顺序与行数，尚未验证双机实卡通信、缓存写回、整模精度、图重放和性能。
+
+## 2026-12-21 EPD 多模态接收器按注意力副本同步
+
+SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接收器使用整个 TP 组同步启动错误、等待状态和失败信息，会等待未收到请求的副本。它还会把全 TP 人数传给 Encoder，导致 Mooncake 的完成计数或 ZMQ 的注册地址数量无法按预期达到阈值。
+
+`hcu_sglang/disaggregation.py` 注册 `disagg/encoder_receiver.py` 中的两个 Hook，目标同步到 `tests/contracts/hcu_source_alignment_targets.json`。仅在调度器使用 Mooncake 或 ZMQ-to-Scheduler 且 Attn-DP 大于 1 时改变通信范围。保留原 TP rank、线程名和动态端口分配。Tokenizer、纯 TP 和 CP 与 TP 共享通信组的路径保持原行为。
+
+- `MMReceiverBase.__init__` 完成后，接收人数取 Attn-TP 宽度乘以 CP 宽度。CP 为 1 时用 Attn-TP 组，只有 CP 跨多个 rank 时用 CP 组。两者均大于 1 时，先沿 Attn-TP 收集对象，再沿 CP 收集并按原 rank 顺序展开。
+- `MMReceiverBase._process_waiting_requests` 仅对两维均需通信的副本，在执行期间通过带引用计数和 `finally` 还原的轻量分派上下文将针对复合副本 CPU 组的 `torch.distributed.all_reduce` 依次转发到 Attn-TP 与 CP 两个现有 CPU 组，不依赖运行时源码反编译，兼容前序 Hook 包装，也不新建进程组。
+- `tests/test_epd_mm_receiver.py` 的无外部依赖回归用例默认覆盖全拓扑放置、三维混合两阶段 `all_gather_object` 与 `all_reduce`、前序 Hook 兼容、非目标组透传以及异常还原；令 `SGLANG_SOURCE_ROOT` 指向官方 1.0.0 解包目录时，额外执行全部官方接收器与 Encoder 释放端到端测试（8 项全通过）。
+- 本地 L0、已有相关 CPU 测试 66 项、窗口传输及预填充准入测试 9 项、Python 语法和差异空白检查通过。离线导览在忽略目录重建并校验，保留仓库原快照。旧版 `tests/runtime/dsv41_epd_cpu.py` 固定的源码哈希与本次解包版本不同，未改动校验或计入通过项。未覆盖真实跨机集合通信、传输、整模生成、精度或性能。
