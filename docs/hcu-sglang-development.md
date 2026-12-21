@@ -7610,3 +7610,31 @@ SGLang 1.0.0 的原生 `StateType` 没有 `DSV41_SWA_WINDOW`。DSPARK 握手和�
 基于 `release/sglang_v1.0.0` 的 `7d56ab8`，保留已有的 FA3、请求调度和 TopKConfig 适配。HCU MLA 的普通执行、图捕获和回放统一调用宿主索引内核，按输出宽度计算第二维网格。旧宿主缺少分块函数时使用一维网格。DeepSeek-V2 优先读取宿主暴露的融合专家数，带偏置的分组路由按门控实际输出宽度计数，仅在已有共享列时将其排除在路由重映射之外。
 
 CPU 用例 `tests/test_deepseek_mla_routing.py` 验证空输入、一维和二维网格、8 个路由专家加 1 个共享专家的门控入参，以及有无共享列时的重映射输入。未在此分支运行 HCU 推理或验证生成精度。本机未安装 SGLang，宿主路由源码对比跳过。
+
+## 2026-12-21 GLM-5.3-Flash 共享专家与 MTP seed 修复
+
+### 主模型和 NextN 独立计算共享专家
+
+GLM-5.3-Flash Channel FP8 在 TP8、IFB 和 HiCache 下出现严重复读。此前逐层排查发现，主模型只提供了共享专家融合的禁用条件。SGLang 1.0.0 的 `resolve_shared_experts_config()` 因缺少计数方法，返回允许融合但融合数为 0 的配置。权重加载器把共享专家改名为 `experts.288`，MoE 跳过独立计算，路由却只产生 8 列，45 个 MoE 层均漏算共享专家。此前测试的 LightOp 版本在请求 8 路并融合 1 个共享专家时只保留 7 个路由专家，请求 9 路则不受支持。
+
+`glm5_next/model.py` 在 HCU 上明确禁用融合，保留 8 个路由专家和独立的 `mlp.shared_experts`。两个主模型入口继承同一判断，纯视觉模式不构建语言层。补齐 `num_fusable_shared_experts()` 后，满足原有条件的非 HCU 路径可以报告共享专家数。加载器统一读取 `get_num_fused_shared_experts()`，不再由开关反推数量。
+
+在 EAGLE 模式下，SGLang 1.0.0 的 `_config_draft_model()` 会将 `Glm5NextForConditionalGeneration` 切到对应的 NextN 类，保留 `Glm5NextForCausalLM` 原名。纯文本 NextN 的验证使用显式架构名。上游 `_initialize_model()` 分别解析主模型和草稿模型，在构造时临时应用配置并保存到各自实例。
+
+NextN 继承的 DeepSeek 判断在请求强制融合时会跳过架构检查。`glm5_next/nextn.py` 的两个草稿入口在 HCU 上复用主模型判断，其他设备保留父类策略。草稿构造器已读取解析后的数量，加载时仅取预测层并映射到 `model.decoder.mlp.shared_experts`。主模型跳过该层。量化精度与路由核均未改动。
+
+`tests/test_glm5_next_shared_experts_fusion.py` 用 `SGLANG_SOURCE_ROOT` 指向含 `sglang/` 的 1.0.0 源码目录，在 CPU 隔离硬件依赖，执行官方初始化、解析函数和模型权重加载方法。覆盖 FP8、INT8、W4A8、无量化、显式禁用和强制融合，检查主模型与草稿的配置和独立权重去向。两处源码差异登记在 `owned_model_sources.json`，保留原始来源哈希。
+
+### 首次 draft extend 的 MTP seed 转换
+
+DP8EP8 IFB 首题预填充时，NextN 的 `IndexTopKShareState.publish()` 已通过 SGLang 1.0.0 的 `write_mtp_seed()` 将逻辑位置映射为物理槽位。再次用槽位 256 到 283 查询仅 28 项的页表会越界。删除 `deepseek_nextn/methods/model.py` 发布后的重复调用及其模型开关，清理 `index_share.py` 中仅供该调用使用的两个函数。保留 worker 的 seed 策略与 Hook。
+
+DSA 元数据按 `effective_forward_mode` 选转换方式，写入 seed 时传入当前 `forward_mode`。本例参与选行的请求原本就是 `EXTEND`，MLP 同步不会重标这类行。其他模式被重标为 `EXTEND` 时两者可能不同，旧的二次转换也要求原模式为 `EXTEND`。本次未改共享写入函数或 DSA 后端。
+
+`tests/test_nextn_mtp_seed_single_localize.py` 在 CPU 执行 NextN 前向和发布路径，用 28 项页表模拟后端。修复前第二次查表触发 `IndexError`，修复后只转换一次，`[1, 2051]` 的 int32 seed 槽位及 `-1` 填充正确，源索引保持不变。worker 策略、GLM 相关回归和已审查定义合约通过。
+
+此前直接运行 `tests/runtime/index_topk_share_cpu.py` 缺少 AITER。隔离硬件依赖后，SGLang 1.0.0 对函数执行 REPLACE 时生成包装函数，第 25 行的对象身份断言失败。另行核对包装目标，并在 CPU 执行公开写入和发布两条路径，选行时调用实际 DSA 转换方法，未选行时检查行序，两者均通过。
+
+### 验证边界
+
+本地 GLM、MTP seed、`index_share_scope_cpu.py`、模型来源和运行时合约回归通过。已在 8 卡 HCU（gfx938）上按完整原版配置实机复验两套 GLM-5.3-Flash Channel FP8 配方（TP8 + HiCache + EAGLE 3 steps 与 DP8EP8 + HiCache + EAGLE 5 steps）：主模型与 NextN 草稿模型在 TP8 下均确认自动命中 HCU 独立共享专家路径，两套服务均正常就绪，算术与中文问答请求全部 HTTP 200 正常停止、零复读、零 VMFault。导览已重建，浏览器连接不可用，未验收交互和窄屏截图；全量精度评测集、并发压测与长期稳定性尚未在本轮覆盖。
