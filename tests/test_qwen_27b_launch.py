@@ -124,3 +124,18 @@ def test_conflicting_or_incomplete_groups(tmp_path, checkpoint):
     del checkpoint["quantization_config"]
     checkpoint["compression_config"]["config_groups"]["bad"] = None
     assert not launch(tmp_path, checkpoint)
+
+@pytest.mark.parametrize("extra", [
+    ["--attention-backend", "triton"], ["--disaggregation-mode=prefill"],
+    ["--disaggregation-mode", "decode"], ["--decode-attention-backend=triton"],
+    ["--prefill-attention-backend", "triton"],
+])
+def test_layout_requires_fa3_ifb(tmp_path, checkpoint, extra):
+    assert "SGLANG_KV_LAYOUT_HCU_FA" not in launch(tmp_path, checkpoint, *extra)
+    assert "SGLANG_KV_LAYOUT_HCU_FA" not in os.environ
+
+
+def test_layout_does_not_select_fa3(tmp_path, checkpoint):
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    assert "SGLANG_KV_LAYOUT_HCU_FA" not in apply_qwen4_serve_defaults(["serve", str(tmp_path)])
+    assert "SGLANG_KV_LAYOUT_HCU_FA" not in os.environ

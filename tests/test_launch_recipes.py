@@ -200,7 +200,10 @@ def test_every_recipe_declares_match_and_env():
         recipe = recipes.load_recipe(name)
         assert recipe.get("version") == 1, name
         assert recipe.get("name"), name
-        assert isinstance(recipe.get("env"), dict) and recipe["env"], name
+        assert isinstance(recipe.get("env"), dict), name
+        assert recipe["env"] or recipe.get("auto"), name
+        for key, rule in recipe.get("auto", {}).items():
+            assert isinstance(rule, dict) and "value" in rule, f"{name}: missing value for {key}"
         assert recipe.get("match"), name
         for key, value in recipe["env"].items():
             assert isinstance(value, str), f"{name}: {key} must be a string"

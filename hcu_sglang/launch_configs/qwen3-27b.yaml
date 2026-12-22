@@ -10,5 +10,14 @@ match:
   dtype: bfloat16
   qwen_27b_format: [bf16, channel_fp8, channel_int8]
 
+auto:
+  SGLANG_KV_LAYOUT_HCU_FA:
+    when:
+      attention_backend: fa3
+      prefill_attention_backend: null
+      decode_attention_backend: null
+      disaggregation_mode: [null, "null"]
+    value: "1"
+
 env:
   SGLANG_USE_CAUSAL_CONV1D: "1"
