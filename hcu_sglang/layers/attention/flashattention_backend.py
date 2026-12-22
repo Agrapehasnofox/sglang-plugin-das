@@ -135,6 +135,7 @@ def around_init(original_fn, backend, *args, **kwargs):
         and getattr(backend, "page_size", None) == 64
         and len(architectures) == 1
         and architectures[0] in (
+            "HYV3ForCausalLM",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForCausalLM",

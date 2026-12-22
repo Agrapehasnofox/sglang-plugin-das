@@ -7672,6 +7672,16 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 - 在 gfx938 上运行配方、PLE 和 QSA 原生解码测试，58 项通过。新增用例覆盖默认值、显式覆盖、原地归约和返回新张量的归约。另以 BF16 TP8 单卡形状和 E4M3 KV 验证 decode、target verify 捕图及重放，结果与参考计算一致。
 - 此前在 SGLang 1.0.0 镜像上显式选择 native-paged 后，FP8 和 INT8 的 TP4 服务均完成捕图。W4A8 在四个 DP rank 各运行三次相同的中等上下文请求，仅应用两处归约修复后通过数从 6/12 提高到 12/12。当前分支未重跑整模，未验证 BF16 八卡服务、BW1000 上的 hipBLAS 分配失败、数据集精度或性能。
 
+## 2026-12-21 HY3 在 gfx936 上使用 FA3 和 E5M2 KV
+
+基于 `release/sglang_v1.0.0` 的 `1530e3c`。HY3 缺少两处架构匹配，导致参数解析回退到 Triton，单独保留 FA3 又会将 Query 转成 FP8。将 `HYV3ForCausalLM` 加入 `server_args_hooks.py` 和 `flashattention_backend.py` 的已有分支，保留原有 Hook 注册点。SGLang 1.0 会将补丁传播到已导入的引用。
+
+使用 BF16、FA3、page size 64、`fp8_e5m2` 和 `SGLANG_KV_LAYOUT_HCU_FA=1` 时，Prefill 和 Decode 保留 BF16 Query。显式设置 K/V scale 仍会报错。关闭该布局时保留原有回退行为。本次未扩展 E4M3 或其他架构。
+
+在相同镜像中运行 `tests/runtime/qwen4_fa3_resolution.py` 和 `tests/runtime/qwen35_fp8_fa.py`，新增用例在原实现上有 7 项失败，修复后共 116 项通过。指定 `GPU_ARCHS=gfx936` 后，基线和候选的 unittest 均运行 810 项，失败 1 项、错误 2 项、跳过 56 项，失败和错误的用例相同。
+
+在 gfx936 上以 TP8 启动 Hy3-Channel-INT8-w8a8，设置 `HCU_SLIMQUANT=0` 和 `--disable-prefill-cuda-graph`，保留解码图。启动日志确认保留 FA3，KV 分配类型为 `torch.float8_e5m2`。健康检查返回 200，5 条中英文算术和常识请求均回答正确并以 `stop` 结束。此版本未复测 GSM8K 或性能。
+
 ## 2026-12-21 CP 前缀共识兼容 SGLang 1.0.0 MatchResult
 
 SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `window_host_hit_lengths`。`hcu_sglang/mem_cache/cp_prefix_consensus.py` 仍在 `around_core_match` 中直接读取 `swa_host_hit_length`，导致混合模型启用 CP 和前缀缓存时在预热或首次请求阶段抛出 `AttributeError`。

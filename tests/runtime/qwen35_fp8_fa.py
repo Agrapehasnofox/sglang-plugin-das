@@ -287,6 +287,7 @@ def initialized_backend(monkeypatch):
 
 
 @pytest.mark.parametrize("architecture", [
+    "HYV3ForCausalLM",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5ForCausalLM",
     "Qwen3_5ForCausalLMMTP",
@@ -294,14 +295,15 @@ def initialized_backend(monkeypatch):
 ])
 @pytest.mark.parametrize("is_prefill", [False, True])
 @pytest.mark.parametrize("scale", [None, 1.0, 0.75])
-def test_initialized_qwen35_page64_query_contract(initialized_backend, architecture, is_prefill, scale):
+def test_initialized_page64_query_contract(initialized_backend, architecture, is_prefill, scale):
     create, original, fallback = initialized_backend
     backend = create(architecture, keyword=is_prefill)
     assert backend._hcu_bf16_fp8_kv_query
     value = torch.tensor(scale) if scale is not None else None
-    layer = SimpleNamespace(head_dim=256, k_scale=value, v_scale=value)
-    q = torch.randn(6 if is_prefill else 2, 12, 256, dtype=torch.bfloat16)
-    kwargs = dict(logical_batch_size=2, kv_head_num=2, is_prefill=is_prefill, ver=3)
+    heads, kv_heads, dim = (8, 1, 128) if architecture == "HYV3ForCausalLM" else (12, 2, 256)
+    layer = SimpleNamespace(head_dim=dim, k_scale=value, v_scale=value)
+    q = torch.randn(6 if is_prefill else 2, heads, dim, dtype=torch.bfloat16)
+    kwargs = dict(logical_batch_size=2, kv_head_num=kv_heads, is_prefill=is_prefill, ver=3)
     assert original(backend, q, None, None, layer, **kwargs)[0].dtype == torch.float8_e5m2
     if scale is not None:
         with pytest.raises(RuntimeError, match="requires unscaled KV cache"):
@@ -310,8 +312,8 @@ def test_initialized_qwen35_page64_query_contract(initialized_backend, architect
         result = backend.prepare_paged_mha_query(q, None, None, layer, **kwargs)
         assert result[0] is q
         assert result[1:3] == (None, None)
-        torch.testing.assert_close(result[3], torch.ones(2, 2))
-        torch.testing.assert_close(result[4], torch.ones(2, 2))
+        torch.testing.assert_close(result[3], torch.ones(2, kv_heads))
+        torch.testing.assert_close(result[4], torch.ones(2, kv_heads))
     fallback.assert_not_called()
 
 

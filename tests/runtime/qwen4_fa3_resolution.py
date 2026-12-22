@@ -13,6 +13,8 @@ TARGET = "sglang.srt.arg_groups.overrides._attention_backend_fa3_fp8_fallback"
 
 
 @pytest.mark.parametrize("hcu,arch,model,page,dtype,layout,backend,kv,expected", [
+    (True, "gfx936", "HYV3ForCausalLM", 64, "bfloat16", True, "fa3", "fp8_e5m2", "fa3"),
+    (True, "gfx936", "HYV3ForCausalLM", 64, "bfloat16", False, "fa3", "fp8_e5m2", "triton"),
     (True, "gfx936", "Qwen4ExpForConditionalGeneration", 64, "bfloat16", True, "fa3", "fp8_e5m2", "fa3"),
     (True, "gfx936", "Qwen4ExpForCausalLMMTP", 64, "bfloat16", True, "fa3", "fp8_e5m2", "fa3"),
     (False, "gfx936", "Qwen4ExpForConditionalGeneration", 64, "bfloat16", True, "fa3", "fp8_e5m2", "triton"),

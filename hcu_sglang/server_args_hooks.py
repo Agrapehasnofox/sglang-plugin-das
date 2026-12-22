@@ -56,6 +56,7 @@ def around_qwen4_fa3_fp8_fallback(original, view):
             and get_gcn_arch().split(":", 1)[0] == "gfx936"
             and envs.SGLANG_KV_LAYOUT_HCU_FA.get()
             and _model_arch(view) in (
+                "HYV3ForCausalLM",
                 "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP",
                 "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM",
                 "Qwen3_5MoeForConditionalGeneration")):
