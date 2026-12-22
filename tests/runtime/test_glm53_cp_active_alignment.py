@@ -260,6 +260,24 @@ class GlmDsaAlignmentTests(unittest.TestCase):
         self.configure(1)
         self.check_active(self.batch([44], 0), False)
 
+    def test_hyv4_interleave_requires_prefill_cp(self):
+        self.configure(8)
+        self.config.architectures = ["HYV4ForCausalLM"]
+        self.assertTrue(self.cp.enable_cp_v2())
+        self.opt_in.assert_not_called()
+        self.parallel.enable_prefill_cp = False
+        self.assertFalse(self.cp.enable_cp_v2())
+        self.configure(8, enabled=False)
+        self.assertFalse(self.cp.enable_cp_v2())
+
+    def test_hyv4_zigzag_keeps_the_existing_opt_in(self):
+        self.config.architectures = ["HYV4ForCausalLM"]
+        self.parallel.cp_strategy = "zigzag"
+        self.base.init_cp_strategy(enable_prefill_cp=True, cp_size=4, cp_strategy="zigzag")
+        self.assertFalse(self.cp.enable_cp_v2())
+        self.opt_in.return_value = True
+        self.assertTrue(self.cp.enable_cp_v2())
+
     def test_legacy_models_keep_their_split_policy(self):
         self.configure(8)
         for arch in (

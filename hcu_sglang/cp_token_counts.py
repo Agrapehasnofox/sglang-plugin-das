@@ -33,6 +33,18 @@ def is_glm_dsa_interleave() -> bool:
     return is_glm_moe_dsa(process_model_config().hf_config)
 
 
+def is_hyv4_interleave() -> bool:
+    if not isinstance(get_cp_strategy(), InterleaveCPStrategy):
+        return False
+
+    from sglang.srt.runtime_context import process_model_config
+
+    architectures = getattr(process_model_config().hf_config, "architectures", None) or ()
+    return bool(
+        architectures and architectures[0] == "HYV4ForCausalLM" and get_parallel().enable_prefill_cp
+    )
+
+
 def enable_cp_v2() -> bool:
     """Return whether the strategy-based generic prefill CP path is available."""
     from sglang.srt.utils import is_musa, is_npu
@@ -41,7 +53,11 @@ def enable_cp_v2() -> bool:
     if is_hcu():
         from sglang.srt.environ import envs
 
-        return is_glm_dsa_interleave() or bool(envs.SGLANG_ENABLE_CP_V2.get())
+        return (
+            is_glm_dsa_interleave()
+            or is_hyv4_interleave()
+            or bool(envs.SGLANG_ENABLE_CP_V2.get())
+        )
     return not (is_npu() or is_musa())
 
 

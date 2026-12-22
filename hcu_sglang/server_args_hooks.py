@@ -501,8 +501,10 @@ def register() -> None:
     if not _RESOLUTION_REGISTERED:
         from hcu_sglang.disagg.glm53_decode_radix import resolve_pd_disaggregation
         from hcu_sglang.mem_cache.gdn_ssm_replay import validate_resolution
+        from hcu_sglang.models.hyv4_prefill_cp import resolve_hyv4_parallelism
 
         for name, wrapper in (
+            ("handle_context_parallelism", resolve_hyv4_parallelism),
             ("handle_pd_disaggregation", resolve_pd_disaggregation),
             ("handle_hicache_ratio_default", _cache_resolution),
             ("handle_cache_compatibility", _cache_resolution),

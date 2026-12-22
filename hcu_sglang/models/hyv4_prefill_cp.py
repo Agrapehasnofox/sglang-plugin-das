@@ -128,16 +128,58 @@ def adapt_if_requested(original, server_args, *, model_arch):
     if not (is_hcu() and model_arch == _ARCH and cfg.enable_prefill_cp):
         return original
     _validate_profile(cfg, model_config_of(server_args).hf_config)
-    resolve_model = adapt_model_resolution(original)
+    return adapt_model_resolution(original)
 
-    # HYV4 shards at the strategy-based runner boundary. The legacy HCU CP
-    # path only splits DSA metadata for aligned batches, leaving HYV4's
-    # unsharded model inputs out of sync with attention. Enable the plugin
-    # strategy for this launch before any scheduler workers are spawned.
-    from sglang.srt.environ import envs
 
-    envs.SGLANG_ENABLE_CP_V2.set(True)
-    return resolve_model
+@lru_cache(maxsize=1)
+def _cp_parallelism_provider(original):
+    if not isinstance(original, FunctionType) or original.__closure__:
+        return original
+    try:
+        tree = ast.parse(dedent(getsource(original)))
+    except (OSError, TypeError):
+        return original
+    definition, = tree.body
+    if not isinstance(definition, ast.FunctionDef) or definition.decorator_list:
+        return original
+    guards = [
+        node for node in ast.walk(definition)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.BoolOp)
+        and isinstance(node.test.op, ast.And)
+        and any(ast.unparse(v) == "cfg.enable_prefill_cp" for v in node.test.values)
+        and len(node.body) == 1 and isinstance(node.body[0], ast.Raise)
+        and "Prefill CP on HIP is only supported for" in ast.unparse(node.body[0])
+    ]
+    if len(guards) != 1:
+        return original
+    checks = [
+        v for v in guards[0].test.values
+        if ast.unparse(v) == "model_arch != 'DeepseekV4ForCausalLM'"
+    ]
+    if len(checks) != 1:
+        return original
+    checks[0].ops = [ast.NotIn()]
+    checks[0].comparators = [
+        ast.Tuple(elts=[checks[0].comparators[0], ast.Constant(_ARCH)], ctx=ast.Load())
+    ]
+    scope = dict(original.__globals__)
+    exec(compile(ast.fix_missing_locations(tree), original.__code__.co_filename, "exec"), scope)
+    return scope[original.__name__]
+
+
+def resolve_hyv4_parallelism(server_args, previous):
+    from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+
+    cfg = resolving_view(server_args)
+    if not (is_hcu() and cfg.enable_prefill_cp):
+        return previous(server_args)
+    hf = model_config_of(server_args).hf_config
+    architectures = getattr(hf, "architectures", None)
+    if not architectures or architectures[0] != _ARCH:
+        return previous(server_args)
+    _validate_profile(cfg, hf)
+    return _cp_parallelism_provider(previous)(server_args)
 
 
 def prepare_cp_inputs(model, forward_batch, **kwargs):

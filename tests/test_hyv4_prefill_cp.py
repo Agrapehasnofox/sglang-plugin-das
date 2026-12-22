@@ -34,6 +34,15 @@ def upstream_family(args, config):
     return {"attn_cp_size": cfg.attn_cp_size, "page_size": 64}
 
 
+def upstream_parallelism(cfg):
+    model_arch = cfg.arch
+    if cfg.enable_prefill_cp and cfg.hip and model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("Prefill CP on HIP is only supported for DeepseekV4ForCausalLM")
+    if cfg.tp_size % cfg.attn_cp_size:
+        raise ValueError("invalid topology")
+    return cfg.cp_strategy
+
+
 class HYV4PrefillCPTests(unittest.TestCase):
     def setUp(self):
         detection = "hcu_sglang.utils.detection"
@@ -138,7 +147,35 @@ class HYV4PrefillCPTests(unittest.TestCase):
                 ),
                 adapted,
             )
-            self.assertEqual(activations, [True])
+            self.assertEqual(activations, [])
+
+    def test_parallel_resolution_only_extends_validated_hyv4(self):
+        base = "sglang.srt.arg_groups.model_override_base"
+        module = _module(
+            base,
+            resolving_view=lambda args: args,
+            model_config_of=lambda args: SimpleNamespace(hf_config=self.hf),
+        )
+        self.cfg.arch = self.hf.architectures[0]
+        self.cfg.hip = True
+        with patch.dict(sys.modules, {base: module}):
+            resolve = self.policy.resolve_hyv4_parallelism
+            self.assertEqual(resolve(self.cfg, upstream_parallelism), "interleave")
+            with self.assertRaisesRegex(ValueError, "Prefill CP on HIP"):
+                upstream_parallelism(self.cfg)
+            self.cfg.ep_size = 4
+            with self.assertRaisesRegex(ValueError, "requires interleave CP8"):
+                resolve(self.cfg, upstream_parallelism)
+            self.cfg.enable_prefill_cp = False
+            self.assertEqual(resolve(self.cfg, upstream_parallelism), "interleave")
+            self.cfg.enable_prefill_cp = True
+            self.cfg.arch = self.hf.architectures[0] = "OtherModel"
+            with self.assertRaisesRegex(ValueError, "Prefill CP on HIP"):
+                resolve(self.cfg, upstream_parallelism)
+            self.cfg.arch = self.hf.architectures[0] = "DeepseekV4ForCausalLM"
+            self.cfg.tp_size = 7
+            with self.assertRaisesRegex(ValueError, "invalid topology"):
+                resolve(self.cfg, upstream_parallelism)
 
     def test_cp_runner_gets_full_embeddings_and_positions_for_sharding(self):
         model = SimpleNamespace(model=SimpleNamespace(embed_tokens=lambda ids: list(ids)))
