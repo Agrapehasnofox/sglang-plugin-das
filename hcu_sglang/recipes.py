@@ -155,6 +155,18 @@ def _qwen_27b_format(text, quant, compression, args):
     return None
 
 
+def _group_is_w4a16_g32(group: dict) -> bool:
+    weight = group.get("weights")
+    return (
+        isinstance(weight, dict) and weight.get("type") == "int"
+        and weight.get("num_bits") == 4 and weight.get("strategy") == "group"
+        and weight.get("group_size") == 32 and weight.get("symmetric") is True
+        and not weight.get("actorder") and not weight.get("dynamic")
+        and group.get("input_activations") is None and group.get("output_activations") is None
+        and group.get("targets") == ["Linear"]
+    )
+
+
 def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
     """Reduce a checkpoint config.json to the facts recipes match on."""
     args = args or {}
@@ -169,8 +181,16 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
     if isinstance(quant, dict) and isinstance(quant.get("config_groups"), dict):
         groups = [g for g in quant["config_groups"].values() if isinstance(g, dict)]
 
+    architecture = (config.get("architectures") or [None])[0]
     family = None
-    if (config.get("model_type") == "qwen4_moe" and not quant
+    if ((config.get("model_type"), architecture) in (
+            ("kimi_k3", "KimiK3ForConditionalGeneration"),
+            ("kimi_k31", "KimiK31ForConditionalGeneration"))
+            and (compression or quant)
+            and all(isinstance(spec, dict) and spec.get("quant_method") == "slimquant_w4a8"
+                    for spec in (compression, quant) if spec is not None)):
+        family = "kimi_k3_slimquant_w4a8"
+    elif (config.get("model_type") == "qwen4_moe" and not quant
             and compression_method == "slimquant_w8a8"):
         family = "channel_int8"
     elif groups and all(_group_is_fp8_channel(g) for g in groups):
@@ -179,11 +199,26 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         family = "channel_int8"
     elif isinstance(quant, dict) and quant.get("quant_method") == "compressed-tensors":
         family = "compressed-tensors-other"
+        if (config.get("model_type") == "kimi_k25" and quant.get("format") == "pack-quantized"
+                and groups and len(groups) == len(quant["config_groups"])
+                and all(_group_is_w4a16_g32(g) for g in groups)):
+            family = "w4a16_g32"
 
     return {
-        "architecture": (config.get("architectures") or [None])[0],
+        "architecture": architecture,
         "model_type": config.get("model_type"),
         "text_model_type": text.get("model_type"),
+        "hidden_size": text.get("hidden_size"),
+        "n_routed_experts": text.get("n_routed_experts"),
+        "num_experts": text.get("num_experts"),
+        "moe_intermediate_size": text.get("moe_intermediate_size"),
+        "num_hidden_layers": text.get("num_hidden_layers"),
+        "num_experts_per_tok": text.get("num_experts_per_tok"),
+        "tp_size": args.get("tp_size", "1"),
+        "ep_size": args.get("ep_size", "1"),
+        "pp_size": args.get("pp_size", "1"),
+        "moe_runner_backend": args.get("moe_runner_backend", "auto"),
+        "linear_attn_prefill_backend": args.get("linear_attn_prefill_backend"),
         "source_model_type": text.get("source_model_type"),
         "qwen_27b_format": _qwen_27b_format(text, quant, compression, args),
         "is_35b": text.get("hidden_size") == 2048 and text.get("num_experts") == 256,
@@ -447,6 +482,11 @@ def apply(recipe_name: str | None = None, argv: list[str] | None = None, *, rest
 
     if not is_hcu():
         return {}
+    if recipe.get("hcu_archs"):
+        from hcu_sglang.utils.detection import _detection_arch
+
+        if _detection_arch().split(":", 1)[0] not in recipe["hcu_archs"]:
+            return {}
 
     configured = _operator_config()
     env, sources = resolve(recipe, args, configured=configured)
@@ -519,6 +559,11 @@ def _reexec(env: dict, argv: list[str]) -> None:
 
 
 _MODEL_FLAGS = ("--model-path", "--model")
+_PARALLEL_FLAGS = {
+    "--tp": "tp_size", "--tensor-parallel-size": "tp_size",
+    "--ep": "ep_size", "--expert-parallel-size": "ep_size",
+    "--pp": "pp_size", "--pipeline-parallel-size": "pp_size",
+}
 # Flags that take a following value. Booleans such as --enable-dp-attention or
 # --ple-offload-embedding must NOT appear here: listing one makes the parser
 # swallow the next flag as its value.
@@ -527,7 +572,7 @@ _VALUE_KEYS = (
     "disaggregation_mode", "disaggregation_transfer_backend",
     "quantization", "kv_cache_dtype", "attention_backend", "speculative_algorithm",
     "dtype", "context_length", "moe_runner_backend", "prefill_delayer_queue_min_ratio",
-    "ple_offload_backend",
+    "ple_offload_backend", "linear_attn_prefill_backend",
 )
 
 
@@ -555,6 +600,8 @@ def parse_launch_args(argv: list[str]) -> dict:
         flag, equal, value = token.partition("=")
         if flag in _MODEL_FLAGS:
             name = "model_path"
+        elif flag in _PARALLEL_FLAGS:
+            name = _PARALLEL_FLAGS[flag]
         elif flag.startswith("--"):
             name = flag[2:].replace("-", "_")
         else:
