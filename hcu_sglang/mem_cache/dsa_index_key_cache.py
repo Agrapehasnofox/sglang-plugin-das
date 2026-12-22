@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
+import inspect
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
-
-from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 
+from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from hcu_sglang.mem_cache.dsa_index_cache_mode import IndexKCacheMode
 from hcu_sglang.utils.detection import is_hcu_native_fp8_supported
 
@@ -18,10 +18,17 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
+def _page_stride(buf: torch.Tensor) -> int:
+    num_pages, page_bytes = buf.shape
+    assert buf.stride(1) == 1
+    page_stride = buf.stride(0) if num_pages > 1 else page_bytes
+    assert page_stride >= page_bytes and page_stride % 4 == 0
+    return page_stride
+
+
 def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
     loc = loc.to(torch.int64)
-    num_pages, buf_numel_per_page = buf.shape
-    del num_pages
+    _, buf_numel_per_page = buf.shape
     (num_tokens_to_write,) = loc.shape
     num_index_k, index_head_dim = index_k.shape
     if index_k_scale.ndim == 1:
@@ -44,11 +51,20 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
         fp8_dtype = torch.float8_e4m3fn
     assert index_k.dtype == fp8_dtype
     assert index_k_scale.dtype == torch.float32
-    assert buf.is_contiguous()
+    buf_page_stride = _page_stride(buf)
     assert loc.is_contiguous()
     assert index_k.is_contiguous()
     assert index_k_scale.is_contiguous()
-    dsa_index_k_cache._set_k_and_s_triton_kernel[(num_tokens_to_write,)](
+    kernel = dsa_index_k_cache._set_k_and_s_triton_kernel
+    arg_names = getattr(kernel, "arg_names", None)
+    if arg_names is None:
+        arg_names = inspect.signature(kernel).parameters if callable(kernel) else ()
+    if "BUF_NUMEL_PER_PAGE" in arg_names and "BUF_PAGE_STRIDE" not in arg_names:
+        assert buf.is_contiguous()
+        page_arg = {"BUF_NUMEL_PER_PAGE": buf_numel_per_page}
+    else:
+        page_arg = {"BUF_PAGE_STRIDE": buf_page_stride}
+    kernel[(num_tokens_to_write,)](
         buf.view(fp8_dtype),
         buf.view(torch.float32),
         loc,
@@ -56,7 +72,7 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
         index_k_scale,
         index_k.stride(0),
         PAGE_SIZE=64,
-        BUF_NUMEL_PER_PAGE=buf_numel_per_page,
+        **page_arg,
         NUM_K_ELEMS_PER_TOKEN=index_head_dim,
         S_OFFSET_NBYTES_IN_PAGE=64 * index_head_dim,
         PRESHUFFLE_TILE=0,
@@ -67,10 +83,8 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         self._hcu_linear_fp8_index_cache = (
-            type(self) is IndexKeyCache
-            and is_hcu_native_fp8_supported()
+            is_hcu_native_fp8_supported()
             and getattr(pool, "index_k_cache_mode", None) is IndexKCacheMode.FP8_SCALED
-            and not getattr(pool, "layer_shard_enabled", False)
             and getattr(pool, "index_page_size", None) == 64
             and pool.page_size % 64 == 0
             and getattr(pool, "index_kpool", None) == 1
@@ -80,20 +94,22 @@ class IndexKeyCache:
         num_pages = (
             index_buf_size + self._storage_page_size + 1
         ) // self._storage_page_size
-        with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            with (
+        with (
+            pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+            (
                 torch.cuda.use_mem_pool(pool.custom_mem_pool)
                 if pool.custom_mem_pool
                 else nullcontext()
-            ):
-                self.buffer = [
-                    torch.zeros(
-                        self._buffer_shape(self._layer_num_pages(i, num_pages)),
-                        dtype=pool.index_k_with_scale_buffer_dtype,
-                        device=pool.device,
-                    )
-                    for i in range(pool.indexer_layer_num)
-                ]
+            ),
+        ):
+            self.buffer = [
+                torch.zeros(
+                    self._buffer_shape(self._layer_num_pages(i, num_pages)),
+                    dtype=pool.index_k_with_scale_buffer_dtype,
+                    device=pool.device,
+                )
+                for i in range(pool.indexer_layer_num)
+            ]
 
     @property
     def _storage_page_size(self) -> int:
@@ -131,7 +147,11 @@ class IndexKeyCache:
         if tgt_loc.numel() == 0:
             return
 
-        page_size = self._storage_page_size
+        page_size = (
+            self.pool.index_page_size
+            if self._hcu_linear_fp8_index_cache
+            else self._storage_page_size
+        )
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
         tgt_page = tgt_loc_flat // page_size
@@ -148,6 +168,8 @@ class IndexKeyCache:
         for index_k in self.buffer:
             if index_k.shape[0] == 0:
                 continue
+            if self._hcu_linear_fp8_index_cache:
+                index_k = self._kernel_view(index_k)
             k_view = index_k[:, :k_bytes_per_page].view(
                 -1, page_size, k_bytes_per_token
             )
@@ -211,7 +233,9 @@ class IndexKeyCache:
 
     def _store_quantized_buffer(self, buf, loc, index_k, index_k_scale):
         if getattr(self.pool, "use_int8_index_k_cache", False):
-            from hcu_sglang.mem_cache.dsa_index_cache_mode import create_index_k_int8_aliases
+            from hcu_sglang.mem_cache.dsa_index_cache_mode import (
+                create_index_k_int8_aliases,
+            )
 
             keys, scales = create_index_k_int8_aliases(buf)
             pages = loc // self.pool.index_page_size

@@ -88,6 +88,8 @@
 
 - [2026-12-22 采样惩罚与投机验证](#2026-12-22-采样惩罚与投机验证)
 
+- [2026-12-22 HCU LayerSplit 线性 FP8 Index-K 缓存读写对齐](#2026-12-22-hcu-layersplit-线性-fp8-index-k-缓存读写对齐)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7836,3 +7838,17 @@ HCU 插件在 SGLang 1.0.0 的采样接口上实现 [上游 #52035](https://gith
 - CPU 与 BW1100 上分别用官方 1.0.1 的 PyTorch 计数和验证逻辑作对照，FP32、BF16 随机链和分叉树的 860160 个 logits 及计数均相同。两种设备均通过原生 SamplingBatchInfo 构造、合并、筛选、Hook 分发及链式调整检查。7 项新增回归覆盖历史重放、重复 ID、拒绝分支、最短长度、异常恢复和 GLM 策略组合。
 - 两份独立临时源码树都补了空的 tests 包入口以免第三方同名包遮蔽。HCU 镜像下全量 unittest 基线 857 项、修复版 864 项，各跳过 59 项，均仅 diffusion FP8 默认注册列表断言失败。未修改该模块。尚未跑 NGRAM、DFLASH、DSPARK、EAGLE3 或 STANDALONE 的整模服务，未测大批量显存和吞吐。PyTorch 验证路径会按验证行和词表宽度分配临时张量。五路请求拆分预填充时观察到零惩罚对照也可能存在 logits 差异，具体原因待查。
 - CI 配置服务验证后补充了无效 ID 的长度过滤、最后一个带惩罚请求退出时的状态清理和 Hook 配对声明。最终代码用重启后的相同镜像再跑，关闭 prefill 图并将 decode 图批次上限设为 8。presence、frequency、repetition 三组超差分别为 0/3744、0/3354、0/206，最短长度 6 组均符合预期，确定性短问正常返回 8。原 CI 的八种编程语言问题按原参数并发重放 4 次，未改分支全部返回八行，带图修复版有 3 次返回八行，1 次在 8192 token 截断且正文为空。随机回答仍可能反复计数，未复跑 CI 判重器。
+
+## 2026-12-22 HCU LayerSplit 线性 FP8 Index-K 缓存读写对齐
+
+在 HCU 上启用 `index_kpool=1` 的原生 FP8 Index-K 缓存时，LightOp 融合写入按行连续布局写入缓存；常规 `IndexKeyCache` 通过 `_hcu_linear_fp8_index_cache` 显式走线性读取 `GetKAndS.triton`。但开启 `--enable-dsa-cache-layer-split` 后，缓存类为子类 `LayerSplitIndexKeyCache` 且 `layer_shard_enabled=True`，原判断将其排除，导致 Prefill 读取回退到 `GetKAndS.execute` 并在默认 preshuffle 门控开启时按 16×16 交错格式误读，超过 `index_topk` 窗口的长上下文推理出现回答异常与复读。同时 `_set_linear_k_and_scale` 仍向 SGLang 1.0.0 的 `_set_k_and_s_triton_kernel` 传递旧参数名 `BUF_NUMEL_PER_PAGE`，与 1.0.0 实际签名 `BUF_PAGE_STRIDE` 不匹配。
+
+- `hcu_sglang/mem_cache/dsa_index_key_cache.py`：移除 `_hcu_linear_fp8_index_cache` 对 `type(self) is IndexKeyCache` 与 `not layer_shard_enabled` 的排除条件，使 `LayerSplitIndexKeyCache` 在 `index_kpool=1` 的原生 FP8 场景下共用线性读取 `GetKAndS.triton` 与 `PRESHUFFLE_TILE=0` 线性写入；`_set_linear_k_and_scale` 在插件内计算页步长，按写入内核签名选择页参数；`IndexKeyCache.move` 在线性缓存下按 `index_page_size` 与 `_kernel_view` 移动 token。不影响 `index_kpool=4`（Flash FP8 KPool）、INT8、BF16 及 Decode LightOp 路径，不新增或修改环境变量默认值。
+- `hcu_sglang/mem_cache/dsa_cache_layer_split.py`：`LayerSplitIndexKeyCache` 显式保留 `_storage_page_size = self.pool.page_size` 以维持 owner buffer、remote scratch、broadcast 与 CPU 卸载的物理页宽不变，新增 `_index_page_view` 在读写、镜像拷贝与备用写入视图处对齐 `index_page_size`。
+- `tests/test_dsa_layersplit_linear_cache.py`：指定官方 1.0.0 源码根目录后，在模拟 preshuffle 门控开启的环境下验证普通与 LayerSplit 线性读写命中、owner 镜像、compact 广播、跨页移动、CPU 卸载恢复、带行间填充的 `BUF_PAGE_STRIDE` 写入，以及 `kpool=4` FP8/INT8/BF16 非目标路径，5/5 通过（修复前基线反向复现 9 项断言失败与 4 项签名错误）。注：线上生产建池由 `dsa_page.py` 约束为 `page_size == 64 * index_kpool`，128/256 页宽仅在缓存组件层验证。
+- 实机常规 PD 回归（单机 8 卡分 4 卡 CP4 + LayerSplit Prefill 与 4 卡常规 DP4EP4 Decode，默认 preshuffle 门控开启，叠加已有 CP 切分修复）：33 / 3185 / 5484 / 5485 token 四条测试请求全部 `stop` 且精准答对（`cached_tokens=0`，5484/5485 分别生成 75/72 token，四个 Prefill rank 均命中 `LayerSplitIndexKeyCache` 的线性 `GetKAndS.triton` 分支，修复前同配置 5484/5485 均复读至长度上限）。
+- 本地 `python3 ci/l0_gate.py`、Ruff 0.12.1、已有 DSA/cache 单测（45 tests，2 skipped，另补跑 MQA 调度 3/3）、Python 语法检查及 `git diff --check` 均通过。尚未覆盖全量数据集精度评测与性能基准对比。
+
+PR #369 评审修复。较早的宿主缺少私有函数 `_page_stride`，线性写入会抛出 `AttributeError`。插件现在检查页内连续性，单页取页宽，多页取实际行步长，并要求步长不小于页宽且按 4 字节对齐。写入时优先读取 Triton 内核的 `arg_names`，缺失时用 `inspect.signature`。仅声明 `BUF_NUMEL_PER_PAGE` 的旧接口要求缓冲区连续，传入每页元素数。其余接口传入 `BUF_PAGE_STRIDE`，允许行间填充。
+
+本次在指定的 1.0.0 参考源码上运行 CPU 回归，模拟宿主缺少该函数和新旧内核签名。修复前 5 个子用例复现异常，修复后 `tests/test_dsa_layersplit_linear_cache.py` 7/7 通过，覆盖单页、连续多页、行间填充、页内不连续、页重叠与步长未对齐。`ci/l0_gate.py`、Ruff 0.17.8、`py_compile` 和 `git diff --check` 均通过。本次未在旧宿主或真实设备上运行内核，上述实机结果来自此前验证。
