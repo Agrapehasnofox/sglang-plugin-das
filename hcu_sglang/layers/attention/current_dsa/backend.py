@@ -2440,10 +2440,7 @@ class DeepseekSparseAttnBackend(
 
         phase = (
             "decode"
-            if (
-                forward_batch.forward_mode.is_target_verify()
-                or forward_batch.forward_mode.is_draft_extend_v2()
-            )
+            if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
             else "prefill"
         )
         kpool_sparse_prefill = (
@@ -2599,18 +2596,22 @@ class DeepseekSparseAttnBackend(
 
         # todo hisparse: to cover more backends
         if self.hisparse_coordinator is not None:
-            if forward_batch.forward_mode.is_target_verify():
+            if forward_mode.is_target_verify():
                 num_reqs = forward_batch.req_pool_indices.shape[0]
                 num_steps = self.speculative_num_draft_tokens
+                real_tokens = num_reqs * num_steps
                 assert topk_indices is not None
-                grouped_topk_indices = topk_indices.view(num_reqs, num_steps, -1)
+                grouped_topk_indices = topk_indices[:real_tokens].view(
+                    num_reqs, num_steps, -1
+                )
                 assert metadata.dsa_seqlens_expanded is not None
                 page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
                     forward_batch.req_pool_indices,
                     metadata.dsa_seqlens_expanded,
                     grouped_topk_indices,
                     layer.layer_id,
-                ).view(num_reqs * num_steps, -1)
+                ).view(real_tokens, -1)
+                page_table_1 = self._pad_topk_indices(page_table_1, q_nope.shape[0])
             else:
                 # flash_mla_sparse_fwd / tilelang require int32 page indices.
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(

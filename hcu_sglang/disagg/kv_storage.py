@@ -197,6 +197,47 @@ def setup_state_kv_args(
     return result
 
 
+def around_send_kvcache(
+    original,
+    manager,
+    mooncake_session_id,
+    prefill_kv_indices,
+    dst_kv_ptrs,
+    dst_kv_indices,
+    executor,
+    dst_layer_ids=None,
+    dst_device_kv_indices=None,
+    dst_kv_item_len=None,
+    dst_attn_tp_size=None,
+):
+    if (
+        dst_device_kv_indices is not None
+        and manager.kv_args.mla_compression_ratios is None
+        and manager.kv_args.num_draft_entries == 0
+        and manager.kv_args.kv_layer_ids
+        and dst_layer_ids
+        and len(manager.kv_args.kv_layer_ids) < len(dst_layer_ids) == len(dst_kv_ptrs)
+    ):
+        from sglang.srt.runtime_context import get_spec, process_model_config
+
+        if get_spec().speculative_algorithm is not None:
+            main_layers = process_model_config().num_hidden_layers
+            if max(manager.kv_args.kv_layer_ids) < main_layers <= max(dst_layer_ids):
+                dst_device_kv_indices = None
+    return original(
+        manager,
+        mooncake_session_id,
+        prefill_kv_indices,
+        dst_kv_ptrs,
+        dst_kv_indices,
+        executor,
+        dst_layer_ids=dst_layer_ids,
+        dst_device_kv_indices=dst_device_kv_indices,
+        dst_kv_item_len=dst_kv_item_len,
+        dst_attn_tp_size=dst_attn_tp_size,
+    )
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -215,6 +256,11 @@ def register_hooks():
     )
     HookRegistry.register(
         utils + "setup_state_kv_args", setup_state_kv_args, HookType.AROUND
+    )
+    HookRegistry.register(
+        "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.send_kvcache",
+        around_send_kvcache,
+        HookType.AROUND,
     )
     storage_queues.register_hooks()
     pp_nextn.register_hooks()

@@ -106,13 +106,9 @@ class DSATopKBackend(Enum):
             ):
                 assert topk == 2048
                 assert score.dim() == 2
-                topk_indices = score.new_empty(
-                    (score.size(0), topk), dtype=torch.int32
-                )
-                torch.ops.sgl_kernel.fast_topk(
-                    score, topk_indices, lengths, row_starts
-                )
-                return topk_indices
+                from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+                return fast_topk(score, lengths, topk, row_starts=row_starts)
             from sgl_kernel import fast_topk_v2
 
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
