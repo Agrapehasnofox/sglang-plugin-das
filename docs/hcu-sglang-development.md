@@ -7775,3 +7775,13 @@ gfx938 实机验证使用整理前的临时补丁，配置为 TP8/EP8、交错 C
 - 本地 L0、Python 语法、差异空白和临时目录导览校验通过。两套 Python 环境分别发现 595 和 726 项测试，报错 83 和 36 项，报错用例与各自基线一致。后者从本机缓存加载 PyTorch，仍缺 SGLang、Triton、AITER 等依赖，沙箱也禁止本机端口绑定。未读取线上检查点，未验证 HCU 算子 ABI、实际 NextN 层类型、捕图、换输入重放、精度或性能。
 - 补充修复 Flash INT8 的压缩检查点识别。SGLang 1.0.0 允许显式 `--quantization w8a8_int8` 搭配 `compressed-tensors` 或 `compressed_tensors`。启动默认值和 DeepEP runner 共用量化判断，缺少分组时接受该参数，分组中权重或输入激活明确为浮点或非 8 位时不按 INT8 处理。测试模型路径统一使用 `/models/`。
 - 修复前两种压缩写法各有一例未开启默认开关、一例主 runner 停在 `auto`。修复后覆盖未指定方法、原生 INT8 和两种压缩写法各自有无分组的组合，检查环境开关、主模型与草稿 runner 和 `deepgemm_int8.requested()`，另验证 FP8 分组保留原有默认值和 runner。两套 Python 3.12 环境加载本机缓存的 PyTorch 并指定 1.0.0 源码后，GLM5 CPU 测试各通过 65 项。此次修改的两个 Python 文件通过 Ruff，已有的 `server_args_hooks.py` 仍有导入顺序、类型导入和重复定义告警。未做实机验证。
+
+## 2026-12-22 GLM 单组 LightOp 门控的共享专家列
+
+GLM-4.7、GLM-5、GLM-5.1 和 GLM-5.2 的 FP8 / INT8 配置启用融合共享专家时，对照 LightOp 的 `csrc/moe_fused_gate.cu`，160 和 256 个专家的单组门控支持 8 列，传入含 1 个共享专家的 9 列会被拒绝；8 组、每次选 4 组的 DeepSeek-R1 可以直接传入 9 列。
+
+- `hcu_sglang/layers/moe/topk_source.py` 保留 #337 的 `top_k_for_gate`。两个 LightOp 开关共用 `biased_grouped_topk_gpu` 的拆分条件。仅当开启归一化、分组数和选组数均为 1、专家数为 128、160、192、256、288、384 或 512、有共享列、路由宽度属于 7、8、14、22 且总宽度不在此集合时拆分。算子始终归一化，因此全局开启 LightOp 且 `renormalize=False` 时仍按原宽度调用，不支持的配置保留原报错。
+- GLM 以 8 个路由专家、0 个共享专家调用门控，再补共享列。共享 ID 从物理路由专家数起逐列递增。256 个逻辑专家加 8 个冗余专家时，首个共享 ID 为 264。原生 LightOp 和 HIP JIT 输出的共享 ID 也按冗余数量平移。路由权重已乘系数时共享权重为 1，否则取系数倒数。标准 EP 的共享系数仍只在后处理乘一次。
+- `select_experts` 不再推断门控是否拆分。`_post_process_topk_ids` 根据输出宽度识别共享列，采集、EPLB 求解、映射和记录只接收路由列。HIP/HCU 映射后合回共享列，普通路径将补齐行 ID 全部置 0，DeepEP 跳过补齐 token 时将整行置为 `-1` 并输出 `int64`。保留 MegaMoE 及显式预追加入口，按 rank 分配的共享槽仍由后处理追加。
+- 修复前在 CPU 上复现了 JIT 和 DeepSeek-R1 原生输出的静态映射越界、冗余专家与多共享列 ID 错误、DeepEP 共享列漏掩码及关闭归一化时的错误拆分。修复后，Python 3.12 加载本机缓存的 PyTorch 2.15.0，`tests/test_lightop_moe_fused_gate.py` 12 项和 `test_deepseek_mla_routing.py` 3 项通过。测试执行实际分派与后处理，模拟设备门控和 EPLB，覆盖静态及负载感知路径。
+- L0、Ruff（`E9,F63,F7,F82`）、语法和空白检查通过。Ruff 默认规则的 168 条诊断与修补前一致。全量发现 736 项，跳过 110 项，44 项报错与同环境干净基线逐项一致，涉及缺少运行时依赖和本地测试端口绑定受限。离线导览在临时目录重建并校验，仓库快照未改。未核验容器中的 LightOp 二进制、实卡调用、图重放、分布式通信、整模精度或性能，六条 CI 尚未重跑。

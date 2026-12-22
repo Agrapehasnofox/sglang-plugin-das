@@ -2707,6 +2707,24 @@ def _biased_grouped_topk_postprocess(
     )
 
 
+def _should_split_lightop_shared_experts(
+    num_experts: int,
+    num_expert_group: Optional[int],
+    topk_group: Optional[int],
+    topk_routed: int,
+    num_fused_shared_experts: int,
+) -> bool:
+    single_group_topks = (7, 8, 14, 22)
+    return (
+        num_fused_shared_experts > 0
+        and num_expert_group == 1
+        and topk_group == 1
+        and num_experts in (128, 160, 192, 256, 288, 384, 512)
+        and topk_routed in single_group_topks
+        and topk_routed + num_fused_shared_experts not in single_group_topks
+    )
+
+
 def biased_grouped_topk_gpu(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
@@ -2731,6 +2749,11 @@ def biased_grouped_topk_gpu(
 
     # topk for routed experts only (shared experts are appended separately below)
     topk_routed = topk - num_fused_shared_experts
+    shared_id_base = (
+        expert_location_dispatch_info.num_physical_experts
+        if expert_location_dispatch_info is not None
+        else num_experts
+    )
     # The JIT router accepts one shared bias vector, not per-token bias rows.
     if (
         not dynamic_bias
@@ -2751,7 +2774,7 @@ def biased_grouped_topk_gpu(
         # num_fused_shared_experts slots it writes.
         #
         # AITER folds this route even when no shared slots are requested.
-        return jit_grouped_gate(
+        topk_weights, topk_ids = jit_grouped_gate(
             gating_output,
             correction_bias.to(dtype=torch.float32),
             topk + num_fused_shared_experts if _use_aiter else topk,
@@ -2767,6 +2790,9 @@ def biased_grouped_topk_gpu(
             num_expert_group=num_expert_group,
             topk_group=topk_group,
         )
+        if _is_hip and num_fused_shared_experts and shared_id_base != num_experts:
+            topk_ids[:, -num_fused_shared_experts:] += shared_id_base - num_experts
+        return topk_weights, topk_ids
     if _is_cuda and not dynamic_bias and num_expert_group and num_expert_group > 1:
         # One-warp-per-token CUDA router (same selection as flashinfer's
         # fused_topk_deepseek, ties to the lowest id); shared columns carry
@@ -2939,16 +2965,40 @@ def biased_grouped_topk_gpu(
     elif _use_lightop or (
         envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias
     ):
+        split_shared = renormalize and _should_split_lightop_shared_experts(
+            num_experts, num_expert_group, topk_group, topk_routed, num_fused_shared_experts
+        )
         topk_weights, topk_ids = torch.ops.sglang.hcu_moe_fused_gate(
             gating_output,
             correction_bias,
             num_expert_group,
             topk_group,
-            topk,
-            num_fused_shared_experts,
+            topk_routed if split_shared else topk,
+            0 if split_shared else num_fused_shared_experts,
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
         )
+        if split_shared:
+            if num_fused_shared_experts == 1:
+                topk_ids = F.pad(topk_ids, (0, 1), value=shared_id_base)
+            else:
+                shared_ids = torch.arange(
+                    shared_id_base,
+                    shared_id_base + num_fused_shared_experts,
+                    dtype=topk_ids.dtype,
+                    device=topk_ids.device,
+                )
+                topk_ids = torch.cat([topk_ids, shared_ids.expand(num_tokens, -1)], dim=-1)
+            topk_weights = F.pad(
+                topk_weights,
+                (0, num_fused_shared_experts),
+                value=fused_shared_expert_weight(
+                    routed_scaling_factor=routed_scaling_factor,
+                    fused_in_topk=bool(apply_routed_scaling_factor_on_output),
+                ),
+            )
+        elif num_fused_shared_experts and shared_id_base != num_experts:
+            topk_ids[:, -num_fused_shared_experts:] += shared_id_base - num_experts
         # LightOp already returns HCU expert IDs in its runtime layout. Applying
         # the generic EPLB remap here a second time breaks MiMo routing.
         return topk_weights, topk_ids
@@ -3335,19 +3385,11 @@ def _post_process_topk_ids(
     router_wrote_shared_cols = (
         num_shared_topk_slots > 0 and topk_ids.shape[-1] == topk_config.top_k
     )
-    # The router already wrote the aiter shared columns (see _aiter_append below).
-    _gate_appended = (
-        router_wrote_shared_cols and _use_aiter and not use_per_rank_shared_slots
-    )
-    has_preappended_shared_columns = (
-        num_shared_topk_slots > 0
-        and topk_ids.shape[-1] == topk_config.top_k
-        and (shared_experts_already_appended or get_moe_a2a_backend().is_megamoe())
+    has_preappended_shared_columns = router_wrote_shared_cols and (
+        shared_experts_already_appended or get_moe_a2a_backend().is_megamoe()
     )
     routed_topk_ids = (
-        topk_ids[:, :-num_shared_topk_slots]
-        if _gate_appended or has_preappended_shared_columns
-        else topk_ids
+        topk_ids[:, :-num_shared_topk_slots] if router_wrote_shared_cols else topk_ids
     )
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
     recorder_topk_ids = None
@@ -3379,20 +3421,17 @@ def _post_process_topk_ids(
         else None
     )
     lp_has_shared_cols = shared_topk_ids is None and router_wrote_shared_cols
-    lp_routed_ids = (
-        topk_ids[:, :-num_shared_topk_slots] if lp_has_shared_cols else topk_ids
-    )
     if dispatch_algorithm in ("lp", "load_aware"):
         from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
         lplb_solver = get_global_lplb_solver(layer_id)
         if lplb_solver is not None:
             log2phy_prob = (
-                lplb_solver.solve(lp_routed_ids, num_token_non_padded=num_token_non_padded)
+                lplb_solver.solve(routed_topk_ids, num_token_non_padded=num_token_non_padded)
                 if dispatch_algorithm == "load_aware" or (
                     skip_deepep_padded_tokens and not use_per_rank_shared_slots
                 )
-                else lplb_solver.solve(lp_routed_ids)
+                else lplb_solver.solve(routed_topk_ids)
             )
     if (_is_hip or _is_hcu) and log2phy_prob is None and not skip_deepep_padded_tokens:
         remap_info = (
@@ -3433,7 +3472,7 @@ def _post_process_topk_ids(
         # EP all-reduce that can't run inside compiled regions).
         if log2phy_prob is not None:
             dispatched_ids = expert_location_dispatch.topk_ids_logical_to_physical(
-                lp_routed_ids, expert_location_dispatch_info, log2phy_prob
+                routed_topk_ids, expert_location_dispatch_info, log2phy_prob
             )
             topk_ids = (
                 torch.cat([dispatched_ids, topk_ids[:, -num_shared_topk_slots:]], dim=-1)
@@ -3490,25 +3529,20 @@ def _post_process_topk_ids(
         # Regression: skipping this mask when EPLB is disabled caused garbage
         # MoE routing for models like DeepSeek-R1-MXFP4 (accuracy ~0.09 vs 0.94+).
         eplb_remap_enabled = is_expert_remapping_enabled()
-        remap_info = (
-            expert_location_dispatch_info if is_expert_remapping_enabled() else None
-        )
+        remap_info = expert_location_dispatch_info if eplb_remap_enabled else None
+        shared_cols = None
+        if lp_has_shared_cols and (remap_info is not None or skip_deepep_padded_tokens):
+            shared_cols = topk_ids[:, -num_shared_topk_slots:]
+            topk_ids = routed_topk_ids
         if remap_info is not None and remap_info.ep_dispatch_algorithm in (
             "lp",
             "load_aware",
         ):
             if log2phy_prob is None:
                 raise RuntimeError(f"Missing HIP LPLB solver for layer {layer_id}")
-            dispatched_ids = expert_location_dispatch.topk_ids_logical_to_physical(
-                lp_routed_ids, remap_info, log2phy_prob
+            topk_ids = expert_location_dispatch.topk_ids_logical_to_physical(
+                topk_ids, remap_info, log2phy_prob
             )
-            topk_ids = (
-                torch.cat([dispatched_ids, topk_ids[:, -num_shared_topk_slots:]], dim=-1)
-                if lp_has_shared_cols
-                else dispatched_ids
-            )
-            if lp_has_shared_cols:
-                recorder_topk_ids = dispatched_ids
             remap_info = None
         if skip_deepep_padded_tokens and not use_per_rank_shared_slots:
             # DeepEP disables shared-expert fusion by default. On that main HCU
@@ -3521,13 +3555,12 @@ def _post_process_topk_ids(
             topk_ids = _biased_grouped_topk_postprocess(
                 topk_ids,
                 remap_info,
-                num_token_non_padded,
+                None if lp_has_shared_cols else num_token_non_padded,
                 output_int64=True,
             )
             hip_deepep_postprocessed = True
         else:
             # Let append kernels materialize padded ids when remapping is disabled.
-            eplb_remap_enabled = is_expert_remapping_enabled()
             _fold_pad_into_append = (
                 _aiter_append
                 and not eplb_remap_enabled
@@ -3536,7 +3569,12 @@ def _post_process_topk_ids(
             _fold_pad_weights_into_append = (
                 _fold_pad_into_append and not use_per_rank_shared_slots
             )
-        if not skip_deepep_padded_tokens and not _fold_pad_into_append and not padded_rows_masked:
+        if (
+            shared_cols is None
+            and not skip_deepep_padded_tokens
+            and not _fold_pad_into_append
+            and not padded_rows_masked
+        ):
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=0)
         if (
             envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
@@ -3565,6 +3603,10 @@ def _post_process_topk_ids(
             and not recorder_was_fused
         ):
             topk_ids = topk_ids_logical_to_physical(topk_ids, remap_info, log2phy_prob)
+        if shared_cols is not None:
+            topk_ids = torch.cat([topk_ids, shared_cols], dim=-1)
+            if not skip_deepep_padded_tokens:
+                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=0)
         # NOTE (HIP): padded-token routing-weight zeroing is deferred to the
         # single pass at the end of this function (gated by SGLANG_MORI_NO_PAD_MASK).
         # That final pass re-zeros after any shared-expert append/remap, so a
@@ -3587,9 +3629,7 @@ def _post_process_topk_ids(
 
     if recorder_topk_ids is None and not recorder_was_fused:
         recorder_topk_ids = (
-            topk_ids[:, :-num_shared_topk_slots]
-            if _gate_appended and shared_topk_ids is None
-            else topk_ids
+            topk_ids[:, :-num_shared_topk_slots] if lp_has_shared_cols else topk_ids
         )
 
     if shared_topk_ids is not None:
@@ -3689,7 +3729,7 @@ def _post_process_topk_ids(
                 _padded_row_mask(topk_ids, num_token_non_padded)[:, None], -1
             )
 
-    if skip_deepep_padded_tokens and not hip_deepep_postprocessed:
+    if skip_deepep_padded_tokens and (not hip_deepep_postprocessed or lp_has_shared_cols):
         # Apply this after shared-expert remapping so every padded route,
         # including appended shared slots, is omitted by DeepEP dispatch.
         _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=-1)
