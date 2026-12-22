@@ -272,7 +272,17 @@ def resolve(recipe: dict, args: dict, inherited: dict | None = None,
     configured = dict(configured or {})
 
     if recipe.get("name") == "qwen4-35b-a3b-bf16":
-        args = {**args, "qwen4_35b_pinned_ple": _qwen4_35b_pinned_ple(args, {**configured, **explicit})}
+        overrides = {**configured, **explicit}
+        pinned = _qwen4_35b_pinned_ple(args, overrides)
+        args = {
+            **args,
+            "qwen4_35b_pinned_ple": pinned,
+            "qwen4_35b_pinned_allocator": (
+                pinned and str(overrides.get("HSA_USERPTR_FOR_PAGED_MEM", "0")) == "0"
+                and "PYTORCH_CUDA_ALLOC_CONF" not in overrides
+                and "PYTORCH_HIP_ALLOC_CONF" not in overrides
+            ),
+        }
 
     auto: dict[str, str] = {}
     for key, spec in (recipe.get("auto") or {}).items():

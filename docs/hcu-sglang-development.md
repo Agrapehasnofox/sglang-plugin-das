@@ -7694,3 +7694,10 @@ SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接
 - `MMReceiverBase._process_waiting_requests` 仅对两维均需通信的副本，在执行期间通过带引用计数和 `finally` 还原的轻量分派上下文将针对复合副本 CPU 组的 `torch.distributed.all_reduce` 依次转发到 Attn-TP 与 CP 两个现有 CPU 组，不依赖运行时源码反编译，兼容前序 Hook 包装，也不新建进程组。
 - `tests/test_epd_mm_receiver.py` 的无外部依赖回归用例默认覆盖全拓扑放置、三维混合两阶段 `all_gather_object` 与 `all_reduce`、前序 Hook 兼容、非目标组透传以及异常还原；令 `SGLANG_SOURCE_ROOT` 指向官方 1.0.0 解包目录时，额外执行全部官方接收器与 Encoder 释放端到端测试（8 项全通过）。
 - 本地 L0、已有相关 CPU 测试 66 项、窗口传输及预填充准入测试 9 项、Python 语法和差异空白检查通过。离线导览在忽略目录重建并校验，保留仓库原快照。旧版 `tests/runtime/dsv41_epd_cpu.py` 固定的源码哈希与本次解包版本不同，未改动校验或计入通过项。未覆盖真实跨机集合通信、传输、整模生成、精度或性能。
+
+
+## 2026-12-21 为 Qwen4-35B BF16 pinned PLE 设置分配阈值
+
+在 Qwen4-35B-A3B BF16 启动配方中复用 PLE 形状、精度与 pinned 后端检查。启用 pinned offload 且 USERPTR 关闭时，自动设置 `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`。保留已有分配器配置和显式覆盖，不改动内存分配实现。
+
+在 SGLang 1.0.0 环境中运行 85 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上清除全部 8 项手动配置后，Qwen4-35B-A3B BF16 两个 rank 都记录了 19.07 GiB 的锁页表。图捕获、健康检查和 3 个生成用例通过。未验证完整精度和性能。

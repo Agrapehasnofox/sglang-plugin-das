@@ -424,6 +424,12 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 的调用方仍可手动设置 HSA 变量。GTT 不足时原有的普通内存注册回退仍然有效，
 此时可能再次使用 USERPTR。
 
+对满足上述条件且 `HSA_USERPTR_FOR_PAGED_MEM=0` 的启动，配方在重新执行进程前补入
+`PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`。这项设置对进程内的
+PyTorch 锁页内存分配都生效。日志里可核对 `pinned_max_round_threshold_mb:1024(auto)`。
+如需调整阈值，请在启动前指定完整的 `PYTORCH_ALLOC_CONF`。已有分配器设置会原样保留，
+包括通过 `PYTORCH_CUDA_ALLOC_CONF` 或 `PYTORCH_HIP_ALLOC_CONF` 指定的配置。
+
 ### 通用配置
 
 这些 BF16 计算配方默认设置 `SGLANG_HCU_QWEN4_KV_STORAGE=1`，使用 1.0.0 原生
