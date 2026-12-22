@@ -25,29 +25,41 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - id: decide
+        # Untrusted branch names must reach the shell only via env, never via
+        # ${{ }} text interpolation (expression expansion happens before bash
+        # parsing, so a crafted base branch name could inject commands).
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Label-driven runs are explicit requests: never gate them.
-          if [ "${{ github.event.action }}" = "labeled" ]; then
+          if [ "$EVENT_ACTION" = "labeled" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Drafts wait for "Ready for review".
-          if [ "${{ github.event.pull_request.draft }}" = "true" ]; then
+          if [ "$IS_DRAFT" = "true" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Runs outside a pull request (push to main, manual dispatch) always run.
-          if [ -z "${{ github.event.pull_request.number }}" ]; then
+          if [ -z "$PR_NUMBER" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A head that does not contain the base tip (conflicted or behind)
           # cannot be merged yet; run when the update/resolve push lands.
-          BASE="${{ github.event.pull_request.base.ref }}"
-          git fetch -q origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
-          if git merge-base --is-ancestor \
-              "origin/$BASE" "${{ github.event.pull_request.head.sha }}"; then
+          # fetch-depth: 0 already fetched every branch, so no in-script fetch
+          # is needed and the checkout can drop its credentials. If the base
+          # ref is unexpectedly absent, run CI rather than silently skipping.
+          if ! git rev-parse -q --verify "refs/remotes/origin/$BASE_REF" >/dev/null; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif git merge-base --is-ancestor "refs/remotes/origin/$BASE_REF" "$HEAD_SHA"; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
           else
             echo "skip=true" >> "$GITHUB_OUTPUT"
