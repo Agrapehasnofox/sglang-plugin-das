@@ -1121,7 +1121,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         elif use_groupgemm and not (
             _is_hcu and self.deepep_output_dtype == DispatcherOutputDtype.BF16
         ):
-            if _use_fp8_w8a8_moe:
+            if _use_fp8_w8a8_moe or self.quant_config.get("hcu_w8a8_fp8_dispatch", False):
                 hidden_states = per_token_quant_fp8(hidden_states)
             elif _use_marlin_w16a16_moe:
                 pass
@@ -1243,6 +1243,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
                 self.quant_config.get("hcu_slimquant_w4a8_contiguous_hipc", False)
                 or get_model().quantization in ("slimquant_marlin", "slimquant_w4a8_marlin")
                 or _use_fp8_w8a8_moe
+                or self.quant_config.get("hcu_w8a8_fp8_dispatch", False)
                 or _use_marlin_w16a16_moe
                 or self.quant_config.get("preserve_input_dtype", False)
             )
@@ -1524,7 +1525,10 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         return_recv_hook=self.return_recv_hook,
                     )
                 )
-            elif _use_fp8_w8a8_moe and not preserve_input_dtype:
+            elif (
+                _use_fp8_w8a8_moe
+                or self.quant_config.get("hcu_w8a8_fp8_dispatch", False)
+            ) and not preserve_input_dtype:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
                     _quant_type_dispatch(
                         buffer,

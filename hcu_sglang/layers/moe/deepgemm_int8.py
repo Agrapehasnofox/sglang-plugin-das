@@ -15,7 +15,14 @@ def requested():
         return False
     from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 
-    return (
-        get_moe_runner_backend().is_deep_gemm()
-        and get_moe_a2a_backend().is_deepep()
-    )
+    if not get_moe_a2a_backend().is_deepep():
+        return False
+    runner = get_moe_runner_backend()
+    if runner.is_deep_gemm():
+        return True
+    is_auto = getattr(runner, "is_auto", None)
+    if not (callable(is_auto) and is_auto()):
+        return False
+    from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+
+    return not will_use_aiter_moe()

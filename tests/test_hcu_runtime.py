@@ -39,8 +39,11 @@ class HcuRuntimeTests(unittest.TestCase):
         moe.get_moe_a2a_backend = Mock(
             return_value=SimpleNamespace(is_deepep=lambda: True)
         )
+        backend_selection = ModuleType("hcu_sglang.layers.moe.backend_selection")
+        backend_selection.will_use_aiter_moe = Mock(return_value=False)
         modules = {
             "hcu_sglang.utils.detection": detection,
+            "hcu_sglang.layers.moe.backend_selection": backend_selection,
             "sglang": package("sglang"),
             "sglang.srt": package("sglang.srt"),
             "sglang.srt.utils": sglang_utils,
@@ -66,6 +69,23 @@ class HcuRuntimeTests(unittest.TestCase):
                 self.assertTrue(module.requested())
             moe.get_moe_runner_backend.assert_called_once()
             moe.get_moe_a2a_backend.assert_called_once()
+
+            moe.get_moe_runner_backend.return_value = SimpleNamespace(
+                is_deep_gemm=lambda: False, is_auto=lambda: True
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(module.requested())
+
+            backend_selection.will_use_aiter_moe.return_value = True
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(module.requested())
+            backend_selection.will_use_aiter_moe.return_value = False
+
+            moe.get_moe_runner_backend.return_value = SimpleNamespace(
+                is_deep_gemm=lambda: False, is_auto=lambda: False
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(module.requested())
 
 
     def test_cold_import_keeps_startup_lightweight_and_uses_current_namespace(self):

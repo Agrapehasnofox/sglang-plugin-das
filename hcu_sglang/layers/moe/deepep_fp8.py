@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 import functools
+import os
 from typing import Callable, Optional
 
 import torch
@@ -98,6 +99,34 @@ def get_deepgemm_marlin_weight_pack_fn(
     )
 
 
+def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
+    if not _is_hcu:
+        return False
+    if _use_deepgemm_moe and _use_fp8_w8a8_moe:
+        return True
+    if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not get_bool_env_var(
+        "SGLANG_USE_DEEPGEMM_MOE"
+    ):
+        return False
+    if "SGLANG_USE_FP8_W8A8_MOE" in os.environ and not get_bool_env_var(
+        "SGLANG_USE_FP8_W8A8_MOE"
+    ):
+        return False
+    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
+
+    if not get_moe_a2a_backend().is_deepep():
+        return False
+    runner = get_moe_runner_backend()
+    if runner.is_deep_gemm():
+        return True
+    is_auto = getattr(runner, "is_auto", None)
+    if not (callable(is_auto) and is_auto()):
+        return False
+    from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+
+    return not will_use_aiter_moe()
+
+
 def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     """Keep DSV4-style channel-FP8 experts on the DeepEPMoE HCU kernels.
 
@@ -109,9 +138,7 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     scheme = getattr(layer, "scheme", None)
     config = getattr(layer, "moe_runner_config", None)
     return (
-        _is_hcu
-        and _use_deepgemm_moe
-        and _use_fp8_w8a8_moe
+        _hcu_legacy_channel_fp8_deepep_enabled()
         and type(scheme).__name__ == "CompressedTensorsW8A8Fp8MoE"
         and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
         == QuantizationStrategy.CHANNEL
@@ -662,6 +689,7 @@ def around_ep_init(original, layer, *args, **kwargs):
         bound = inspect.signature(original).bind(layer, *args, **kwargs)
         configure_layer(layer, bound.arguments.get("quant_config"))
         if getattr(layer, "use_int8_w8a8_deepgemm", False):
+            layer.deprecate_flag = False
             layer.dispatcher.set_quant_config({
                 **(getattr(layer.dispatcher, "quant_config", None) or {}),
                 "hcu_w8a8_int8_dispatch": True,
@@ -682,7 +710,11 @@ def around_ep_init(original, layer, *args, **kwargs):
         layer.use_w4a8_marlin = False
         layer.use_w8a8_marlin = False
         layer.use_bf16_marlin = False
-        layer.dispatcher.set_quant_config({**(getattr(layer.dispatcher, "quant_config", None) or {}), "hcu_legacy_groupgemm": True})
+        layer.dispatcher.set_quant_config({
+            **(getattr(layer.dispatcher, "quant_config", None) or {}),
+            "hcu_legacy_groupgemm": True,
+            "hcu_w8a8_fp8_dispatch": True,
+        })
     return result
 
 
