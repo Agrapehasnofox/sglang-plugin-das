@@ -86,6 +86,8 @@
 
 - [2026-12-22 GLM-5.3-Flash 整数量化的 DeepEP runner](#2026-12-22-glm-53-flash-整数量化的-deepep-runner)
 
+- [2026-12-22 采样惩罚与投机验证](#2026-12-22-采样惩罚与投机验证)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7820,3 +7822,17 @@ GLM-4.7、GLM-5、GLM-5.1 和 GLM-5.2 的 FP8 / INT8 配置启用融合共享专
 - `current_dsa/backend.py` 在阶段选择和 HiSparse 换入时使用 `effective_forward_mode`。MLP 同步暂时把模式改为 `EXTEND` 时，原始 `TARGET_VERIFY` 仍调用 `swap_in_selected_pages`，避免 2048 个页地址被映成零；同时当 MLP 同步补齐 `q` 行数超过 `num_reqs * num_steps` 时，仅截取有效行送入换入并在换入后补回 `-1` 对齐行数，避免 `view` 崩溃或行数失配。
 - CPU 回归用 Python 3.12 和 SGLang 1.0.0 解包源码运行 `test_dsa_topk_backend_hisparse.py`、`test_hisparse_pd.py`，13 项通过。覆盖 TopK 接口与回退、三份头文件、发送钩子注册与原生分发、有无 draft、普通及压缩路径、异常透传以及 MLP 同步补齐前后的验证阶段换入。换入反例修复前调用 0 次，修复后调用 1 次并核对注意力实际收到的页表。
 - 已有 8 卡端到端实测中，双端均加载修复。GLM-5.3 W4A8 PD + HiSparse 使用 P 端 CP4 + LayerSplit、D 端 Attn-DP4 + EP4，`top_k=2048`、设备缓冲 4096、主机比 2。输入 33、3185、5484、5485、5837 tokens 的 5 条样本均无缓存命中，全部回答正确。3 条超过 4096 tokens 的请求在 4 个 rank 的 `target_verify` CUDA Graph 重放中均触发冷换入（`skip_io=False`）。P 端 `around_send_kvcache` 发送成功 20/20，无 HTTP 500。本次本地未重跑实机，未测吞吐性能与全量 benchmark。
+
+## 2026-12-22 采样惩罚与投机验证
+
+HCU 插件在 SGLang 1.0.0 的采样接口上实现 [上游 #52035](https://github.com/sgl-project/sglang/pull/52035) 的提交计数和 [上游 #52054](https://github.com/sgl-project/sglang/pull/52054) 的逐位置惩罚语义。上游新版已移除 `sampling.penaltylib`，缺少该包时跳过本组注册。随上游采样框架升级应移除此兼容实现。
+
+- `sampling_penalties.py` 在构建采样批次时接管支持算法的非零惩罚。调度器只重排请求记录，采样端在首次使用或批次变化时建立设备计数表。重新入批时从已有输出恢复。普通采样沿用 `sampling.py` 的 Sampler Hook 并提交采样结果，避免从调度端滞后的输出或提示词末尾重复计数。
+- EAGLE 系列和 NGRAM 逐行计算从根之后到当前节点的历史。已提交的根不再计入，兄弟路径相互隔离。先减去频次和出现惩罚，按最短生成长度屏蔽停止符，再根据正负号缩放重复词的 logits。只按接受索引和有效长度写回采样结果，包含本轮 bonus。已有 GLM 策略包装仍委托原函数，新增包装只提交一次。DFLASH 和 DSPARK 共用链式计算，带惩罚时不走跳过 logits 调整的快速路径。Hook 目标和组合登记见合约及 `hook_guard.py`。
+
+以下为同步前的验证记录（旧证据，不外推）。整模验证基于 `release/sglang_v1.0.0@1aae0e0`，推送前同步至 `570ff1f`。采样相关代码、测试及合约与同步前相同。
+
+- 在 BW1100 96G 双卡、SGLang 1.0.0、adapter `c47f26` 上使用 Qwen3.5-35B-A3B BF16、TP2、FP8 E5M2 KV。EAGLE 步数 3、topk 1、验证宽度 4。固定输入按相同生成前缀比较候选与未出现参考 ID 的 logprob 差，容差 0.001。基线 presence 有 642/3744 处超差，frequency 有 1430/3744 处。带图修复版分别为 0/3744 和 0/3354，分母随输出分歧而变化。重复惩罚的 206 个可比位置均符合缩放公式。最短生成长度 2、3、4、5、7、10 的停止位置全部正确。关闭 EAGLE 后也验证了上述四项。
+- CPU 与 BW1100 上分别用官方 1.0.1 的 PyTorch 计数和验证逻辑作对照，FP32、BF16 随机链和分叉树的 860160 个 logits 及计数均相同。两种设备均通过原生 SamplingBatchInfo 构造、合并、筛选、Hook 分发及链式调整检查。7 项新增回归覆盖历史重放、重复 ID、拒绝分支、最短长度、异常恢复和 GLM 策略组合。
+- 两份独立临时源码树都补了空的 tests 包入口以免第三方同名包遮蔽。HCU 镜像下全量 unittest 基线 857 项、修复版 864 项，各跳过 59 项，均仅 diffusion FP8 默认注册列表断言失败。未修改该模块。尚未跑 NGRAM、DFLASH、DSPARK、EAGLE3 或 STANDALONE 的整模服务，未测大批量显存和吞吐。PyTorch 验证路径会按验证行和词表宽度分配临时张量。五路请求拆分预填充时观察到零惩罚对照也可能存在 logits 差异，具体原因待查。
+- CI 配置服务验证后补充了无效 ID 的长度过滤、最后一个带惩罚请求退出时的状态清理和 Hook 配对声明。最终代码用重启后的相同镜像再跑，关闭 prefill 图并将 decode 图批次上限设为 8。presence、frequency、repetition 三组超差分别为 0/3744、0/3354、0/206，最短长度 6 组均符合预期，确定性短问正常返回 8。原 CI 的八种编程语言问题按原参数并发重放 4 次，未改分支全部返回八行，带图修复版有 3 次返回八行，1 次在 8192 token 截断且正文为空。随机回答仍可能反复计数，未复跑 CI 判重器。

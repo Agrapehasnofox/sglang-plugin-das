@@ -58,6 +58,9 @@ _M31_MOE = "sglang.srt.models.minimax_m3.MiniMaxM3MoE.forward_deepep"
 _M31_DECODE = "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode"
 
 SAFE_AROUND_PAIRS: dict[str, str] = {
+    "sglang.srt.speculative.eagle_utils.eagle_sample":
+        "The penalty hook adjusts verify rows and commits the returned tokens. "
+        "The GLM sampling policy always delegates within its scoped context.",
     "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.prepare_paged_mha_query":
         "outer descale fill always calls through first; inner keeps unscaled BF16 queries "
         "for FP8 KV without RoPE and delegates otherwise",

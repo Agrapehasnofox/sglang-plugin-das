@@ -28,7 +28,7 @@ def around_forward(
             all_greedy=sampling_info.is_all_greedy,
         )
         return torch.empty((0,), dtype=torch.int64, device=logits.device)
-    return original(
+    ids = original(
         self,
         logits_output,
         sampling_info,
@@ -38,6 +38,10 @@ def around_forward(
         positions,
         logprob_logits=logprob_logits,
     )
+    step = getattr(sampling_info, "_hcu_step", None)
+    if step is not None:
+        step.commit(ids)
+    return ids
 
 
 def register_hooks():
@@ -48,3 +52,6 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.layers.sampler.Sampler.forward", around_forward, HookType.AROUND
     )
+    from hcu_sglang import sampling_penalties
+
+    sampling_penalties.register_hooks()
