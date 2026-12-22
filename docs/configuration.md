@@ -396,6 +396,18 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 `auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
 主机内存并映射到设备。
 
+## Qwen3.5、3.6、3.8 的 27B 启动配方
+
+启动器根据本地 `config.json` 识别 `qwen3_5` 的 27B 稠密模型。文本模型为
+`qwen3_5_text`，层数为 64，隐藏维度为 5120，前馈中间维度为 17408。
+`qwen3-27b.yaml` 支持 BF16，以及计算精度为 BF16、权重按通道量化、
+激活按 token 动态量化的 compressed-tensors FP8 和 INT8 权重。
+配方读取 `quantization_config` 或 `compression_config`。两者冲突时跳过。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
+HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
+启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
+
 ## Qwen3.8 和 Qwen4 的其他精度配方
 
 `hcu_sglang/recipes.py` 从本地配置读取模型类型、文本维度、精度和量化分组。
