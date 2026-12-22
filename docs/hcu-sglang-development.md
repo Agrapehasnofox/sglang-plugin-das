@@ -7715,6 +7715,16 @@ SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接
 
 在 SGLang 1.0.0 环境中运行 95 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上使用合并后的 27B 配方验证 Qwen3.6 BF16 和 Qwen3.8 INT8，各 3 个问答及 MTP 计数通过。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证完整精度和性能。
 
+## 2026-12-22 HY4-preview Channel FP8 W8A8 专家层加载
+
+本次提交独立适配 SGLang 1.0.0 的 FP8 权重加载。交错 Prefill CP8 的整模配置还需 #346 的 HIP 并行校验修复。请求 `slimquant_marlin` 且 compressed-tensors 元数据为 `float-quantized` 时，延迟注册入口选择 `compressed-tensors`，与实际配置类的 FP8 选择一致。这一选择适用于所有匹配该格式的模型。整数量化和缺少格式的配置保持原行为。
+
+HYV4 主模型与 NEXTN 加载期间，融合专家权重加载函数查找的 `w13_weight_scale_inv`、`w2_weight_scale_inv` 可能只有不带 `_inv` 的通道量化参数。仅在原键缺失且通道形状匹配时为本次调用提供别名，保留宿主的 gate/up 拆分及 EP 分配。加载结束或抛错后恢复原处理方式。
+
+gfx938 实机验证使用整理前的临时补丁，配置为 TP8/EP8、交错 CP8、DeepEP auto、DSA FlashMLA、E4M3 KV、NEXTN 3/1/4，设置 `SGLANG_USE_DEEPGEMM_MOE=1` 和 `SGLANG_USE_FP8_W8A8_MOE=1`。不传已移除的 `--enable-dp-attention`。专家 scale 未匹配告警由 1248 条降至 0，三条对话正确。GSM8K 前 200 题零样本、关闭思考、温度 0、并发 16，答对 193 题，无截断。
+
+整理版使用插件 Hook 限制加载范围，去掉临时打印。同镜像验证主模型及 NEXTN 的两种 scale 写入，HYV4 FP8、Prefill CP 和 HY4 W4A8 共 20 项测试通过。未用整理版重跑整模、GSM8K 或性能测试。
+
 ## 2026-12-21 为 Qwen 27B 的 FA3 单实例启用 HCU KV 布局
 
 仅为 Qwen 27B 的 BF16 和逐通道 FP8、INT8 单实例 FA3 启动自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。未指定 FA3、分开指定预填充或解码后端、P/D 分离时都跳过。保留配置文件和显式环境的优先级，公共 KV 布局默认值不变。
