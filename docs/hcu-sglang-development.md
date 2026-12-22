@@ -7695,7 +7695,6 @@ SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接
 - `tests/test_epd_mm_receiver.py` 的无外部依赖回归用例默认覆盖全拓扑放置、三维混合两阶段 `all_gather_object` 与 `all_reduce`、前序 Hook 兼容、非目标组透传以及异常还原；令 `SGLANG_SOURCE_ROOT` 指向官方 1.0.0 解包目录时，额外执行全部官方接收器与 Encoder 释放端到端测试（8 项全通过）。
 - 本地 L0、已有相关 CPU 测试 66 项、窗口传输及预填充准入测试 9 项、Python 语法和差异空白检查通过。离线导览在忽略目录重建并校验，保留仓库原快照。旧版 `tests/runtime/dsv41_epd_cpu.py` 固定的源码哈希与本次解包版本不同，未改动校验或计入通过项。未覆盖真实跨机集合通信、传输、整模生成、精度或性能。
 
-
 ## 2026-12-21 为 Qwen4-35B BF16 pinned PLE 设置分配阈值
 
 在 Qwen4-35B-A3B BF16 启动配方中复用 PLE 形状、精度与 pinned 后端检查。启用 pinned offload 且 USERPTR 关闭时，自动设置 `PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`。保留已有分配器配置和显式覆盖，不改动内存分配实现。
@@ -7719,3 +7718,19 @@ SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接
 仅为 Qwen 27B 的 BF16 和逐通道 FP8、INT8 单实例 FA3 启动自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。未指定 FA3、分开指定预填充或解码后端、P/D 分离时都跳过。保留配置文件和显式环境的优先级，公共 KV 布局默认值不变。
 
 在 SGLang 1.0.0 环境中运行 101 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上使用合并后的 27B 配方验证 Qwen3.6 BF16 和 Qwen3.8 INT8，各 3 个问答及 MTP 计数通过。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证跨节点传输、完整精度和性能。
+
+## 2026-12-21 GLM-5.3 主模型与 NextN 的 Prefill CP 行对齐
+
+在 `b4701bee` 上用 SGLang 1.0.0 源码和 CPU 张量复现了 44 token 提示词的错位。44 个 token、CP4 时，模型保留 44 行 Q，Indexer 的 `ks` 只有 11 行。`current_dsa/indexer.py` 的 `_get_topk_ragged` 按这 11 行回填，余下 33 行保持为 `-1`。修复后每个 rank 按 `rank::4` 取 11 行，Q 与缓存长度数组都补到 12 行。合并四个 rank 的有效 TopK 后覆盖原始 44 行。
+
+修改前全仓检索了 CP 开关、批次激活、轮转切分、行数补齐、NextN 方法及其导入别名，对照官方源码逐条核对了调用方。
+
+- 官方 `environ.py` 已移除 `SGLANG_ENABLE_CP_V2`。`cp_token_counts.py` 对 HCU 已生效的 `InterleaveCPStrategy` 使用官方 `is_glm_moe_dsa`，只匹配 `GlmMoeDsaForCausalLM` 和 `GlmMoeDsaForCausalLMNextN`，不要求旧开关。W4A8 与 FP8 共用判断，使用这两个架构名的其他版本也走同一分支。`cp_runtime.py` 保留策略的 `can_apply` 和 DP 全零否决，排除同步时临时改成 EXTEND 的解码、空闲、草稿扩展和目标验证。
+- 官方 `models/glm4_moe.py` 中主模型继承 DeepSeekV2 前向。`EagerRunner._execute_extend` 先准备 CP 元数据，再初始化注意力后端。`_execute_extend_cp` 通过 `cp_shard_model_inputs` 一次切分嵌入、位置、输入 ID 和等长的草稿隐藏状态。主模型的 `deepseek_v2/hooks/model.py` 只加首层 KV 预取。退出上下文时恢复共享批次状态。
+- `dsa_utils.py` 对普通 GLM 的 interleave 直接复用批次的 `is_cp_active`，即使长度整除也不能单独切元数据。`current_dsa/cp_helpers.py` 已直接导出该函数。`backend.py` 依同一策略切请求、展开长度、`ks/ke` 和请求索引，同时对无缓存前缀的 `TopkTransformMethod.RAGGED` 路径（`flashmla_sparse`、`triton_sparse_mla`、`flashmla_sparse_q8`）在 `bs_idx_cpu` 过滤掉部分请求时一律生成并应用 `ragged_fresh_kv_rows`，避免非 KPool 普通 GLM 合批时过滤后的 `topk_indices_offset` 与完整拼接 KV 错位跨请求读错行。`pad_dsa_cache_seqlens` 经 `cal_padded_tokens` 读取 `per_rank_actual_token`，无需再改补齐算法。
+- `models/deepseek/deepseek_nextn/methods/model.py` 在策略激活时跳过旧式隐藏状态和位置切分，以及对应的手动收集。可发布的 TopK 由 `IndexTopKShareState.update` 收集一次。仅恢复策略而保留原 NextN 前向的对照中，解码层收到 3 行，预期为 12 行。保留 MoE gate 和 DeepSeekV4 也会引用的私有开关。
+- PR #349 的 Glm5Next 仍在模型内建立旧式 `ContextParallelMetadata`，保留按物理行切分、草稿限制、KPool 和 MLA 收集。DeepSeekV2、V3、V3.2、V4、HYV4、MiniMax 和 Muse 的开关策略不变。`forward_batch.py` 沿用策略的 MoE 有效行数及补齐逻辑，只有 Zigzag 使用同步的 DP 分片计数。LayerSplit 的层归属、草稿暂存区与 KV 预取、HiCache 写回确认均未修改。
+
+将仓库根目录和官方 1.0.0 解包目录加入 `PYTHONPATH`，在装有 CPU PyTorch 的 Python 3.12 环境运行 `python3.12 -m unittest tests.runtime.test_glm53_cp_active_alignment tests.runtime.test_dsa_cp_interleave`。新增 8 项和既有 10 项通过。覆盖 CP4 和 CP8 全部 rank，单请求 33、43、44、45、48、64、3185 个 token，合批 `[3, 40]`、`[3, 5, 36]` 与 `[7, 1, 40]` 的 RAGGED 鲜 KV 行归属校验，以及普通 GLM 和 Flash 的 NextN 切分次数。测试执行实际策略、元数据生成、Indexer 回填与 `forward_extend` 代码，用 CPU 替代设备算子、解码层及集合通信。
+
+本地 L0、语法和差异空白检查通过。扩展检查包括隔离设备依赖后运行的 CPU 测试。`tests/runtime/cleanup_cp_utils_cpu.py` 的配置用例在干净基线和本次改动上均失败，测试传入服务参数，当前实现读取环境配置。缺少设备库、完整框架依赖及本地通信权限的用例未完成。目标 8 卡 HCU 节点仍需用 W4A8 和 FP8 核对 44 token 与边界长度生成、各 rank 有效 TopK、多请求合批、NextN 通信、LayerSplit 和 HiCache 读写、图重放、端到端精度与性能。

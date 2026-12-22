@@ -1421,8 +1421,8 @@ class DeepseekSparseAttnBackend(
                     extend_seq_lens,
                 )
                 if (
-                    self._hcu_kpool_sparse_prefill
-                    and self.dsa_prefill_impl == "flashmla_sparse"
+                    self.dsa_prefill_impl
+                    in ("flashmla_sparse", "flashmla_sparse_q8", "triton_sparse_mla")
                     and not has_prefix_sharing
                     and bs_idx_cpu
                     and len(bs_idx_cpu) < batch_size
@@ -2687,7 +2687,10 @@ class DeepseekSparseAttnBackend(
                             v_head_dim=layer.v_head_dim,
                             layer_id=layer.layer_id,
                         )
-                    if self._q8kv8_kv_cat_fusion:
+                    if (
+                        self._q8kv8_kv_cat_fusion
+                        and metadata.ragged_fresh_kv_rows is None
+                    ):
                         # Fused path: no bf16 concat materialization — k and
                         # k_rope are cast-concatenated straight into the fp8
                         # buffer inside the helper.
@@ -2705,6 +2708,10 @@ class DeepseekSparseAttnBackend(
                             layer_id=layer.layer_id,
                         )
                     kv_cache = _cat([k, k_rope], dim=-1)
+                    if metadata.ragged_fresh_kv_rows is not None:
+                        kv_cache = kv_cache.index_select(
+                            0, metadata.ragged_fresh_kv_rows
+                        )
                     return self._forward_flashmla_sparse_q8kv8(
                         q_nope=q_nope,
                         q_rope=q_rope,

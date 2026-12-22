@@ -240,8 +240,13 @@ def forward(
                 hidden_states = self.eh_proj(eh_input)
 
         # Protected platforms retain their model-side token split.
-        use_platform_cp = not enable_cp_v2() and (
-            D.dsa_use_prefill_cp(forward_batch) or C.mla_use_prefill_cp(forward_batch)
+        use_platform_cp = (
+            not enable_cp_v2()
+            and (
+                D.dsa_use_prefill_cp(forward_batch)
+                or C.mla_use_prefill_cp(forward_batch)
+            )
+            and not P.is_cp_active(forward_batch)
         )
         if use_platform_cp:
             hidden_states = C.cp_split_and_rebuild_data(forward_batch, hidden_states)

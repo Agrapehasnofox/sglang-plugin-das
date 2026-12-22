@@ -75,12 +75,20 @@ def _can_dsa_cp_v2_split_uneven(forward_batch: "ForwardBatch") -> bool:
 def can_dsa_prefill_cp_round_robin_split(
     forward_batch: "ForwardBatch", *, allow_legacy_uneven: bool = False
 ):
-    from sglang.srt.layers.cp.utils import enable_cp_v2
+    from sglang.srt.layers.cp.utils import enable_cp_v2, is_cp_active
 
     if not effective_forward_mode(forward_batch).is_context_parallel_extend():
         return False
-    cp_size = U.get_parallel().attn_cp_size
-    if cp_size <= 1 or not is_dsa_prefill_cp_round_robin_split():
+    parallel = U.get_parallel()
+    cp_size = parallel.attn_cp_size
+    if cp_size <= 1:
+        return False
+    if is_hcu() and getattr(parallel, "cp_strategy", None) == "interleave":
+        from sglang.srt.configs.model_config import is_glm_moe_dsa
+
+        if is_glm_moe_dsa(U.process_model_config().hf_config):
+            return is_cp_active(forward_batch)
+    if not is_dsa_prefill_cp_round_robin_split():
         return False
     seq_len = sum(forward_batch.extend_seq_lens_cpu)
     if seq_len < cp_size:
