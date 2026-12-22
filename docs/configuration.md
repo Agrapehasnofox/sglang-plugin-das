@@ -404,6 +404,10 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 激活按 token 动态量化的 compressed-tensors FP8 和 INT8 权重。
 配方读取 `quantization_config` 或 `compression_config`。两者冲突时跳过。
 
+在 HCU 上，配方默认设置 `SGLANG_USE_AITER_LINEAR_ATTN=1`。预填充、解码和投机验证
+在加载对应模块时读取该开关。启动前设置 `SGLANG_USE_AITER_LINEAR_ATTN=0`
+可恢复原有选择。
+
 在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
 HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
 启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
