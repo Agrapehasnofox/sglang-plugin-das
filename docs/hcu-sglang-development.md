@@ -90,6 +90,8 @@
 
 - [2026-12-22 HCU LayerSplit 线性 FP8 Index-K 缓存读写对齐](#2026-12-22-hcu-layersplit-线性-fp8-index-k-缓存读写对齐)
 
+- [2026-12-22 Qwen4 共享专家输入精度](#2026-12-22-qwen4-共享专家输入精度)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7852,3 +7854,14 @@ HCU 插件在 SGLang 1.0.0 的采样接口上实现 [上游 #52035](https://gith
 PR #369 评审修复。较早的宿主缺少私有函数 `_page_stride`，线性写入会抛出 `AttributeError`。插件现在检查页内连续性，单页取页宽，多页取实际行步长，并要求步长不小于页宽且按 4 字节对齐。写入时优先读取 Triton 内核的 `arg_names`，缺失时用 `inspect.signature`。仅声明 `BUF_NUMEL_PER_PAGE` 的旧接口要求缓冲区连续，传入每页元素数。其余接口传入 `BUF_PAGE_STRIDE`，允许行间填充。
 
 本次在指定的 1.0.0 参考源码上运行 CPU 回归，模拟宿主缺少该函数和新旧内核签名。修复前 5 个子用例复现异常，修复后 `tests/test_dsa_layersplit_linear_cache.py` 7/7 通过，覆盖单页、连续多页、行间填充、页内不连续、页重叠与步长未对齐。`ci/l0_gate.py`、Ruff 0.17.8、`py_compile` 和 `git diff --check` 均通过。本次未在旧宿主或真实设备上运行内核，上述实机结果来自此前验证。
+
+## 2026-12-22 Qwen4 共享专家输入精度
+
+Qwen3.8 Flash Next Mixed W4A8 在 compact prefill 开启本地路由和
+`SGLANG_QWEN4_ROUTED_INT8` 时，用 INT8 反量化后的激活调用了独立共享专家和
+门控。路由专家需要的预量化输入不能替代这一路的原始 BF16 激活。
+
+- 在 `models/qwen/qwen4_exp.py` 的 `around_dp_gather` 中，对存在独立共享专家的本地 INT8 路径，将原始激活和 TopK 权重、索引放入同一次分组 Gatherv。共享专家使用聚合结果，路由专家使用聚合后按 token 量化的 codes/scales。未改变无共享专家、非本地路由和关闭 INT8 时的行为。
+- `tests/test_qwen4_shared_gather.py` 覆盖不等长分片、共享输入、路由次序和预量化数据的单次交接。旧实现传输 INT8，修复后传输 BF16。
+- 2026-12-22，SGLang 1.0.0、DTK 26.10、64 GiB HCU 四卡，TP4、注意力 DP4、EP4、EAGLE、FP8 E5M2 KV。原始 dashhub-303 请求及四组路由复测 13/13 正确。16 个同模板校验码样本从 13/16 提升到 16/16，四个不同长度的并发请求均正确。未修改探针。该小样本不代表全量精度。
+- 独立共享专家路径的激活从每元素 1 字节及每行一个 scale 增至每元素 2 字节，各 rank 对聚合后的激活执行量化。尚未评估长上下文吞吐、PD 和其他架构。

@@ -112,11 +112,19 @@ def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=Non
         if not TopKOutputChecker.format_is_standard(selected):
             raise RuntimeError("Qwen4 local routing requires StandardTopKOutput")
     group = get_tp_group()
-    output = DP.get_global_dp_buffer(group)
+    preserve_shared = use_int8 and state["local"] and mlp.shared_expert is not None
     if use_int8:
         if not getattr(mlp.experts.quant_method, "supports_int8_prequant", False):
             raise RuntimeError("Qwen4 INT8 transport requires an explicit INT8 quant method")
         from lightop.quant import per_token_quant_int8
+    if preserve_shared:
+        output, weights, ids = group.all_gatherv(
+            [hidden_states.contiguous(), selected.topk_weights, selected.topk_ids],
+            sizes=sizes,
+        )
+        state["prequant"] = per_token_quant_int8(output)
+    elif use_int8:
+        output = DP.get_global_dp_buffer(group)
         q, scale = per_token_quant_int8(hidden_states.contiguous())
         inputs = [q, scale]
         if state["local"]:
@@ -128,12 +136,16 @@ def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=Non
         if state["local"]:
             weights, ids = gathered[2:]
     else:
+        output = DP.get_global_dp_buffer(group)
         group.all_gatherv(hidden_states, sizes=sizes, output=output)
         weights, ids = group.all_gatherv([selected.topk_weights, selected.topk_ids], sizes=sizes)
     if state["local"]:
         state["topk"] = StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=None)
     if not getattr(around_dp_gather, "reported", False):
-        logger.info("QWEN4_LOCAL_ROUTING sizes=%s local=%s int8_direct=%s", sizes, state["local"], use_int8)
+        logger.info(
+            "QWEN4_LOCAL_ROUTING sizes=%s local=%s int8_direct=%s preserve_shared=%s",
+            sizes, state["local"], use_int8, preserve_shared,
+        )
         around_dp_gather.reported = True
     return output
 
