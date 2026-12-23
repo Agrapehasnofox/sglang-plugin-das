@@ -127,6 +127,7 @@
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3Attention._attend",
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTBlock.__init__",
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTBlock.forward",
+    "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.__init__",
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._embed",
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_predict_targets",
     "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_record_targets",

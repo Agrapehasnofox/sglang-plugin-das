@@ -7972,3 +7972,9 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 
 - 新增 `hcu_sglang/reasoning_parser.py` 并在 `hcu_sglang/__init__.py` 注册 `AROUND` Hook，仅在 HCU 且实例为 `HunyuanDetector` 时生效：当完整文本中存在 `think_end_token` 时优先按 `think_end_token` 切分思考与正文；缺失 `think_end_token`、非推理文本、非 `HunyuanDetector` 或非 HCU 路径均直接委托上游原实现。
 - 新增 `tests/test_hunyuan_reasoning_parser.py`（6 项单元测试），覆盖思考内 `<tool_calls>` 草稿、带后缀的 `<think:opensource>` 标记、缺失 `</think>` 回退、非 Hunyuan 解析器隔离、非 HCU 跳过及 Hook 注册。本地通过 `python3 ci/l0_gate.py` 与 `tests/test_hunyuan_reasoning_parser.py`；另在 SGLang 1.0.0 容器中使用真实 `HunyuanDetector` 与 `HunyuanToolCallParser` 验证端到端解析。未修改流式逐 token 解析路径及非 Hunyuan 模型。
+
+## MiniMax-H3 BF16 Diffusers 权重加载（2026-12-23）
+
+基于 `4a4a984`，在 `MiniMaxH3DiTModel.__init__` 后包装原有的权重预处理器。仅在 HCU 非量化 Diffusers 路径中，当完整转换流不含 `rope.inv_freq` 时，按 `rope_theta`（默认 10000）与 `rope_inv_freq_len` 在 CPU 上生成 FP32 频率。已有张量原样保留，不写权重目录，不改变原生布局的加载路径。同步更新注册契约和回归测试。
+
+验证：在 SGLang 1.0.0 容器中使用 BF16 索引的 638 个键和 meta 占位张量执行真实格式转换，原路径缺少该键，补齐的 16 个 FP32 值与临时权重脚本结果逐位一致。另在 SGLang 1.0.0（20261220-2203）镜像只读挂载新插件，直接加载 14 个 BF16 分片，八卡 TP2 × SP4 全常驻，11 步 TeaCache、seed 1101 的 MP4 与原补权重脚本基线 SHA256 完全相同，全片解码通过。未验证其他并行配置。

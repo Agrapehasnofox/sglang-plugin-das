@@ -26,6 +26,36 @@ def around_apply_qk_norm(
     return q_norm(q), k_norm(k)
 
 
+def after_dit_init(result, model, config, hf_config, quant_config=None, *args, **kwargs):
+    if (
+        not is_hcu()
+        or quant_config is not None
+        or not model.arch.checkpoint_uses_diffusers_layout
+    ):
+        return result
+
+    preprocess = model.preprocess_loaded_state_dict
+    length = model.arch.rope_inv_freq_len
+    theta = hf_config.get("rope_theta", 10000.0)
+
+    def with_rope(weights):
+        seen = False
+        for name, tensor in preprocess(weights):
+            if name == "rope.inv_freq":
+                seen = True
+            yield name, tensor
+        if not seen:
+            powers = torch.tensor(
+                [theta ** (i / length) for i in range(length)],
+                dtype=torch.float32,
+                device="cpu",
+            )
+            yield "rope.inv_freq", powers.reciprocal()
+
+    model.preprocess_loaded_state_dict = with_rope
+    return result
+
+
 def after_post_load_weights(result: Any, model: Any) -> Any:
     if is_hcu():
         model._resolve_attention_backend_once()
@@ -112,6 +142,12 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm",
         around_apply_qk_norm,
         HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+        "MiniMaxH3DiTModel.__init__",
+        after_dit_init,
+        HookType.AFTER,
     )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
