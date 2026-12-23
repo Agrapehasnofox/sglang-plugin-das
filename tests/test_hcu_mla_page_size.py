@@ -12,9 +12,11 @@ source into a base-less copy of its class: this one needs no card. The served mo
 """
 
 import ast
+import inspect
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 SOURCE = Path(__file__).resolve().parents[1] / "hcu_sglang/layers/attention/hcu_mla_backend.py"
 PAGE_SIZE = 64  # the module's own constant
@@ -51,6 +53,24 @@ class Runner:
 class HcuMlaPageSizeTests(unittest.TestCase):
     def setUp(self):
         self.backend_class = load_backend(PAGE_SIZE=PAGE_SIZE)
+
+    def test_verify_width_uses_resolved_spec_not_launch_value(self):
+        runner = MagicMock(page_size=PAGE_SIZE)
+        runner.server_args.speculative_num_draft_tokens = None
+        spec = NS(speculative_num_draft_tokens=None)
+        backend = load_backend(
+            PAGE_SIZE=PAGE_SIZE,
+            get_parallel=lambda: NS(attn_tp_size=4),
+            get_spec=lambda: spec,
+            get_hcu_mla_fp8_kv_cache_dim=MagicMock(),
+            torch=MagicMock(),
+            inspect=inspect,
+            get_mla_metadata=lambda: None,
+        )
+        for width in (8, None):
+            with self.subTest(width=width):
+                spec.speculative_num_draft_tokens = width
+                self.assertEqual(backend(runner, skip_prefill=True).num_draft_tokens, width)
 
     def test_a_runner_on_another_page_size_is_refused_with_the_resolved_value(self):
         with self.assertRaises(ValueError) as refused:

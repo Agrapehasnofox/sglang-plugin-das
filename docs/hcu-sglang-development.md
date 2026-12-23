@@ -7915,3 +7915,10 @@ SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查�
 - 另用模型配置副本校验 `slimquant_marlin`。原检查点配置解析为 `slimquant_w4a8_marlin`，构造的 `compressed-tensors`（`pack-quantized`）配置解析为 `slimquant_marlin`，两项各 8/8 通过。未加载对应权重执行计算。
 
 测试隔离设备节点，关闭 adapter 自动加载并隔离可选 vLLM 依赖。父进程模拟平台识别结果，调用插件入口注册函数，预设服务参数和调度器占位信息，跳过完整启动参数解析。所有子进程可见设备数为 0，均未初始化设备。验证止于模型配置初始化，未覆盖完整服务就绪、端口复用或 Granian。8 卡端到端推理待空闲节点或 CI 复验。
+
+## 2026-12-22 HCU MLA 投机验证宽度
+
+- `hcu_sglang/layers/attention/hcu_mla_backend.py` 改用 `get_spec().speculative_num_draft_tokens`。DSpark block size 7 对应运行时验证宽度 8，直接读取未指定的启动值会在捕图时将 Tensor 与 None 相加。
+- `python tests/test_hcu_mla_page_size.py` 三项通过，覆盖运行时宽度 8 和未启用投机时的 None。Kimi-K3.1-Pro INT4 取前 21 层，配合五层 BF16 DSpark、TP4 PP1、`--linear-attn-verify-backend triton`，完成 BS 1–4 捕图和解码图重放。两次 `/generate` 各输出 32 token、验证 31 次、提议 217 token，均无接受。未验证多 token 接受分支、完整模型、精度或加速效果。
+- 后续在 `server_args_hooks.py` 的模型解析阶段为 HCU Kimi K3/K3.1 DSPARK 设置缺省 Triton Verify，不覆盖显式配置。`tests/runtime/kimi_dspark_defaults.py` 与上述 MLA 测试合计 16 项通过。去掉 Verify 启动参数后，K3.1 裁层复测解析为 triton，两次请求统计与上次一致；K3 仅测配置。
+- Kimi K3 INT4 裁层复测：`models/deepseek/deepseek_v2/methods/attention.py` 补齐 `attn_type` 和 `sliding_window_size` 并传入 MQA、DCP MQA、MHA。原接口在五层 MLA 草稿初始化时报未知关键字。将 K3DSparkModel 临时映射到 DSparkDraftModel MLA 并转换投影和归一化权重名称后，TP4 PP1 前 21 层自动选择 Triton Verify，BS 1–4 捕图和解码重放通过。两次请求各 32 token、31 次验证、217 次提议、接受数 0。未验证原始草稿直接加载、转换等价性、完整模型或 DCP 分支。

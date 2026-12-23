@@ -373,6 +373,14 @@ def _hcu_post_process(view):
 
 
 def _model_resolution(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if (
+        is_hcu()
+        and cfg.speculative_algorithm == "DSPARK"
+        and cfg.linear_attn_verify_backend is None
+        and _model_arch(server_args) in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+    ):
+        _declare_values(server_args, "hcu_sglang:kimi_dspark", linear_attn_verify_backend="triton")
     if is_hcu() and _resolving_view(server_args).enable_dsa_cache_layer_split:
         from hcu_sglang.layer_split_pipeline import adapt_model_adjustments
 

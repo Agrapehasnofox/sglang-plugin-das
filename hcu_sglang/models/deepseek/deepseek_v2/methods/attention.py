@@ -32,6 +32,7 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_f
 # sglang v1.0.0 no longer imports these into the mirrored modules above;
 # their homes exist on every supported release.
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 
@@ -73,6 +74,8 @@ def __init__(
     alt_stream: N0.Optional[N0.torch.cuda.Stream] = None,
     skip_rope: bool = False,
     is_nextn: bool = False,
+    attn_type: AttentionType = AttentionType.DECODER,
+    sliding_window_size: int = -1,
 ) -> None:
     super(N0.DeepseekV2AttentionMLA, self).__init__()
     from sglang.srt.configs.model_config import is_glm_moe_dsa
@@ -294,6 +297,8 @@ def __init__(
         layer_id=layer_id,
         v_head_dim=self.kv_lora_rank,
         quant_config=quant_config,
+        attn_type=attn_type,
+        sliding_window_size=sliding_window_size,
         prefix=N0.add_prefix("attn_mqa", prefix),
     )
     # Reused DSA TopK indices were already sorted by the producing layer.
@@ -308,6 +313,8 @@ def __init__(
             layer_id=layer_id,
             v_head_dim=self.kv_lora_rank,
             quant_config=quant_config,
+            attn_type=attn_type,
+            sliding_window_size=sliding_window_size,
             prefix=N0.add_prefix("attn_mqa", prefix),
         )
 
@@ -319,6 +326,8 @@ def __init__(
         layer_id=layer_id,
         v_head_dim=self.v_head_dim,
         quant_config=quant_config,
+        attn_type=attn_type,
+        sliding_window_size=sliding_window_size,
         prefix=N0.add_prefix("attn_mha", prefix),
     )
 
