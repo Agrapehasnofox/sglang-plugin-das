@@ -382,10 +382,13 @@ def register_hooks() -> None:
     dsa_layer_split_integration.register_hooks()
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    from hcu_sglang.mem_cache import glm53_index_k_host
+
+    glm53_index_k_host.register_hooks()
     _install_compat_members()
     target = "sglang.srt.mem_cache.memory_pool.DSATokenToKVPool"
     hooks = {
-        "host_pool_decls": around_host_pool_decls,
+        "get_device_pool_infos": around_get_device_pool_infos,
         "__init__": around_init,
         "_create_index_key_cache": around_create_index_key_cache,
         "_clear_buffers": around_clear_buffers,
@@ -438,9 +441,9 @@ def around_set_index_k_scale_buffer(original, pool, *args, **kwargs):
     return P.set_index_k_scale_buffer(pool, *args, **kwargs)
 
 
-def around_host_pool_decls(original, pool, *args, **kwargs):
-    if not is_hcu():
-        return original(pool, *args, **kwargs)
+def around_get_device_pool_infos(original, pool):
+    if not is_hcu() or not hasattr(pool, "indexer_layer_id_to_index"):
+        return original(pool)
     from hcu_sglang.mem_cache import dsa_pool_methods as P
 
-    return P.host_pool_decls(pool, *args, **kwargs)
+    return P.get_device_pool_infos(pool)

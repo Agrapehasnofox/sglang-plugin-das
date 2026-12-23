@@ -244,6 +244,8 @@ class _PackedDraftMLAHostView:
 
 
 def _glm53_packed_draft_mla_host(host_pool, layer_id):
+    if hasattr(host_pool, "_host_layer_by_controller"):
+        return None
     if layer_id != host_pool.device_pool.layer_num:
         return None
     drafts = host_pool.mtp_draft_device_pools

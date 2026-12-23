@@ -23,11 +23,14 @@ _UPSTREAM_GUARD = ast.parse(
 
 
 def validate_pipeline(view):
-    if view.enable_dsa_cache_layer_split and view.hicache_storage_backend is not None:
+    if view.enable_dsa_cache_layer_split and (
+        view.hicache_storage_backend is not None
+        or getattr(view, "enable_unified_cache_external_linker", False)
+    ):
         raise NotImplementedError(
             "HCU --enable-dsa-cache-layer-split currently supports "
-            "HiCache L1/L2 only. --hicache-storage-backend (L3) is "
-            "not layer-shard-aware yet."
+            "HiCache L1/L2 only. Disable --hicache-storage-backend "
+            "and --enable-unified-cache-external-linker (L3)."
         )
 
 

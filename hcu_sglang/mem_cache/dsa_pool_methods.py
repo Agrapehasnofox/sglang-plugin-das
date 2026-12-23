@@ -355,33 +355,51 @@ def _get_indexer_cache_index(self, layer_id: int) -> int:
             f"{self.indexer_layer_ids}"
         ) from exc
 
-def host_pool_decls(self):
-    # pool_host imports this module. Resolve the mirror side lazily.
-    from sglang.srt.mem_cache.pool_host.dsa import make_dsa_indexer_pool_decl
+def get_device_pool_infos(self):
+    from sglang.srt.mem_cache.device_pool_info import (
+        DevicePoolInfo,
+        IndexKeyBufferInfo,
+        IndexKeyLayout,
+    )
+    from sglang.srt.mem_cache.hicache_storage import PoolName
 
-    kv_decls = super(N.DSATokenToKVPool, self).host_pool_decls()
-    # Shared-topk layers own a 0-row placeholder, so a non-empty buffer list
-    # is not enough: some layer must actually hold index keys.
-    if (
-        not self.index_k_with_scale_buffer
-        and not (_is_hcu and getattr(self, "index_k_buffer", None))
-    ) or all(self.skip_topk_layers):
-        return kv_decls
-    index_k_decl = make_dsa_indexer_pool_decl(self)
-    if _is_hcu:
-        from hcu_sglang.layers.glm53_decode import model_matches
-        from sglang.srt.runtime_context import get_memory, process_model_config
+    kv_infos = super(N.DSATokenToKVPool, self).get_device_pool_infos()
+    if not self.indexer_layer_num:
+        return kv_infos
+    if (self.index_head_dim, self.quant_block_size) != (128, 128):
+        raise ValueError("DSA HiCache requires index_head_dim=quant_block_size=128")
 
-        memory = get_memory()
-        if (
-            memory.enable_hierarchical_cache
-            and memory.hicache_storage_backend is None
-            and model_matches(process_model_config().hf_config)
-        ):
-            from hcu_sglang.mem_cache.glm53_index_k_host import glm53_index_k_host_decl
+    layers = tuple(
+        i
+        for i in kv_infos[0].buffer_info.layer_indices
+        if self.start_layer + i in self.indexer_layer_id_to_index
+        and self._should_allocate_index_layer(i)
+    )
+    slots = [self._get_indexer_cache_index(self.start_layer + i) for i in layers]
+    if self.use_scaled_index_k_cache:
+        cache = self.index_key_cache
+        info = IndexKeyBufferInfo(
+            page_size=cache._storage_page_size,
+            compress_ratio=self.index_kpool,
+            kernel_page_size=self.index_page_size,
+            buffers=tuple(cache.buffer[slot] for slot in slots),
+            key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+        )
+    else:
+        info = IndexKeyBufferInfo(
+            page_size=self.page_size,
+            compress_ratio=1,
+            buffers=tuple(self.index_k_buffer[slot].flatten(0, 1) for slot in slots),
+            key_layout=IndexKeyLayout.KEY_ROWS,
+        )
+    index_info = DevicePoolInfo(
+        pool_name=PoolName.INDEXER,
+        indices_from_pool=PoolName.KV,
+        layer_ids=tuple(self.model_layer_ids[i] for i in layers),
+        buffer_info=info,
+    )
+    return (*kv_infos, index_info)
 
-            index_k_decl = glm53_index_k_host_decl(index_k_decl)
-    return (*kv_decls, index_k_decl)
 
 @property
 def index_k_with_scale_buffer(self):

@@ -135,6 +135,7 @@ def draft_transfer_view(host_pool, layer_id, io_backend, is_draft):
     if not (
         is_hcu()
         and is_draft
+        and not hasattr(host_pool, "_host_layer_by_controller")
         and io_backend in ("kernel", "direct")
         and isinstance(host_pool.device_pool, layer_split_pool_class())
     ):
