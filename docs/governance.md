@@ -37,6 +37,13 @@ adapter 和 plugin 独立维护、独立验证；同一 SGLang 部署可以使�
 
 同一目标由一个模块负责装配，provider 只实现自身分支。互斥后端由该装配者选择；非互斥处理显式组合并记录顺序；BEFORE/AFTER 等阶段不能因目标同名而删除。已有多注册点需逐目标迁移，不能将目标计数当作实际冲突数。
 
+### 2.1 Multimodal diffusion 平台解析优先级
+
+多模态 diffusion 平台解析的权威顺序记录在 adapter-das 的
+`docs/governance.md` §0.6。本仓按该顺序接入模型 hook 与能力注册，平台选择使用
+统一入口的结果。平台相关变更需要在 PR 中记录有效 override、adapter entry point
+结果、官方 probe 结果和最终 `current_platform`。
+
 抽取或删除实现前，沿 adapter 仓 governance 的算子对齐要求完成实际调用链、数学语义、安装包版本/哈希/ABI和同输入证据。prefill、decode、MTP、Graph 分别登记“已对齐 / 存在差异 / 未验证”；Graph 要验证变输入重放。AST 相同或无静态引用不证明可删除；旧入口的全部消费者迁移且验证关闭后才能退役。
 
 `original_fn` 的语义是传给该 Hook 的当前函数，可能已被 adapter 或前序合法 Hook 包装。不要为了回退去重新寻找未经适配的“官方原版”。刻意组合多个 AROUND 时记录顺序及每层原函数传递；不允许无说明的最后一次赋值获胜。
