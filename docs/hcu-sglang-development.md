@@ -94,6 +94,8 @@
 
 - [2026-12-22 SGLang 1.0.0 多 HTTP worker 量化校验](#2026-12-22-sglang-100-多-http-worker-量化校验)
 
+- [2026-12-23 DeepSeek V4 NextN 草稿权重加载](#2026-12-23-deepseek-v4-nextn-草稿权重加载)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7986,3 +7988,10 @@ Qwen3-ASR-1.7B 在 SGLang 1.0.0 中可以通过生成健康检查，但 processo
 将 [sglang-das #669](https://github.com/HYGON-AI/sglang-das/pull/669) 的回退逻辑迁入 `hcu_sglang/chat_template.py`。Plugin 入口在 HCU 上为 `TemplateManager._resolve_hf_chat_template` 注册 AROUND Hook。保留显式模板、内置匹配及原方法返回的模板。仅在 tokenizer 已初始化、原方法未解析到模板且模型目录有 `chat_template.json` 时读取其中的非空字符串 `chat_template`，交回 SGLang 处理。缺文件保留原返回值，JSON 格式或字段错误直接报错。同步更新 Hook 目标清单并增加 7 个单测。
 
 在 Plugin `4a4a984` 加本次改动、Adapter `634010a` 和 SGLang 1.0.0 上通过 `PYTHONPATH` 加载 Plugin 源码。Linux 容器通过模板、Hook 注册及相邻解析器测试共 33 项。单卡 gfx938，TP1，BF16，FA3，关闭 prefill/decode CUDA Graph，未传模板参数。日志确认读取模型目录的 JSON 并识别为 OpenAI 格式。生成健康检查、单条文本和静音 WAV 请求均返回 HTTP 200。另用 16 kHz 单声道合成英文语音确认转写内容，记录到 44 个音频 token。启用 `--reasoning-parser qwen3` 时转写默认在 `reasoning_content`，请求设置 `separate_reasoning=false` 后在 `content`。未验证多卡、流式请求、其他模型或语料集准确率。
+
+## 2026-12-23 DeepSeek V4 NextN 草稿权重加载
+
+模型 CI 的 dashhub-862 在加载 EAGLE 草稿权重时失败。SGLang 1.0.0 的 NextN 直接初始化 `nn.Module`，跳过主模型的构造方法，共享加载逻辑先后读到缺失的 `encoder_only` 和 `channelwise_fp8`。在 `deepseek_v4/hooks/causal_lm.py` 中仅为 HCU 上的 NextN 注册构造后 Hook，缺失的两个字段分别默认为 `False`，保留已设置的值。
+
+- 用本地 SGLang 1.0.0 源码中的 NextN 构造与加载方法、HookRegistry 和 CPU PyTorch 隔离执行 `tests/runtime/v4_execution_current.py` 新增用例。修复前复现 `encoder_only` 异常，修复后 `mtp.0.e_proj.weight` 正确写入草稿投影层。模拟并行环境后，空权重、加载后处理和预编译入口检查通过。
+- `tests/runtime/dsv41_epd_cpu.py` 中角色构造和已有属性保留检查通过。全套 21 项中 20 项通过，另 1 项图回放测试在基线上也因找不到 `can_replay_locally` 抛出 `StopIteration`。尚未使用 BW1100 八卡和完整 FP8 权重验证图捕获及推理。

@@ -575,6 +575,13 @@ class EpdCpuTests(unittest.TestCase):
         implementation = type("Implementation", (), {name: getattr(proxy, name) for name in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load")})
         host_module = module("sglang.srt.models.deepseek_v4")
         host_module.DeepseekV4ForCausalLM = Host
+
+        class Draft(Host):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.channelwise_fp8 = True
+
+        module("sglang.srt.models.deepseek_v4_nextn").DeepseekV4ForCausalLMNextN = Draft
         for name in hook_names:
             if not hasattr(Host, name):
                 setattr(Host, name, lambda *args, **kwargs: None)
@@ -584,9 +591,12 @@ class EpdCpuTests(unittest.TestCase):
         registry.reset()
         with patch.dict(sys.modules, {core_name: S(DeepseekV4ForCausalLM=implementation), methods_name: proxy}), patch.object(detection, "is_hcu", return_value=True):
             from hcu_sglang.models.deepseek.deepseek_v4.hooks import causal_lm
-            self.assertEqual(causal_lm.register_hooks(), len(hook_names) + 1)
+            self.assertEqual(causal_lm.register_hooks(), len(hook_names) + 2)
             registry.apply_hooks()
-            self.assertEqual(len(registry._patched), len(hook_names))
+            self.assertEqual(len(registry._patched), len(hook_names) + 1)
+            draft = Draft()
+            self.assertIs(draft.encoder_only, False)
+            self.assertIs(draft.channelwise_fp8, True)
             hooked_encoder = Host(S(model_type="deepseek_v41", encoder_only=True, vision_n_layers=1, hidden_size=4))
             self.assertIsNone(hooked_encoder.model)
             self.assertTrue(hasattr(hooked_encoder, "preprocess_mm_for_encoder"))

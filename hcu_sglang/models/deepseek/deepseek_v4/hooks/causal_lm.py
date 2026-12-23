@@ -3,6 +3,13 @@ from hcu_sglang.models.deepseek.hook_utils import register_method_replaces_from_
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
 
+def after_nextn_init(result, model, *args, **kwargs):
+    if not hasattr(model, "encoder_only"):
+        model.encoder_only = False
+    if not hasattr(model, "channelwise_fp8"):
+        model.channelwise_fp8 = False
+
+
 def around_precompile_kernels(original, model):
     result = original(model)
     if getattr(model, "encoder_only", False):
@@ -32,7 +39,12 @@ def register_hooks():
         around_precompile_kernels,
         HookType.AROUND,
     )
-    return 1 + register_method_replaces_from_path(
+    HookRegistry.register(
+        "sglang.srt.models.deepseek_v4_nextn.DeepseekV4ForCausalLMNextN.__init__",
+        after_nextn_init,
+        HookType.AFTER,
+    )
+    return 2 + register_method_replaces_from_path(
         "sglang.srt.models.deepseek_v4", "DeepseekV4ForCausalLM", ('__init__', 'pad_input_ids', 'set_dspark_layers_to_capture', 'prepare_language_model_inputs', 'forward', 'post_load_weights', '_prewarm_mhc_kernels', 'load_weights', 'get_image_feature', '_prepare_mm_embeddings', 'get_input_embeddings', 'wants_prefill_autotune', 'autotune_prefill_kernels', 'precompile_kernels_after_loading'),
         "hcu_sglang.models.deepseek.deepseek_v4.methods.causal_lm",
     )

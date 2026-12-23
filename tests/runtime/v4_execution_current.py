@@ -28,6 +28,29 @@ class V4ExecutionTests(unittest.TestCase):
     def test_nextn_constructor_alias_uses_current_platform_layer(self):
         self.assertIs(self.decoder_alias,C.DeepseekV4PlatformDecoderLayer)
 
+    def test_nextn_loads_draft_projection_without_target_init(self):
+        from sglang.srt.models import deepseek_v4_nextn as nextn
+
+        config = SimpleNamespace(model_type="deepseek_v4", hidden_size=4, vocab_size=8,
+                                 num_hidden_layers=2, num_nextn_predict_layers=1, n_routed_experts=1)
+        pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        parallel = SimpleNamespace(tp_size=8, pp_group=pp, enable_dp_lm_head=True)
+        body = torch.nn.Module()
+        body.e_proj = torch.nn.Linear(4, 4, bias=False)
+        weight = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        with (
+            patch.object(nextn, "get_parallel", return_value=parallel),
+            patch.object(nextn, "get_num_fused_shared_experts", return_value=0),
+            patch.object(nextn, "DeepseekV4ModelNextN", return_value=body),
+            patch.object(nextn, "ParallelLMHead", return_value=torch.nn.Identity()),
+            patch.object(nextn, "LogitsProcessor", return_value=torch.nn.Identity()),
+        ):
+            draft = nextn.DeepseekV4ForCausalLMNextN(config)
+            draft.load_weights([("mtp.0.e_proj.weight", weight)])
+        self.assertIs(draft.encoder_only, False)
+        self.assertIs(draft.channelwise_fp8, False)
+        torch.testing.assert_close(body.e_proj.weight, weight)
+
     def test_hcu_model_uses_live_pp_group_and_five_streams(self):
         self.check_hcu_model_constructor(mock_platform=True)
 
