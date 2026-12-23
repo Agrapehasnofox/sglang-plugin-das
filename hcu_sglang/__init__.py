@@ -118,7 +118,8 @@ def _register() -> None:
     grammar_sync.register_hooks()
     disaggregation.register_hooks()
     kernel_compat.register_hooks()
-    from hcu_sglang import sampling
+    from hcu_sglang import reasoning_parser, sampling
+    reasoning_parser.register_hooks()
     sampling.register_hooks()
     hcu_mla_registry.register()
     base_backend.register_hooks()

@@ -7965,3 +7965,10 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 ### 2026-12-22 SpargeAttention 后端命名
 
 将 HCU 专用实现移至 `hcu_sparge_attn.py`，同步更新 `attention.py` 的导入与动态路径。`transformer=sparge_attn` 配置和计算逻辑不变。已验证动态加载 `HcuSpargeAttentionBackend` 并解析到 `HcuSpargeAttentionImpl`；Sparge、Sage 和 TeaCache 回归通过 33 项测试及 27 项子测试。未重跑端到端生成或浏览器验收。
+
+## 2026-12-23 Hunyuan 推理解析器避免思考内 `<tool_calls>` 草稿提前截断
+
+在 SGLang 1.0.0 中，`HunyuanDetector` 继承 `BaseReasoningFormatDetector` 并将 `tool_start_token` 设为 `<tool_calls>`。当模型在 `<think>...</think>` 内部先写出 `<tool_calls>` 调用草稿、随后正常闭合 `</think>` 并输出真实调用时，上游 `_detect_and_parse_impl` 会在首个 `<tool_calls>` 处提前结束思考，把草稿与真实调用一并送入工具解析器，导致单次请求返回多余工具调用。
+
+- 新增 `hcu_sglang/reasoning_parser.py` 并在 `hcu_sglang/__init__.py` 注册 `AROUND` Hook，仅在 HCU 且实例为 `HunyuanDetector` 时生效：当完整文本中存在 `think_end_token` 时优先按 `think_end_token` 切分思考与正文；缺失 `think_end_token`、非推理文本、非 `HunyuanDetector` 或非 HCU 路径均直接委托上游原实现。
+- 新增 `tests/test_hunyuan_reasoning_parser.py`（6 项单元测试），覆盖思考内 `<tool_calls>` 草稿、带后缀的 `<think:opensource>` 标记、缺失 `</think>` 回退、非 Hunyuan 解析器隔离、非 HCU 跳过及 Hook 注册。本地通过 `python3 ci/l0_gate.py` 与 `tests/test_hunyuan_reasoning_parser.py`；另在 SGLang 1.0.0 容器中使用真实 `HunyuanDetector` 与 `HunyuanToolCallParser` 验证端到端解析。未修改流式逐 token 解析路径及非 Hunyuan 模型。
