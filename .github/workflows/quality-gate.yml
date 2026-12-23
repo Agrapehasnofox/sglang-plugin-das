@@ -72,3 +72,87 @@ jobs:
     uses: HYGON-AI/quality-gate/.github/workflows/pr-quality-gate.yml@stable
     permissions:
       contents: read
+
+  guide:
+    name: Offline guide freshness
+    needs: triage
+    if: needs.triage.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - id: detect
+        name: Detect inline guide inputs in the PR diff
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          changed="$RUNNER_TEMP/guide-changed.txt"
+          force=0
+          if [ -z "$BASE_REF" ] || ! git rev-parse -q --verify "refs/remotes/origin/$BASE_REF" >/dev/null; then
+            echo "Base ref unavailable; running the guide freshness check unconditionally."
+            : > "$changed"
+            force=1
+          elif ! git diff --name-only "refs/remotes/origin/$BASE_REF...$HEAD_SHA" > "$changed"; then
+            echo "Could not diff against the base ref; running the guide freshness check unconditionally."
+            : > "$changed"
+            force=1
+          fi
+          export GUIDE_CHANGED="$changed" GUIDE_FORCE="$force"
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".")
+          from tools.build_guide import source_files
+
+          root = Path(".").resolve()
+          inline = {path.relative_to(root).as_posix() for path in source_files(root)}
+          # The generator, the page template and the generated artifact are
+          # build inputs too: touching any of them must re-verify the snapshot.
+          inputs = inline | {"tools/build_guide.py", "templates/architecture.html", "architecture.html"}
+          changed = set(Path(os.environ["GUIDE_CHANGED"]).read_text(encoding="utf-8").splitlines())
+          touched = sorted(inputs & changed)
+          if os.environ["GUIDE_FORCE"] == "1":
+              touched = ["<base ref unavailable>"]
+          if touched:
+              print("Guide inputs touched by this PR:")
+              for name in touched:
+                  print(f"  - {name}")
+              state = "true"
+          else:
+              print("No inline guide sources or guide inputs changed; skipping the freshness check.")
+              state = "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"touched={state}\n")
+          PY
+      - name: Verify offline guide is fresh
+        if: steps.detect.outputs.touched == 'true'
+        run: |
+          set -euo pipefail
+          python tools/build_guide.py --output "$RUNNER_TEMP/architecture.html"
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          generated = Path(os.environ["RUNNER_TEMP"]) / "architecture.html"
+          committed = Path("architecture.html")
+          normalize = lambda data: data.replace(b"\r\n", b"\n")
+          if normalize(generated.read_bytes()) != normalize(committed.read_bytes()):
+              print("::error::architecture.html is stale: inline guide sources changed without regenerating it. Fix: python tools/build_guide.py && git add architecture.html")
+              print("Fix: python tools/build_guide.py && git add architecture.html")
+              sys.exit(1)
+          print("architecture.html is up to date")
+          PY

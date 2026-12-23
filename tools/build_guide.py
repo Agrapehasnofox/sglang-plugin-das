@@ -6,27 +6,48 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import html
 import json
 import re
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlsplit, quote
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-FOLDERS = ("docs", "skills", "tools", "templates", "tests", "ci", ".workflow", "licenses")
-EXTENSIONS = {".md", ".py", ".json", ".yaml", ".yml", ".LICENSE", ".html"}
+# The offline guide is an architecture/usage handbook: inline only the root
+# entry documents and docs/ markdown. Tests, CI, tools, skills, templates,
+# licenses and development ledgers stay in the repository as plain files.
+ROOT_FILES = ("README.md", "AGENTS.md")
+FOLDERS = ("docs",)
+EXTENSIONS = {".md"}
+EXCLUDED_DIRS = ("docs/history",)
+# Development ledgers and historical validation records are not architecture or
+# usage docs; the validation records also keep the legacy naming from delivery
+# time, which trips the compliance scan when inlined into the regenerated page.
+EXCLUDED_PATTERNS = (
+    "docs/hcu-sglang-development*.md",
+    "docs/delivery-validation.md",
+    "docs/v3-runtime-validation.md",
+)
 
 
 def source_files(root: Path) -> list[Path]:
-    files = [root / name for name in ("README.md", "AGENTS.md", "LICENSE", ".gitignore")
+    files = [root / name for name in ROOT_FILES
              if (root / name).is_file() and not (root / name).is_symlink()]
     for folder in FOLDERS:
         for path in (root / folder).rglob("*"):
-            if (path.is_file() and not path.is_symlink() and path.suffix in EXTENSIONS
-                    and not any(part in {"__pycache__", ".venv", ".pytest_cache"}
-                                for part in path.relative_to(root).parts)):
-                files.append(path)
+            if not (path.is_file() and not path.is_symlink() and path.suffix in EXTENSIONS):
+                continue
+            relative = path.relative_to(root)
+            if any(part in {"__pycache__", ".venv", ".pytest_cache"} for part in relative.parts):
+                continue
+            name = relative.as_posix()
+            if any(name == excluded or name.startswith(excluded + "/") for excluded in EXCLUDED_DIRS):
+                continue
+            if any(fnmatch.fnmatch(name, pattern) for pattern in EXCLUDED_PATTERNS):
+                continue
+            files.append(path)
     return sorted(files, key=lambda path: path.relative_to(root).as_posix())
 
 
@@ -107,7 +128,7 @@ def table_cells(line: str) -> list[str]:
 
 
 def markdown(text: str, source: Path, root: Path, known: set[str]) -> tuple[str, list[dict]]:
-    text = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S)
+    text = re.sub(r"\A\ufeff?---\r?\n.*?\r?\n---\r?\n", "", text, count=1, flags=re.S)
     lines = text.splitlines()
     headings: list[dict] = []
     seen: set[str] = set()
@@ -207,11 +228,36 @@ def category(name: str) -> str:
         return "Skill"
     if name.startswith("skills/") and "/references/" in name:
         return "参考方法"
-    if name.startswith("docs/") or name == "README.md":
+    if name.startswith("docs/") or name in {"README.md", "AGENTS.md"}:
         return "文档"
     if name.startswith("tools/"):
         return "工具"
     return "工程资源"
+
+
+_READ_ANCHOR = re.compile(r'<a\b[^>]*\bhref="#(read=[^"]*)"[^>]*>.*?</a>', re.S)
+
+
+def prune_template(template: str, known: set[str]) -> str:
+    """Drop static template links and tree entries outside the inlined scope."""
+    def keep_anchor(match: re.Match[str]) -> str:
+        params = parse_qs(match[1], keep_blank_values=True)
+        target = unquote(params.get("read", [""])[0])
+        return match[0] if target in known else ""
+
+    template = _READ_ANCHOR.sub(keep_anchor, template)
+    top_folders = {name.split("/", 1)[0] for name in known if "/" in name}
+
+    def keep_tree_line(match: re.Match[str]) -> str:
+        lines = []
+        for line in match[1].splitlines(keepends=True):
+            entry = re.match(r"^\s*([^\s/]+)/\s", line)
+            if entry and entry[1] not in top_folders:
+                continue
+            lines.append(line)
+        return '<pre class="tree">' + "".join(lines) + "</pre>"
+
+    return re.sub(r'<pre class="tree">(.*?)</pre>', keep_tree_line, template, flags=re.S)
 
 
 def build(root: Path) -> str:
@@ -234,14 +280,19 @@ def build(root: Path) -> str:
         children = sorted(n for n in known if n != name and Path(n).parent.as_posix() == name)
         body = '<h1>{}</h1><ul>{}</ul>'.format(html.escape(name + "/"), ''.join('<li><a href="{}">{}</a></li>'.format(html.escape(route(child), quote=True), html.escape(Path(child).name + ("/" if child in folders else ""))) for child in children))
         catalog.append({"path": name, "title": name + "/", "kind": "目录", "html": body, "headings": []})
-    template = (root / "templates/architecture.html").read_text(encoding="utf-8")
+    template = prune_template((root / "templates/architecture.html").read_text(encoding="utf-8"), known)
     digest = hashlib.sha256((template + json.dumps(contents, ensure_ascii=False, sort_keys=True)).encode()).hexdigest()[:12]
     payload = json.dumps(catalog, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("&", "\\u0026")
+    skill_count = sum(name.endswith("/SKILL.md") for name in contents)
+    tool_count = sum(name.startswith("tools/") and name.endswith(".py") for name in contents)
     replacements = {"__CATALOG_JSON__": payload, "__SNAPSHOT__": digest,
-                    "__SKILL_COUNT__": str(sum(name.endswith("/SKILL.md") for name in contents)),
-                    "__TOOL_COUNT__": str(sum(name.startswith("tools/") and name.endswith(".py") for name in contents))}
-    return re.sub("|".join(re.escape(token) for token in replacements),
+                    "__SKILL_COUNT__": str(skill_count),
+                    "__TOOL_COUNT__": str(tool_count)}
+    page = re.sub("|".join(re.escape(token) for token in replacements),
                   lambda match: replacements[match[0]], template)
+    if not skill_count and not tool_count:
+        page = page.replace("<p>0 个 Skill · 0 个工具</p>", "")
+    return page
 
 
 def main() -> int:
@@ -259,7 +310,7 @@ def main() -> int:
         print("Guide is up to date")
         return 0
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(rendered, encoding="utf-8")
+    output.write_bytes(rendered.encode("utf-8"))
     print("Built offline guide: {}".format(output.name))
     return 0
 
