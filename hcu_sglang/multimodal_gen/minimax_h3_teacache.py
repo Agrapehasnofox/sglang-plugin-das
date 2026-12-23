@@ -266,7 +266,7 @@ def around_spectrum_requested(original, model, *, sp_ws):
     if getattr(model.final_layer, "_pdd_heads", None) is not None:
         raise ValueError("MiniMax H3 TeaCache is incompatible with PDD heads")
     backend = model._resolved_attention_backend
-    if backend.name not in {"AITER", "FA", "SOL_ATTN", "TORCH_SDPA"}:
+    if backend.name not in {"AITER", "FA", "SOL_ATTN", "SPARGE_ATTN", "TORCH_SDPA"}:
         raise ValueError(f"MiniMax H3 TeaCache does not support the {backend.name} attention backend")
     state.step = context.current_timestep
     return True

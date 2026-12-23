@@ -7922,3 +7922,46 @@ SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查�
 - `python tests/test_hcu_mla_page_size.py` 三项通过，覆盖运行时宽度 8 和未启用投机时的 None。Kimi-K3.1-Pro INT4 取前 21 层，配合五层 BF16 DSpark、TP4 PP1、`--linear-attn-verify-backend triton`，完成 BS 1–4 捕图和解码图重放。两次 `/generate` 各输出 32 token、验证 31 次、提议 217 token，均无接受。未验证多 token 接受分支、完整模型、精度或加速效果。
 - 后续在 `server_args_hooks.py` 的模型解析阶段为 HCU Kimi K3/K3.1 DSPARK 设置缺省 Triton Verify，不覆盖显式配置。`tests/runtime/kimi_dspark_defaults.py` 与上述 MLA 测试合计 16 项通过。去掉 Verify 启动参数后，K3.1 裁层复测解析为 triton，两次请求统计与上次一致；K3 仅测配置。
 - Kimi K3 INT4 裁层复测：`models/deepseek/deepseek_v2/methods/attention.py` 补齐 `attn_type` 和 `sliding_window_size` 并传入 MQA、DCP MQA、MHA。原接口在五层 MLA 草稿初始化时报未知关键字。将 K3DSparkModel 临时映射到 DSparkDraftModel MLA 并转换投影和归一化权重名称后，TP4 PP1 前 21 层自动选择 Triton Verify，BS 1–4 捕图和解码重放通过。两次请求各 32 token、31 次验证、217 次提议、接受数 0。未验证原始草稿直接加载、转换等价性、完整模型或 DCP 分支。
+
+## 2026-12-21 MiniMax H3 的 Sparge Top-K packed attention
+
+基线：官方 `168f85b`、Adapter `c47f26e`、Plugin `ea15bee`、sparge-attn-das `4520870`。原先 gfx936 进入 CUDA capability 检查报 `found 9.3`，且官方 Sparge 只实现四维 forward。现在 `attention.py` 的 CUDA/ROCm 选择 Hook 仅在 HCU 显式选择 SPARGE_ATTN 时加载 `hcu_sparge_attn.py`。Adapter 的 HcuDiffusionPlatform 经 super 命中 CUDA Hook，FA2 仍选 Adapter。新实现继承官方四维逻辑和 topk 校验，三维自注意力共用 int32 offsets，按 H3 契约裁尾、回填零。Ulysses 通信仍由官方负责。不支持 Ring。
+
+启用：`--component-attention-backends transformer=sparge_attn --attention-backend-config '{"topk":0.5,"precision":"int8_bf16"}'`。默认 topk=0.5、precision=int8。需安装支持 precision 和 cu_seqlens_q/k 的 DAS wheel，不是 CUDA 同名包。INT4 单段 KV 上限 65536；int8_fp8 仅 gfx938/gfx92a。
+
+复现：镜像 `1.0.0-ubuntu22.04-dtk2610-py3.12-sf_b090-20261220-2203`，挂载主机 `/opt/hyhal`，在算子源码目录执行 `SPARGE_GFX_ARCHS=gfx936 MAX_JOBS=8 pip install . --no-build-isolation --no-deps`。保留镜像中的插件 entry point，PYTHONPATH 依次前置 Plugin、官方 python、Adapter 源码目录。在 Plugin 根目录运行：
+
+```bash
+python -m pytest -q tests/test_diffusion_{sparge,sage}_backend.py
+python tests/integration/sparge_h3.py
+torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
+```
+
+验证：选择与 Sage 回归 17 项通过。gfx936 上通过实际 H3 attention core 调用，比对同输入直接调用 DAS 算子，BF16、4 heads、D=128、scale=128^-0.5、非因果、topk=0.75；单卡 int8/int8_bf16/int4 共 15 项逐元素一致，覆盖非连续输入、尾部 padding、多段含空段、短序列、全 padding 和零 token。`_qattn` SHA256 `14c8b24ee0a4a137cc58d93bb92fd3d57dbbad3a15d399dd463587dc5fde5135`。未验证整模型生成、相对 dense 的质量与性能、图捕获或 FP8。
+
+双卡 Ulysses（ring_degree=1）同三种精度各测尾 padding、含空段多段、短序列，9 组 × 2 ranks 全部与完整序列直接调用后的对应分片逐元素一致。镜像初始化存在 Unbundle Objects Z_DATA_ERROR 日志，未阻断上述测试。
+
+### 配置扩展（基于 5c149fd）
+
+官方构造器只接受标量 topk，且无法在选择 CDF 时关闭默认 topk。Plugin 的 `sparge_config.py` 统一校验参数，`hcu_sparge_attn.py` 保留官方四维 forward 的 dense 回退与三维 packed 入口。配置在创建实现时读取，不修改共享配置。推荐 JSON；多后端共享时把 Sparge 参数全部放进 `sparge_attn` 子对象，存在该子对象时不合并外层配置。未知的 Sparge 字段报错。
+
+```bash
+--component-attention-backends transformer=sparge_attn \
+--attention-backend-config '{"precision":"int8_bf16","cdfthreshd":0.85,"smooth_k":true,"simthreshd1":-0.1,"pvthreshd":50,"attention_sink":false,"return_sparsity":false}'
+```
+
+- `topk` 与 `cdfthreshd` 均为 (0,1]，必须且只能激活一个；只填 CDF 自动关闭默认 Top-K。两者及 `simthreshd1`、`pvthreshd` 支持标量或逐头数组。数组长度按当前 TP 分片的 Ulysses 交换前头数填写，或按交换后本地头数填写（各 rank 复用相同数组）。首次调用时校验长度并缓存设备向量。
+- `smooth_k` 默认 true，`attention_sink`、`return_sparsity` 默认 false；默认阈值见示例。稀疏率为本 rank 每次实际算子调用的 INFO 日志，不改变返回结构；统计会增加同步，测速时关闭。
+- `is_causal`、`scale` 默认跟随模型，覆盖会改变语义。`output_dtype` 默认 `query.dtype`，也可选 fp16/float16 或 bf16/bfloat16；仅指定算子输出，交还框架时恢复输入 dtype。`tensor_layout` 仅 NHD，offsets 由框架提供，不开放 mask 和 dropout。
+
+同上镜像、硬件、源码与验证命令，新增 CDF、逐头参数、显式 scale/causal、FP16 算子输出和稀疏率用例。单测 20 项通过，单卡 25 项、双卡 Ulysses 15 组 × 2 ranks 与 DAS 直调逐元素一致。另用官方 JSON 解析器验证四维 Top-K 和嵌套 CDF 两例，确认 INFO 输出。未验证整模型质量、性能、图捕获、TP 多卡或 FP8。
+
+### 2026-12-21 MiniMax H3 TeaCache 放行 SPARGE_ATTN
+
+在 Plugin `6d8abca` 上，T2VA 使用 `transformer=sparge_attn`、`topk=0.5`、`precision=int8_bf16` 和 `enable_teacache=true` 时，DiT forward 进入 `around_spectrum_requested` 被旧白名单拒绝。仅补充 SPARGE_ATTN，保持未知后端拒绝、PDD 检查及 SOL_ATTN 专属 dense_steps 刷新逻辑不变。
+
+在 1221 基础镜像中使用安装的 SGLang 和 Adapter，以 Plugin 源码根目录为 PYTHONPATH，运行 `HIP_VISIBLE_DEVICES=1 python -m pytest -q -p no:cacheprovider tests/test_minimax_h3_teacache.py tests/test_diffusion_sparge_backend.py`，17 项通过。新增用例使用真实 forward context 检查 sp_ws=1/8 的准入、步号和未知后端拒绝，非实际八卡执行。此前隐藏设备并使用本地上游源码时，收集阶段因 norm_infer 导入失败。未重打镜像或验证组合出片。
+
+### 2026-12-22 SpargeAttention 后端命名
+
+将 HCU 专用实现移至 `hcu_sparge_attn.py`，同步更新 `attention.py` 的导入与动态路径。`transformer=sparge_attn` 配置和计算逻辑不变。已验证动态加载 `HcuSpargeAttentionBackend` 并解析到 `HcuSpargeAttentionImpl`；Sparge、Sage 和 TeaCache 回归通过 33 项测试及 27 项子测试。未重跑端到端生成或浏览器验收。

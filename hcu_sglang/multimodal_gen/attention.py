@@ -86,9 +86,21 @@ def _sage_forward_varlen(
     return output
 
 
+def _hcu_sparge_backend() -> str:
+    try:
+        from .hcu_sparge_attn import HcuSpargeAttentionBackend
+    except ModuleNotFoundError as exc:
+        if exc.name != "spas_sage_attn":
+            raise
+        raise ImportError("HCU sparge_attn requires the sparge-attn-das wheel") from exc
+    return f"{HcuSpargeAttentionBackend.__module__}.HcuSpargeAttentionBackend"
+
+
 def around_cuda_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
+    if is_hcu() and getattr(selected_backend, "name", None) == "SPARGE_ATTN":
+        return _hcu_sparge_backend()
     if is_hcu() and getattr(selected_backend, "name", None) == "SAGE_ATTN":
         if (backend := _hcu_sage_backend()) is not None:
             return backend
@@ -109,6 +121,8 @@ def around_rocm_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
     backend_name = getattr(selected_backend, "name", None)
+    if is_hcu() and backend_name == "SPARGE_ATTN":
+        return _hcu_sparge_backend()
     if is_hcu() and backend_name == "SAGE_ATTN":
         if (backend := _hcu_sage_backend()) is not None:
             return backend

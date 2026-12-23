@@ -26,6 +26,28 @@ class MiniMaxH3TeaCacheTests(unittest.TestCase):
         state.set_target_rows(torch.tensor([3, 4]), torch.tensor([1]))
         return state
 
+    def test_sparge_teacache_backend_gate(self):
+        from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        model = SimpleNamespace(
+            final_layer=SimpleNamespace(),
+            _resolved_attention_backend=AttentionBackendEnum.SPARGE_ATTN,
+        )
+        state = self.make_state()
+        state.batch = SimpleNamespace()
+        original = Mock(return_value=False)
+        token = tea._REQUEST.set(state)
+        self.addCleanup(tea._REQUEST.reset, token)
+        with set_forward_context(2, None, forward_batch=state.batch):
+            for world_size in (1, 8):
+                self.assertTrue(tea.around_spectrum_requested(original, model, sp_ws=world_size))
+                self.assertEqual(state.step, 2)
+            model._resolved_attention_backend = SimpleNamespace(name="UNKNOWN")
+            with self.assertRaisesRegex(ValueError, "UNKNOWN"):
+                tea.around_spectrum_requested(original, model, sp_ws=1)
+        original.assert_not_called()
+
     def test_snapshot_survives_inplace_block_and_excludes_reference_rows(self):
         state = self.make_state()
         hidden = torch.arange(10, dtype=torch.bfloat16).reshape(5, 2)
