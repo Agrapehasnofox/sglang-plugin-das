@@ -7884,3 +7884,13 @@ LayerSplit 非拥有层的 KV 和 Index-K 都有零行占位，远端暂存区�
 
 - 实机环境：SGLang 1.0.0 + DTK 26.10，8×144G HCU，`GLM-5.3-Channel-INT4-w4a8`（`compressed-tensors`），单机 4P+4D、`--enable-dsa-cache-layer-split`、`--enable-hierarchical-cache`、固定 `--hicache-size 2`、`--moe-a2a-backend deepep --deepep-mode normal`、`--cuda-graph-backend-prefill disabled`。
 - 实测结果：P/D 服务及 Router 全部健康就绪，4 个 Prefill rank 主机页数完全一致（均为 2269 页），紧凑 Index-K 广播正常；7 轮多轮前缀复用与驱逐回读冒烟全部正常结束（重复前缀每次命中 2112 tokens；设备驱逐后触发 Host 回读命中 2112 / Device 0，回读后生成 token 与基线完全一致）。未单独在实机构造 Hybrid 空索引池或真实 L3 存储后端压测。
+
+## 2026-12-22 GLM-5.3 Channel FP8 纯 TP8 的专家权重保留
+
+GLM-5.3 Channel FP8 W8A8 在 TP8 IFB、EP1、A2A 为 `none` 时使用普通 `FusedMoE`。压缩 FP8 的加载钩子在两个 MoE 开关开启时误做 DeepGEMM 重排并删除 `w13_weight` 和 `w2_weight`。首次捕获 BS=16 时，官方 Triton 路径在 `get_triton_quant_info()` 读取第一项权重时报错。
+
+- 在含 #379 的 `release/sglang_v1.0.0` 上同步 #376（现已变基至 `ad221bfe`），`layers/moe/deepep_fp8.py` 在初始化、权重加载和专家执行时共用同一判断。仅 HCU 上的 `DeepEPMoE` 实例、A2A 为 `deepep`、量化方案为 `CompressedTensorsW8A8Fp8MoE` 且权重按通道量化时才可能重排。仍要求 SiLU、`gemm1_alpha` 和 `gemm1_clamp_limit` 均为空，且未启用 `local_shared_experts_without_dispatch`。
+- `SGLANG_USE_DEEPGEMM_MOE` 和 `SGLANG_USE_FP8_W8A8_MOE` 任一显式关闭即退出。未设置或开启时，`deep_gemm` 可用，`auto` 仅在 `backend_selection.will_use_aiter_moe()` 为假时可用。两项均为 `1` 也遵守此规则。其他 runner 均沿用原路径。保留 #379 的 `hcu_legacy_groupgemm`、`hcu_w8a8_fp8_dispatch` 和 INT8 分发逻辑。
+- `tests/test_glm53_serve_defaults.py` 使用 SGLang 1.0.0 源码和 CPU PyTorch，交叉覆盖两类层、三种 A2A、五种 runner、两个开关各三种取值及 AITER 开关，共 540 组。检查初始化标志、原权重对象和 Triton 量化信息，模拟打包并检查 IFB 的 contiguous 和 decode 的 masked 调用次数。用 `d2bee46b` 的函数按各组环境重算导入时开关，复现 54 组错误放行和 12 组普通层权重缺失。修复后全部通过。
+- 本地 Python 3.12 验证中，GLM-5.3 默认配置 16 项、HCU 运行时 7 项均通过。L0、Ruff（`E9,F63,F7,F82`）、语法和差异空白检查通过。
+- 实机验证（SGLang 1.0.0、DTK 26.10、8×144G HCU，GLM-5.3-Channel-FP8-w8a8 纯 TP8 IFB、`--moe-a2a-backend none`、`--cuda-graph-backend-prefill disabled`、`--mem-fraction-static 0.85`，配套 `adapter-das` AITER MoE 原地重排修复）：8 卡权重加载通过（原 `w13_weight` 缺失报错未复现）、BS=16 Decode CUDA Graph 捕获通过、Prefill+Decode 混合冒烟通过，EvalScope `HumanEval`（`temperature=1, top_p=0.95`）实测 **163/164（99.39%，0 报错、0 截断）**。未在本次验证中复测多机 DeepEP 吞吐基准。

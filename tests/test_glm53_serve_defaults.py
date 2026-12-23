@@ -69,8 +69,12 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
         self.path = Path(tmp) / "renamed-int8"
         self.path.mkdir()
         self.detection = NS(is_hcu=lambda: True)
-        self.enterContext(
-            patch.dict(sys.modules, {"hcu_sglang.utils.detection": self.detection})
+        prev_detection = sys.modules.get("hcu_sglang.utils.detection")
+        sys.modules["hcu_sglang.utils.detection"] = self.detection
+        self.addCleanup(
+            lambda: sys.modules.__setitem__("hcu_sglang.utils.detection", prev_detection)
+            if prev_detection is not None
+            else sys.modules.pop("hcu_sglang.utils.detection", None)
         )
         self.enterContext(patch.dict(os.environ, {}, clear=True))
 
@@ -471,6 +475,139 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
                 )
                 self.assertEqual("SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD" in s, pp == 1)
                 self.assertEqual(s["SGLANG_ENABLE_PP_SPEC"], "0")
+
+    @unittest.skipUnless(os.getenv("SGLANG_SOURCE_ROOT"), "requires SGLang 1.0.0 sources")
+    def test_channel_fp8_repack_requires_deepep_layer_and_backend(self):
+        from functools import cached_property
+        from itertools import product
+
+        import torch
+
+        from tests.runtime.owned_models_cpu import load_definitions
+
+        layers = Path(self.source) / "sglang/srt/layers"
+        strategy = NS(CHANNEL="channel", TOKEN="token", TENSOR="tensor", BLOCK="block")
+        flags = NS(moe=NS(a2a_backend=None, runner_backend=None))
+        ctx = {
+            "torch": torch, "Enum": Enum, "cached_property": cached_property,
+            "os": os,
+            "envs": NS(
+                SGLANG_USE_AITER=NS(get=lambda: False),
+                SGLANG_INT4_WEIGHT=NS(get=lambda: False),
+            ),
+            "get_flags": lambda: flags,
+            "CompressedTensorsMoEScheme": object, "QuantizationStrategy": strategy,
+            "dataclass": dataclass, "MoeQuantInfo": object, "_use_aiter": False, "is_fp8_fnuz": lambda: False,
+            "set_weight_attrs": Mock(), "eager_on_graph": lambda _: lambda fn: fn, "_is_hcu": True,
+        }
+        load_definitions(layers.parent / "utils/common.py", ["get_bool_env_var"], ctx)
+        load_definitions(
+            layers / "moe/utils.py",
+            [
+                "_MoeRunnerBackendPredicates", "MoeRunnerBackend", "MoeA2ABackend",
+                "RegisteredMoeRunnerBackend",
+                "get_moe_a2a_backend", "get_moe_runner_backend", "get_moe_weight_sizes",
+            ],
+            ctx,
+        )
+        load_definitions(layers / "moe/moe_runner/triton.py", ["TritonMoeQuantInfo"], ctx)
+        load_definitions(layers / "moe/fused_moe_triton/layer.py", ["FusedMoE", "FusedMoeWeightScaleSupported"], ctx)
+        load_definitions(layers / "moe/ep_moe/layer.py", ["DeepEPMoE"], ctx)
+        load_definitions(
+            layers / "quantization/compressed_tensors/schemes/compressed_tensors_w8a8_fp8_moe.py",
+            ["CompressedTensorsW8A8Fp8MoE"], ctx,
+        )
+        load_definitions("hcu_sglang/layers/moe/backend_selection.py", ["will_use_aiter_moe"], ctx)
+        load_definitions("hcu_sglang/layers/moe/deepep_fp8.py", [
+            "_hcu_legacy_channel_fp8_deepep_enabled", "around_ep_init",
+            "_use_hcu_legacy_channel_fp8_deepep", "around_process_weights", "_register_runtime_buffer",
+            "_prepare_dsv4_channel_fp8_deepgemm_weights", "get_deepgemm_marlin_weight_pack_fn",
+            "_get_deepgemm_shuffle_unique",
+        ], ctx)
+        scheme_cls = ctx["CompressedTensorsW8A8Fp8MoE"]
+        scheme_cls._register_runtime_buffer = ctx["_register_runtime_buffer"]
+        scheme = scheme_cls(NS(strategy=strategy.CHANNEL), NS(strategy=strategy.TOKEN, dynamic=True))
+        lightop_backend = ctx["RegisteredMoeRunnerBackend"]("lightop")
+        modules = {
+            "hcu_sglang.layers.moe.backend_selection": NS(will_use_aiter_moe=ctx["will_use_aiter_moe"]),
+            "hcu_sglang.layers.moe.deepep_int8": NS(configure_layer=lambda layer, config: None),
+            "sglang.srt.utils": NS(get_bool_env_var=ctx["get_bool_env_var"]),
+            "sglang.srt.layers.moe": NS(
+                get_moe_a2a_backend=ctx["get_moe_a2a_backend"],
+                get_moe_runner_backend=ctx["get_moe_runner_backend"],
+            ),
+            "sglang.srt.layers.moe.ep_moe.layer": NS(DeepEPMoE=ctx["DeepEPMoE"]),
+            "sglang.srt.layers.moe.fused_moe_triton": NS(
+                FusedMoeWeightScaleSupported=ctx["FusedMoeWeightScaleSupported"]
+            ),
+        }
+        for name, backend, runner, deepgemm, fp8, aiter in product(
+            ("FusedMoE", "DeepEPMoE"),
+            ("none", "mooncake", "deepep"),
+            ("auto", "deep_gemm", "lightop", "triton", "aiter"),
+            (None, "0", "1"),
+            (None, "0", "1"),
+            (False, True),
+        ):
+            with (
+                self.subTest(layer=name, backend=backend, runner=runner, deepgemm=deepgemm, fp8=fp8, aiter=aiter),
+                patch.dict(sys.modules, modules),
+                patch.dict(os.environ, clear=True),
+            ):
+                ep = 1 if backend == "none" else 8
+                role = "decode" if runner == "deep_gemm" else "null"
+                if deepgemm == fp8 == "1":
+                    settings = self.apply(
+                        checkpoint("fp8"), "--tp-size", "8", "--ep-size", str(ep), "--attn-dp-size", str(ep),
+                        "--moe-a2a-backend", backend, "--disaggregation-mode", role,
+                    )
+                    self.assertEqual(settings["SGLANG_USE_DEEPGEMM_MOE"], "1")
+                    self.assertEqual(settings["SGLANG_USE_FP8_W8A8_MOE"], "1")
+                else:
+                    if deepgemm is not None:
+                        os.environ["SGLANG_USE_DEEPGEMM_MOE"] = deepgemm
+                    if fp8 is not None:
+                        os.environ["SGLANG_USE_FP8_W8A8_MOE"] = fp8
+                os.environ["SGLANG_ROCM_USE_AITER_MOE"] = "1" if aiter else "0"
+                flags.moe.a2a_backend = ctx["MoeA2ABackend"](backend)
+                flags.moe.runner_backend = (
+                    lightop_backend if runner == "lightop" else ctx["MoeRunnerBackend"](runner)
+                )
+                enabled = (
+                    backend == "deepep" and "0" not in (deepgemm, fp8)
+                    and (runner == "deep_gemm" or (runner == "auto" and not aiter))
+                )
+                self.assertIs(ctx["_hcu_legacy_channel_fp8_deepep_enabled"](), enabled)
+                repack = name == "DeepEPMoE" and enabled
+                ctx["get_disagg"] = Mock(return_value=NS(disaggregation_mode=role))
+                contiguous, masked = Mock(side_effect=torch.clone), Mock(side_effect=torch.clone)
+                sys.modules["deepgemm"] = NS(marlin_fp8_contiguous_weight=contiguous, marlin_fp8_masked_weight=masked)
+                layer = object.__new__(ctx[name])
+                torch.nn.Module.__init__(layer)
+                layer.scheme = scheme
+                layer.moe_ep_size, layer.moe_tp_size = ep, 8 // ep
+                layer.moe_runner_config = NS(activation="silu", is_gated=True, gemm1_alpha=None, gemm1_clamp_limit=None)
+                scheme.create_weights(layer, 16 // ep, 128, 64 // layer.moe_tp_size, torch.bfloat16)
+                if name == "DeepEPMoE":
+                    dispatch = {}
+                    layer.dispatcher = NS(set_quant_config=dispatch.update)
+                    ctx["around_ep_init"](lambda layer: None, layer)
+                    self.assertIs(dispatch.get("hcu_legacy_groupgemm", False), repack)
+                    self.assertIs(dispatch.get("hcu_w8a8_fp8_dispatch", False), repack)
+                w13, w2 = layer.w13_weight, layer.w2_weight
+                ctx["around_process_weights"](scheme_cls.process_weights_after_loading, scheme, layer)
+                if not repack:
+                    info = scheme.get_triton_quant_info(layer)
+                    self.assertIs(info.w13_weight, w13)
+                    self.assertIs(info.w2_weight, w2)
+                    self.assertTrue(info.per_channel_quant)
+                else:
+                    self.assertFalse(hasattr(layer, "w13_weight"))
+                    self.assertFalse(hasattr(layer, "w2_weight"))
+                    self.assertEqual(layer.w13_weight_deepgemm.shape, w13.shape)
+                    self.assertEqual(layer.w2_weight_deepgemm.shape, w2.shape)
+                self.assertEqual(contiguous.call_count, 2 if repack and role == "null" else 0)
+                self.assertEqual(masked.call_count, 2 if repack and role == "decode" else 0)
 
     def test_flash_fp8_tp8_and_pd(self):
         config = checkpoint("fp8", True)

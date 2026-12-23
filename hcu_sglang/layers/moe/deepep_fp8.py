@@ -40,8 +40,6 @@ from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 from compressed_tensors.quantization import QuantizationStrategy
 
 _is_hcu = is_hcu()
-_use_deepgemm_moe = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
-_use_fp8_w8a8_moe = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
 _use_lightop_ep_moe_align = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_MOE_ALIGN", "true")
 _use_lightop_ep_scatter = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_SCATTER", "true")
 _use_lightop_ep_gather = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_GATHER", "true")
@@ -102,8 +100,6 @@ def get_deepgemm_marlin_weight_pack_fn(
 def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
     if not _is_hcu:
         return False
-    if _use_deepgemm_moe and _use_fp8_w8a8_moe:
-        return True
     if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not get_bool_env_var(
         "SGLANG_USE_DEEPGEMM_MOE"
     ):
@@ -136,10 +132,16 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     activation (gemm1_alpha / gemm1_clamp_limit) and the local shared group.
     """
     scheme = getattr(layer, "scheme", None)
+    if type(scheme).__name__ != "CompressedTensorsW8A8Fp8MoE":
+        return False
+    if not _hcu_legacy_channel_fp8_deepep_enabled():
+        return False
+
+    from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+
     config = getattr(layer, "moe_runner_config", None)
     return (
-        _hcu_legacy_channel_fp8_deepep_enabled()
-        and type(scheme).__name__ == "CompressedTensorsW8A8Fp8MoE"
+        isinstance(layer, DeepEPMoE)
         and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
         == QuantizationStrategy.CHANNEL
         and config is not None
