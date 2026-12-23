@@ -92,6 +92,8 @@
 
 - [2026-12-22 Qwen4 共享专家输入精度](#2026-12-22-qwen4-共享专家输入精度)
 
+- [2026-12-22 SGLang 1.0.0 多 HTTP worker 量化校验](#2026-12-22-sglang-100-多-http-worker-量化校验)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7894,3 +7896,22 @@ GLM-5.3 Channel FP8 W8A8 在 TP8 IFB、EP1、A2A 为 `none` 时使用普通 `Fus
 - `tests/test_glm53_serve_defaults.py` 使用 SGLang 1.0.0 源码和 CPU PyTorch，交叉覆盖两类层、三种 A2A、五种 runner、两个开关各三种取值及 AITER 开关，共 540 组。检查初始化标志、原权重对象和 Triton 量化信息，模拟打包并检查 IFB 的 contiguous 和 decode 的 masked 调用次数。用 `d2bee46b` 的函数按各组环境重算导入时开关，复现 54 组错误放行和 12 组普通层权重缺失。修复后全部通过。
 - 本地 Python 3.12 验证中，GLM-5.3 默认配置 16 项、HCU 运行时 7 项均通过。L0、Ruff（`E9,F63,F7,F82`）、语法和差异空白检查通过。
 - 实机验证（SGLang 1.0.0、DTK 26.10、8×144G HCU，GLM-5.3-Channel-FP8-w8a8 纯 TP8 IFB、`--moe-a2a-backend none`、`--cuda-graph-backend-prefill disabled`、`--mem-fraction-static 0.85`，配套 `adapter-das` AITER MoE 原地重排修复）：8 卡权重加载通过（原 `w13_weight` 缺失报错未复现）、BS=16 Decode CUDA Graph 捕获通过、Prefill+Decode 混合冒烟通过，EvalScope `HumanEval`（`temperature=1, top_p=0.95`）实测 **163/164（99.39%，0 报错、0 截断）**。未在本次验证中复测多机 DeepEP 吞吐基准。
+
+## 2026-12-22 SGLang 1.0.0 多 HTTP worker 量化校验
+
+`--tokenizer-worker-num` 大于 1 时，Uvicorn 的普通和端口复用分支直接构造 `Config`，Granian 把应用路径传给 `target`。三条路径都绕过 `uvicorn.run`。原先子进程直接导入官方应用，初始化 TokenizerManager 时，`ModelConfig._verify_quantization()` 报 `Unknown quantization method: slimquant_w4a8`。
+
+- `hcu_sglang/http_worker.py` 在 `is_hcu()` 成立时用 `setdefault` 设置 `SGLANG_HTTP_SERVER_APP_PATH`，保留显式值、非 HCU 路径与旧版 `uvicorn.run` Hook。官方 `environ.py` 的 `EnvField.get()` 每次读取环境，先导入模块也能读到后设的值。单 worker 仍直接使用应用对象。
+- 无可见设备时，插件主入口在注册量化 Hook 前返回。仅在解析 `hcu_sglang.http_worker:app` 的无卡进程中，先登记一次校验 Hook，再由 `load_plugins()` 应用。校验时才导入官方量化表，复用现有方法注册、冲突检查和 HIP 校验逻辑。其他无卡角色的注册范围不变。
+- `tests/test_http_worker.py` 在独立子进程中使用官方环境字段、Uvicorn 导入器、插件加载器和模型配置校验方法，覆盖 HCU / 非 HCU 路径注入、用户显式覆盖、有卡/无卡设备可见性及检查点量化识别。旧代码和仅注入路径的中间版本均复现原异常；修复后全部通过。
+- 本地使用 Python 3.12、CPU Torch 及官方 1.0.0 源码通过新增及受影响单测、L0、`py_compile` 与 `git diff --check`。
+
+**2026-12-23 真实容器 8 HTTP worker A/B 验证（0 显存）**
+
+SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查点配置，设置 `--quantization slimquant_w4a8 --tokenizer-worker-num 8`。两组插件仅 `http_worker.py` 不同。每组由 Uvicorn 创建 8 个独立进程，逐进程检查应用入口、调用栈和量化校验结果。
+
+- 基线 `24e2aa2c` 的 8 个进程均导入官方应用，从 `init_multi_tokenizer` 进入 `TokenizerManager.init_model_config`，在 `ModelConfig._verify_quantization` 全部复现上述异常。
+- 加入修复后，8 个进程均通过 `hcu_sglang.http_worker:app` 加载插件，命中量化注册逻辑并通过官方校验，量化方法均为 `slimquant_w4a8`。原异常出现 0 次。
+- 另用模型配置副本校验 `slimquant_marlin`。原检查点配置解析为 `slimquant_w4a8_marlin`，构造的 `compressed-tensors`（`pack-quantized`）配置解析为 `slimquant_marlin`，两项各 8/8 通过。未加载对应权重执行计算。
+
+测试隔离设备节点，关闭 adapter 自动加载并隔离可选 vLLM 依赖。父进程模拟平台识别结果，调用插件入口注册函数，预设服务参数和调度器占位信息，跳过完整启动参数解析。所有子进程可见设备数为 0，均未初始化设备。验证止于模型配置初始化，未覆盖完整服务就绪、端口复用或 Granian。8 卡端到端推理待空闲节点或 CI 复验。
