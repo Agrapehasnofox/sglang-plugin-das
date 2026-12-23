@@ -7978,3 +7978,11 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 基于 `4a4a984`，在 `MiniMaxH3DiTModel.__init__` 后包装原有的权重预处理器。仅在 HCU 非量化 Diffusers 路径中，当完整转换流不含 `rope.inv_freq` 时，按 `rope_theta`（默认 10000）与 `rope_inv_freq_len` 在 CPU 上生成 FP32 频率。已有张量原样保留，不写权重目录，不改变原生布局的加载路径。同步更新注册契约和回归测试。
 
 验证：在 SGLang 1.0.0 容器中使用 BF16 索引的 638 个键和 meta 占位张量执行真实格式转换，原路径缺少该键，补齐的 16 个 FP32 值与临时权重脚本结果逐位一致。另在 SGLang 1.0.0（20261220-2203）镜像只读挂载新插件，直接加载 14 个 BF16 分片，八卡 TP2 × SP4 全常驻，11 步 TeaCache、seed 1101 的 MP4 与原补权重脚本基线 SHA256 完全相同，全片解码通过。未验证其他并行配置。
+
+## 2026-12-23 本地模型自动加载 chat_template.json
+
+Qwen3-ASR-1.7B 在 SGLang 1.0.0 中可以通过生成健康检查，但 processor 和 tokenizer 都没有提供聊天模板。未指定 `--chat-template` 时，单条文本和音频请求在 `/v1/chat/completions` 均返回 HTTP 400。
+
+将 [sglang-das #669](https://github.com/HYGON-AI/sglang-das/pull/669) 的回退逻辑迁入 `hcu_sglang/chat_template.py`。Plugin 入口在 HCU 上为 `TemplateManager._resolve_hf_chat_template` 注册 AROUND Hook。保留显式模板、内置匹配及原方法返回的模板。仅在 tokenizer 已初始化、原方法未解析到模板且模型目录有 `chat_template.json` 时读取其中的非空字符串 `chat_template`，交回 SGLang 处理。缺文件保留原返回值，JSON 格式或字段错误直接报错。同步更新 Hook 目标清单并增加 7 个单测。
+
+在 Plugin `4a4a984` 加本次改动、Adapter `634010a` 和 SGLang 1.0.0 上通过 `PYTHONPATH` 加载 Plugin 源码。Linux 容器通过模板、Hook 注册及相邻解析器测试共 33 项。单卡 gfx938，TP1，BF16，FA3，关闭 prefill/decode CUDA Graph，未传模板参数。日志确认读取模型目录的 JSON 并识别为 OpenAI 格式。生成健康检查、单条文本和静音 WAV 请求均返回 HTTP 200。另用 16 kHz 单声道合成英文语音确认转写内容，记录到 44 个音频 token。启用 `--reasoning-parser qwen3` 时转写默认在 `reasoning_content`，请求设置 `separate_reasoning=false` 后在 `content`。未验证多卡、流式请求、其他模型或语料集准确率。

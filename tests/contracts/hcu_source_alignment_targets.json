@@ -944,6 +944,7 @@
     "sglang.srt.multimodal.processors.deepseek_v41.DeepseekV41ImageProcessor.get_mm_data",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor._build_mm_items",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor.process_mm_data_async",
+    "sglang.srt.parser.template_manager.TemplateManager._resolve_hf_chat_template",
     "sglang.srt.rust_extensions.loader.load_rust_extension",
     "sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo.adjusted_filter_batch",
     "sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo.adjusted_from_schedule_batch",
